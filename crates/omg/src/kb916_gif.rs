@@ -1180,8 +1180,8 @@ mod tests {
         let src = std::env::var("GIF_SRC").unwrap_or_else(|_| {
             "/private/tmp/kbstudio/assets/keyboard-config__demo_rainbow.gif".to_string()
         });
-        let out = std::env::var("GIF_OUT")
-            .unwrap_or_else(|_| "/tmp/omg-gif-preview.png".to_string());
+        let out =
+            std::env::var("GIF_OUT").unwrap_or_else(|_| "/tmp/omg-gif-preview.png".to_string());
         let clip = decode_clip(&src).expect("decode GIF_SRC");
         let n = clip.ends.len();
         eprintln!("{src}: {} frames, {}x{}", n, clip.cw, clip.ch);
@@ -1192,11 +1192,8 @@ mod tests {
         let rows = 2u32;
         let cell_w = bw * scale;
         let cell_h = bh * scale;
-        let mut sheet = image::RgbImage::from_pixel(
-            cell_w * cols,
-            cell_h * rows,
-            image::Rgb([20, 20, 24]),
-        );
+        let mut sheet =
+            image::RgbImage::from_pixel(cell_w * cols, cell_h * rows, image::Rgb([20, 20, 24]));
 
         let mut stream = GifStream::new(clip, placement(), 1.0, 1.0);
         let cells = (cols * rows) as usize;
@@ -1257,7 +1254,7 @@ mod tests {
             let ch = if lum < 12 {
                 ' '
             } else {
-                let hue = if r > g + 30 && r > b + 30 {
+                if r > g + 30 && r > b + 30 {
                     'R'
                 } else if b > r + 30 && b > g + 30 {
                     'B'
@@ -1265,8 +1262,7 @@ mod tests {
                     'G'
                 } else {
                     RAMP[(lum as usize * RAMP.len() / 256).min(RAMP.len() - 1)] as char
-                };
-                hue
+                }
             };
             eprint!("{ch}");
             let _ = x;

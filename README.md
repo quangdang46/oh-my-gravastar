@@ -1,362 +1,361 @@
-# oh-my-gravastar
+# omg: oh-my-gravastar
 
-![Demo: music-reactive keyboard lighting (MVP)](docs/demo-music-lighting.webp)
+<div align="center">
+  <img src="docs/demo-music-lighting.webp" alt="omg drives per-key music-reactive lighting on a GravaStar keyboard">
+</div>
 
-*Demo: per-key RGB lighting driven by live music (`omg kb916 light music`) — keys flash on the beat and go dark between hits.*
+<div align="center">
 
-Agent-first, offline CLI (`omg`) for configuring GravaStar keyboards and mice.
-Every command supports `--json` so AI agents can drive it. No daemon, no
-network, no telemetry.
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
+![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+[![CI](https://github.com/quangdang46/oh-my-gravastar/actions/workflows/ci.yml/badge.svg)](https://github.com/quangdang46/oh-my-gravastar/actions/workflows/ci.yml)
 
-> Not affiliated with GravaStar. "GravaStar" is a trademark of its owner.
-> This project reimplements the wire protocols of the vendor's official
-> configurators from publicly observable behaviour; it does not redistribute
-> vendor software, firmware, or artwork.
+</div>
 
-## Feature matrix
+**Configure GravaStar keyboards and mice from a local CLI, with JSON output for scripts and agents.** `omg` reads device state by default. Mutations require explicit approval and are verified by read-back where the protocol allows it.
 
-| Device family | Protocol | CLI | Status |
-| --- | --- | --- | --- |
-| Mercury K1 / K1 Pro / K1 Lite / K98 Pro / NP series (wired USB) | khub916 feature reports | `omg kb916` | Implemented: reads plus verified writes (keymap, profile fields, light colours) — live-verified on a K1 Pro ([docs/protocol-khub916.md](docs/protocol-khub916.md)). Screen info/plan and wireless transport are separate |
-| K1/K98 over 2.4 GHz dongle | khub916_wireLess (19-byte reports) | — | Code-verified only, no hardware yet (P2) |
-| Mercury HE keyboards (V60 / V75 / V75 Pro / V75 Lite …) | HE "v2" 64-byte reports, usage page `0xFFB0` | `omg kb` | Implemented: info, layout, keys, live travel, profiles, polling, OS mode, per-key performance, lighting, calibration ([docs/protocol-he-v2.md](docs/protocol-he-v2.md)) |
-| HE keyboards — SparkPlayJoy 6x21 analog | `0xFFA0:0001` framed reports | `omg kb travel-matrix` | Implemented read-only: identity proof + live 6×21 travel matrix in µm, `--watch` streams ~10 Hz ([docs/protocol-sparkplayjoy.md](docs/protocol-sparkplayjoy.md)); hardware verification pending on a V75 board |
-| Mercury mice M1 / M2 / X / X Air / X Pro (Compx chipset) | `0xFF02` report `0x08`, 16-byte payloads | `omg mouse` | Implemented: info, battery, firmware, full config dump, settings writes ([docs/protocol-compx-mouse.md](docs/protocol-compx-mouse.md)) |
+```sh
+git clone https://github.com/quangdang46/oh-my-gravastar.git
+cd oh-my-gravastar
+cargo install --path crates/omg
+```
 
-Scope, milestones and the safety contract live in [docs/plan.md](docs/plan.md);
-work is tracked as beads (`br list`).
+## Agent quickstart
 
-## Feature checklist
+`omg` exposes JSON commands for discovery, inspection, configuration planning, and device reads. Start with read-only commands; `config apply` prints its plan and approval hash before it can write.
 
-Status: ✅ live-verified on real hardware · 🧪 code + unit-tested, hardware
-unverified · ⬜ not implemented
+```sh
+omg devices --json
+omg probe --json
+omg kb916 info --json
+omg kb916 light get --json
+omg config schema
+omg config get > current.json
+omg config validate desired.json
+omg config apply desired.json
+omg config apply desired.json --yes --approve <plan_hash>
+```
 
-### khub916 — K1 / K98 wired USB (K1 Pro live-verified)
+The final command is a write. Use only the `plan_hash` printed by the preceding dry run. Do not launch a bare interactive TUI from an agent session. Use the JSON CLI instead.
 
-| Feature | CLI | Web UI | Status |
-| --- | --- | --- | --- |
-| Device detect / info (model, UUID, firmware) | `omg devices`, `kb916 info` | auto-connect + device page | ✅ |
-| Keymap read (4 layers, 126 keys → labels) | `kb916 keys` | visualizer + keys page | ✅ |
-| Key remap (single / full table) | `kb916 set key\|keymap` | keys page (217-key pool) | ✅ |
-| Lighting modes + speed/brightness | `kb916 set light-mode`, `light apply` | lighting page (18 modes, HSV picker) | ✅ |
-| Custom per-key RGB (126 slots) | `kb916 set light-color`, `light apply` | lighting page + presets | ✅ |
-| JSON-driven lighting (`light apply file.json`) | ✅ solid/gradient/rainbow | ✅ same schema in UI | ✅ |
-| Light-data blob decode (cmd 138, 23 groups) | `kb916 light get --json` | lighting page live state | ✅ |
-| Macro region read/write/bind/delete | `kb916 macro …` | macro page (step editor) | ✅ |
-| Profile fields (sleep, light mode) | `kb916 set sleep`, `profile get` | setting page | ✅ |
-| Power / battery | `kb916 power` | device page | ✅ |
-| Advanced keys MT / SOCD / TGL | `kb916 adv …` | advanced page | 🧪 keymap binding ✅, history blob (cmd 18) does not persist on K1 Pro |
-| Fn-layer diagnostic ("Fn+X does nothing") | `kb916 doctor fn` | Fn doctor card | 🧪 read-only; K1 Pro names, other models slot indices |
-| Profile export (schema v1 JSON) | `omg profile export` | config page export | ✅ |
-| Profile import / restore | `omg profile import` | config page import | 🧪 CLI he-v2/compx only; khub916 export-only |
-| K98 Pro screen info/plan | `kb916 screen info\|plan` | — | 🧪 push/clock stubbed (no read-back) |
-| GIF light frames (cmd 8) — live RGB stream + music-reactive | `kb916 light stream`, `kb916 light music` | — | ✅ live-verified on K1 Pro (LEDs animate; auto-restore) |
-| Image/GIF → per-key LEDs (`kb916 light gif`, vendor Keyboard Studio placement port) | `kb916 light gif <file>` | music page GIF mode (web) | 🧪 live-verified once (still frame + check pattern); animated GIF path code-verified |
-| 2.4 GHz wireless dongle | — | — | 🧪 transport code done (`wireless.rs`), no hardware |
-
-### HE keyboards — V60 / V75 / V75 Pro / V75 Lite (no hardware yet)
-
-| Feature | CLI | Status |
-| --- | --- | --- |
-| Info / layout / keycodes | `kb info`, `kb layout`, `kb keys` | 🧪 |
-| Per-key actuation + Rapid Trigger + deadzones | `kb perf get/set` | 🧪 |
-| Lighting (16 effects, palette, 3 zones) | `kb light`, `kb lighting-areas` | 🧪 |
-| Polling rate / profiles / OS mode | `kb polling`, `kb profile`, `kb os` | 🧪 |
-| Advanced keys (DKS/MPT/MT/TGL/END/SOCD/RS) | `kb hk get/set` | 🧪 |
-| Macros (paged actions) | `kb macro list/get/set` | 🧪 |
-| Live analog travel 6×21 (SparkPlayJoy) | `kb travel-matrix --watch` | 🧪 read-only |
-| Calibration | `kb calibration` | 🧪 |
-
-### Compx mice — M1 / M2 / X / X Pro (no hardware yet)
-
-| Feature | CLI | Status |
-| --- | --- | --- |
-| Info / battery / firmware / full config | `omg mouse info\|battery\|fw\|config` | 🧪 |
-| DPI stages, buttons, lighting, polling, macros | `omg mouse set …` | 🧪 |
-
-### Web UI (`web/`, Vite + WebHID PWA)
-
-| Feature | Status |
+| Agent contract | Behavior |
 | --- | --- |
-| Offline PWA, vendor-clone shell + keyboard visualizer | ✅ |
-| Silent auto-reconnect (WebHID permission persists) | ✅ |
-| Lighting / Keys / Macro / Advanced / Device / Config pages | ✅ |
-| Non-tech UX pass (plain language, guided flows) | 🚧 in progress |
-| Writes in browser (confirm + read-back verify) | ✅ |
+| Data | `--json` output goes to stdout |
+| Errors | Failures are written to stderr; command results go to stdout |
+| Exit status | `0` success, `1` command error or differences, `2` no device, `3` unsupported |
+| Writes | Require `--yes`; `config apply` also requires `--approve <plan_hash>` |
+| Device selection | `--device` accepts a HID path, VID:PID, or a unique product/manufacturer substring |
 
-### Roadmap
+For project-specific agent rules, read [AGENTS.md](AGENTS.md). It defines the protocol safety contract, opaque-value handling, and hardware verification requirements.
 
-Platform direction: **Full Custom + Agent-first + Safety-first** — see
-[docs/vision-full-custom.md](docs/vision-full-custom.md) for the audit and
-[docs/IMPLEMENTATION-ROADMAP.md](docs/IMPLEMENTATION-ROADMAP.md) (in progress)
-for the phased plan. Active work is tracked in beads (`br list`).
+## What it does
 
-- ✅ Agent config: schema-first desired-state CLI + Web guided apply
-  (`omg config get|diff|verify|schema|validate|apply|rollback`, shared
-  `schemas/device-config.schema.json` across Rust/Python/Web)
-- 🚧 Capability registry + safety/transaction engine + spec docs (Phase 0)
-- 🚧 Web UI: styled modals, profile history/diff, music-reactive page
-- ⬜ Keymap/Macro/Lighting Studio upgrades (Phase 1)
-- ⬜ HE keyboard hardware verification pass (needs a V75/V60 board)
-- ⬜ Mouse hardware verification pass (needs a Mercury mouse)
-- ⬜ SparkPlayJoy analog → visualizer/TUI feed (travel heatmap)
-- ⬜ khub916 wireless dongle live verification
-- ⬜ K98 Pro screen GIF editor (needs K98 Pro hardware)
-- ⬜ khub916 whole-profile import mapping (export-only today)
-- ⬜ TUI (`omg-tui`) feature parity pass
-- ⬜ macOS `.app` bundle / Linux package for `omg`
+### The problem
 
-## Install
+Device setup often lives behind vendor applications and protocol-specific screens. That makes repeatable backups, scripted inspection, and configuration review awkward. A full-table write is also risky when a device returns a short read or an unknown key tag.
 
-```sh
-cargo install --path crates/omg     # installs `omg` into ~/.cargo/bin
-# or
-cargo build --release                # binary at target/release/omg
-```
+### The solution
 
-Requires Rust 1.85+. Uses the system HID stack through `hidapi` — see
-[docs/platforms.md](docs/platforms.md) for per-OS notes (macOS permissions,
-Linux udev rules, Windows).
+`omg` provides one Rust CLI for GravaStar K1/K98 keyboards, HE keyboards, and Compx mice. It can read state as JSON, validate desired-state documents offline, preview supported writes, back up before profile imports, and check mutations with device read-back. The companion WebHID PWA provides a browser-based configuration surface.
 
-## Quickstart
+### Why `omg`
 
-```sh
-omg devices                 # list detected GravaStar devices (all HID interfaces)
-omg devices --json          # machine-readable
-omg --version
-```
+| Need | What `omg` provides |
+| --- | --- |
+| Inspect devices | `omg devices --json` and `omg probe --json` |
+| Drive from scripts | JSON output and a per-command schema via `omg cli-schema` |
+| Review before writing | `--yes` gates mutations; `config apply` binds approval to a preview hash |
+| Preserve device state | Whole-table edits require a valid base; unknown key tags remain opaque |
+| Confirm writes | Mutations use read-back verification where supported |
+| Move settings | `omg profile export` and supported profile imports |
+| Check configs offline | `omg config validate <file>` uses the shared JSON Schema |
+| Inspect analog travel | `omg kb travel-matrix --json` reads SparkPlayJoy data without a write path |
 
-`--device <selector>` picks one device when several are connected: a HID
-path, `VID:PID` (hex, `0x` prefix optional), or a unique case-insensitive
-substring of the product/manufacturer string. With exactly one matching
-device it is auto-selected.
+### Design principles
 
-### Agent configuration surface
+| Principle | How it appears in the CLI |
+| --- | --- |
+| Read first | Device commands inspect state without changing it |
+| Require approval | Writes need `--yes`; config apply also binds approval to a dry-run hash |
+| Preserve unknown state | Unknown tags remain opaque and whole-table edits require a trustworthy base |
+| Verify changes | The CLI reads values back after mutations where the protocol supports it |
 
-The Agent workflow is schema-driven desired state — see
-[docs/device-config-schema.md](docs/device-config-schema.md). The shared
-Draft 2020-12 artifact (`schemas/device-config.schema.json`) is consumed
-identically by the CLI, `schemas/test_schema.py`, and the Web PWA (AJV):
+### How it compares
 
-```sh
-omg config get [--layer 0] [--system 0]  # dump the device's current state as a desired-state doc
-omg config diff dev.json [--layer 0] [--system 0]   # leaf diffs doc-vs-live; exit 1 on differences
-omg config verify dev.json [--layer 0] [--system 0] # validate + apply coverage + live diff report
-omg config schema                    # print the desired-state JSON Schema
-omg config validate dev.json         # offline structural validation (all errors + JSON paths)
-omg config apply dev.json            # device match + per-section plan + plan_hash, no writes
-omg config apply dev.json --yes --approve <hash>  # apply; approval bound to the dry-run hash
-omg config rollback <id> --yes       # restore the pre-apply snapshot
-```
-
-`omg config` implements the desired-state envelope in
-`docs/device-config-schema.md` (`schemas/device-config.schema.json`).
-Apply coverage is intentionally partial — unsupported sections are
-reported `not_applied` with a reason, never silently skipped. Every
-apply persists a rollback snapshot before the first write; `config
-rollback` verifies device identity (protocol + VID + PID + usage page)
-before restoring. `omg cli-schema <cmd>` remains the machine-readable
-*command* contract, and the command-plan format (`omg plan`,
-[docs/plan-json.md](docs/plan-json.md)) remains the compatibility path
-for multi-step CLI automation.
-
-HE keyboard (needs an HE v2 board such as a Mercury V75):
-
-```sh
-omg kb info --json                    # firmware, board id, build time
-omg kb layout                         # physical geometry + layer-0 key labels
-omg kb keys get --row 1               # raw keycodes of layer 0, matrix row 1
-omg kb keys get --row 1 --col 2       # single key (03 03)
-omg kb keys set 1 2 0x1E --yes        # write one keycode (03 04, read-back verified)
-omg kb keys set-row 1 <21 codes> --yes  # whole row (03 02)
-omg kb keys default 1 2 3             # factory-default row (03 06)
-omg kb hk get 1 2 --mode tgl          # advanced-key config (hardware-unverified)
-omg kb hk set 1 2 --mode socd --kcs 30,31 --delay 100 --row2 1 --col2 3 --yes
-omg kb macro list                     # macro slots + storage info
-omg kb macro get 3                    # macro 3 header + action pages
-omg kb macro set 3 --yes 10:0x1E 20:0x1E:up 30:0x04  # delay:keycode[:up] actions
-omg kb live 1                         # live per-key travel (mm) + actuation
-omg kb lighting-areas                 # list lighting zones
-omg kb light get 0                    # zone 0 settings + 8-colour palette
-omg kb perf get 1 2                   # performance settings of matrix row 1, col 2
-omg kb polling get                    # supported + active polling rates
-```
-
-K1 / K98 series (khub916 wired protocol):
-
-```sh
-omg kb916 info                        # UUID, catalog model, firmware, screen
-omg kb916 keys                        # full keymap decoded to labels (126 entries)
-omg kb916 keys --layer 1 --system 1   # other layer/system read argument
-omg kb916 profile get                 # light mode, sleep seconds, raw 128-byte blob
-omg kb916 power                       # battery % and raw status flags
-omg kb916 light-colors get            # 126 per-key RGB colours
-omg kb916 light-data                  # per-mode light blob (hex dump)
-omg kb916 macro                      # macro region (hex dump)
-omg kb916 light get --json           # decoded lighting state (mode/speed/colours)
-omg kb916 light apply fx.json --yes  # apply a lighting JSON (see docs/lighting-schema.md)
-omg kb916 light stream --pattern rainbow --yes   # live cmd-8 RGB frames (Ctrl-C restores)
-omg kb916 light stream --pattern check --yes     # LED calibration: one slot at a time, ~5 Hz
-omg kb916 light gif anim.gif --yes                # image/GIF → per-key LEDs (see below)
-omg kb916 light gif photo.png --fit cover --zoom 150 --mirror --yes
-omg kb916 light music --yes                      # music-reactive: system audio → FFT → LEDs
-omg kb916 light music --source mic --yes         # or microphone input
-omg kb916 light music --effect pulse --yes       # beat flash | bass | ambient | spectrum | beat (hybrid)
-omg kb916 macro list|get|set|bind    # named macros + tag-3 key binds (docs/macro-schema.md)
-omg kb916 adv list|get|set          # MT/SOCD/TGL advanced keys (docs/advkeys-schema.md)
-omg kb916 doctor fn                  # read-only Fn-layer check: dead slots, opaque tags, Fn-key binding
-```
-
-Writes require `--yes` and are verified by read-back (live-verified on a
-K1 Pro):
-
-```sh
-omg kb916 set key 100 0x00000004 --yes          # one key slot (read-modify-write)
-omg kb916 set keymap keys.txt --yes             # full table, one u32 per token
-omg kb916 set sleep 30 --yes                    # sleep timeout (profile byte 24)
-omg kb916 set light-mode 15 4 0 --yes           # light mode/speed/brightness
-omg kb916 set light-color 0 '#FF0000' --yes     # one custom-light slot
-```
-
-Screen commands (`omg kb916 screen …` is info/plan only — actual screen
-writes have no read-back path) and the 916_wireLess transport return
-"not implemented" (exit code 3) — see docs/protocol-khub916.md §8 and
-docs/protocol-khub916-screen.md.
-
-SparkPlayJoy analog interface (V75 / V75 Pro / V75 Lite boards expose a
-second HID interface on usage page `0xFFA0`):
-
-```sh
-omg kb travel-matrix --json           # prove identity, emit live 6x21 travel (µm)
-omg kb travel-matrix --watch          # stream a sample every ~100 ms until Ctrl-C
-```
-
-Writes are opt-in and always read back:
-
-```sh
-omg kb perf set 1 2 --mode fixed --actuation 1.5 --yes --json
-omg kb light set 0 --mode 12 --brightness 80 --yes
-omg kb polling set 1k --yes           # keyboard restarts afterwards
-omg kb os set macos --yes
-```
-
-Compx mouse (Mercury M/X series, wired or 2.4 GHz receiver):
-
-```sh
-omg mouse info --json                 # model, link type, sensor, max polling
-omg mouse battery
-omg mouse fw
-omg mouse config --json               # full decoded settings flash map
-omg mouse set polling 1000 --yes
-omg mouse set dpi 0 1600 --yes
-omg mouse set light mode 3 --yes
-omg mouse set button 4 mouse back --yes
-```
-
-Diagnostics:
-
-```sh
-omg probe                             # per-protocol read-only summary of every detected device
-omg probe --deep                      # adds the SparkPlayJoy travel-matrix read
-omg probe --device <selector>         # probe one device
-```
-
-### Profile export / import
-
-`omg profile` moves settings between machines as a portable JSON document
-(schema v1): identity plus every readable setting — HE keyboards get
-info/profiles/polling/OS/lighting/palette/keymap/per-key performance, mice
-the full decoded config, khub916 the keymap/profile/power/light state,
-SparkPlayJoy the sync/scale/maps (read-only).
-
-```sh
-omg profile export backup.json         # all connected GravaStar devices
-omg profile export backup.json --full  # + khub916 light-data/macro hex blobs
-omg profile import backup.json --dry-run   # print planned changes, write nothing
-omg profile import backup.json --yes       # back up, then apply + verify
-```
-
-Import matches devices by protocol + VID/PID + usage page, snapshots the
-current state to `~/.local/share/oh-my-gravastar/backups/<utc-ts>/` before
-writing, and verifies every change by read-back. khub916 and SparkPlayJoy
-are export-only for now (khub916 has verified `kb916 set` writes but no
-whole-profile import mapping; SparkPlayJoy has no write path).
-
-`omg profile watch` follows the foreground app and can auto-switch the
-HE keyboard profile (macOS only for now — Linux/Windows detection is
-documented future work):
-
-```sh
-omg profile watch --rules rules.json            # report app→profile matches
-omg profile watch --rules rules.json --apply --yes   # switch on match
-```
-
-`rules.json` is `{"rules":[{"app"|"bundle": "substring", "profile": N}]}`
-— first match wins, `profile` is the 0-based HE profile index. `--apply`
-opens the HE keyboard once, range-checks every switch and verifies by
-read-back; khub916 has no profile-switch command so apply is HE-only.
-
-### JSON output
-
-Every data-emitting command accepts `--json` (global flag, any position):
-
-```json
-$ omg devices --json
-[
-  {
-    "path": "DevSrvsID:4295306107",
-    "vid": 9610,
-    "pid": 268,
-    "product": "Gaming Keyboard",
-    "manufacturer": "BY Tech",
-    "usage_page": 65280,
-    "usage": 1,
-    "kind": "khub916_wired"
-  }
-]
-```
-
-(VID/PID are decimal in JSON; `omg devices` prints them as `VID:PID` hex.)
-
-## Safety rules
-
-`omg` is **read-only by default**. The rules below are enforced in code, not
-just documented (see `docs/plan.md` §2 and `AGENTS.md`):
-
-1. Every write command requires `--yes` and reports the exact change first;
-   without `--yes` nothing is sent (`error: refusing to write without --yes`).
-2. Every mutation is followed by a read-back; the result carries
-   `verified: true/false` (polling-rate changes may legitimately report
-   unverified because the keyboard restarts and drops off the bus).
-3. Protocol-layer blacklists are never implemented: HE factory reset
-   (`02 01`), firmware update (`08 xx`), settings wipe (`0A 01 01 FF`),
-   gamepad mode (`10 02`), restart (`02 0F 01`), default-switch (`02 09`),
-   categories `0x0C/0x0E/0x0F`; mouse pairing (`05/06`), factory reset (`09`),
-   RF channel (`31`), bootloader range (`B0`–`B7`); khub916 commands stay
-   unimplemented until proven read-only.
-4. Range validation before send: actuation ≤ switch max travel, deadzone
-   ≤ 1 mm, palette indices 0–7, mouse writes restricted to the known
-   `WRITABLE` flash ranges.
-5. Serial numbers and other device identifiers are not printed in normal
-   output (plan.md reserves an explicit `--include-serial` opt-in for the
-   day a command needs them).
-
-## Platforms
-
-| OS | HID backend | Notes |
+| Tool | Interface and scope | Choose it when |
 | --- | --- | --- |
-| macOS | hidapi / IOHIDManager | May need Input Monitoring permission for the terminal/app; see [docs/platforms.md](docs/platforms.md) |
-| Linux | hidraw | udev `uaccess` rule recommended for non-root access ([docs/platforms.md](docs/platforms.md)) |
-| Windows | HIDClass via hidapi | No driver needed |
+| `omg` | Rust CLI and WebHID PWA; K1/K98, HE keyboard, and Compx mouse paths | You need repeatable reads, JSON, configuration plans, or supported writes with safety checks |
+| GravaStar Web HubX | Vendor browser app using WebHID for supported devices; see [the protocol notes](docs/plan.md#1a-mercury-k1--k1-pro--k98-pro--mechanical-tri-mode-this-users-kb) | You want the vendor's browser workflow and can use a supported browser/device connection |
+| `orbit-gravastar` | Rust configurator and upstream protocol reference for HE keyboards and Compx mice | You are working with those upstream device paths; this project ports protocol logic and adds the K1/K98 `khub916` path |
+
+`omg` is an independent project, not a replacement for the vendor's official configurator. Device and feature support differs by model and protocol; check the table below before relying on a write path.
+
+## Quick example
+
+These commands are read-only unless marked as a write. A connected device is required for hardware reads.
+
+```sh
+omg devices --json                         # list supported devices that are connected
+omg probe --deep --json                    # inspect devices, including a SparkPlayJoy travel read
+omg kb916 info --json                      # read K1/K98 wired device information
+omg kb916 keys --layer 1 --json             # read a K1/K98 keymap layer
+omg kb916 light get --json                 # decode current lighting settings
+omg kb travel-matrix --json                # read the HE keyboard analog matrix
+omg config get > current.json              # export readable K1/K98 state as desired-state JSON
+omg config validate desired.json           # validate a desired-state file offline
+omg config apply desired.json              # print a plan and approval hash, no writes
+omg config apply desired.json --yes --approve <plan_hash>  # apply the approved plan
+omg profile export backup.json             # export connected device settings
+```
+
+## Supported devices and verification
+
+“Implemented” means the code path exists. It does not imply live verification on every model. Synthetic tests use captured or generated packets through mock links. See each linked protocol document for details.
+
+| Device family | CLI surface | Current evidence and limits |
+| --- | --- | --- |
+| Mercury K1 / K1 Pro / K1 Lite / K98 Pro / NP series, wired USB | `omg kb916` | Reads and selected writes are live-verified on a K1 Pro. Screen writes are unavailable. See [khub916 protocol notes](docs/protocol-khub916.md). |
+| K1/K98 wireless dongle | None for normal use | Transport code exists, but no hardware verification. |
+| Mercury HE keyboards, including V60/V75 variants | `omg kb` | Protocol and CLI paths are implemented and tested; live verification on HE hardware is pending. See [HE protocol notes](docs/protocol-he-v2.md). |
+| HE analog interface, SparkPlayJoy 6×21 | `omg kb travel-matrix` | Read-only implementation; live board verification is pending. See [SparkPlayJoy protocol notes](docs/protocol-sparkplayjoy.md). |
+| Mercury M/X mice with Compx chipset | `omg mouse` | Protocol and config paths are implemented and tested; live mouse verification is pending. See [Compx mouse protocol notes](docs/protocol-compx-mouse.md). |
+
+`omg devices` reports detected supported HID devices. Use `--device <selector>` to choose a device explicitly when more than one matches.
+
+## Install and build
+
+The repository does not ship an install script or prebuilt binary. Install from a checkout with Rust 1.85 or newer:
+
+```sh
+git clone https://github.com/quangdang46/oh-my-gravastar.git
+cd oh-my-gravastar
+cargo install --path crates/omg
+```
+
+To build without installing into `PATH`:
+
+```sh
+cargo build --release -p omg
+./target/release/omg --help
+```
+
+On Ubuntu, CI installs the native libraries used by the Rust workspace before building:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y libudev-dev libasound2-dev pkg-config
+```
+
+The HID backend and OS-specific permissions vary. Read [Platform notes](docs/platforms.md) before connecting a device.
+
+## Command reference
+
+Run `omg --help` or append `--help` to any command for its options. The main surfaces are:
+
+| Command | Use |
+| --- | --- |
+| `omg devices` | List detected GravaStar devices |
+| `omg probe` | Run a read-only diagnostic probe; `--deep` adds a SparkPlayJoy read |
+| `omg kb` | Read and configure Mercury HE keyboards |
+| `omg kb916` | Read and configure supported wired K1/K98 devices |
+| `omg mouse` | Read and configure supported Compx mice |
+| `omg profile` | Export or import supported settings as schema-v1 JSON |
+| `omg config` | Get, validate, diff, verify, plan, and apply desired-state JSON |
+| `omg plan` | Create, validate, apply, and roll back multi-step plans |
+| `omg cli-schema` | Print the JSON schema for a command's arguments and output |
+| `omg device` | Inspect device catalogs, capabilities, and connection status |
+| `omg runtime` | Start or stop supported live lighting sessions |
+
+### Device selection
+
+`--device` accepts a HID path, a VID:PID selector, or a unique case-insensitive substring of the product or manufacturer string. Hex IDs may include `0x`; all-digit values are treated as decimal. If exactly one supported device matches, `omg` selects it automatically.
+
+```sh
+omg devices --json
+omg kb916 info --device 0x258A:0x010C --json
+omg probe --device "Gaming Keyboard" --json
+```
+
+### Desired-state configuration
+
+The `config` workflow uses [the shared device-config schema](docs/device-config-schema.md) and `schemas/device-config.schema.json`. It keeps validation separate from hardware access:
+
+```sh
+omg config schema                         # print the Draft 2020-12 schema
+omg config get > current.json             # read supported state from a connected K1/K98
+omg config validate desired.json          # validate locally; no HID access
+omg config diff desired.json              # compare the document with live state
+omg config verify desired.json             # validate coverage and compare with live state
+omg config apply desired.json              # dry run: plan plus plan_hash, no writes
+omg config apply desired.json --yes --approve <plan_hash>
+omg config rollback <snapshot-id> --yes   # restore the saved pre-apply snapshot
+```
+
+`config apply` writes only sections with implemented support. It reports unsupported sections as `not_applied`. Before the first write, it saves a rollback snapshot. The approval hash must match the dry-run plan. `config get`, `diff`, and `verify` currently read the khub916 wired device path.
+
+### Keyboard and mouse examples
+
+The HE keyboard commands below require a supported HE device. A write example is shown with `--yes` so it cannot be mistaken for a read-only operation.
+
+```sh
+omg kb info --json
+omg kb layout --json
+omg kb live 1 --json
+omg kb perf get 1 2 --json
+omg kb light get 0 --json
+omg kb travel-matrix --watch
+omg kb keys set 1 2 0x1E --yes --json
+```
+
+K1/K98 wired commands include keymap, lighting, macro, and diagnostics surfaces:
+
+```sh
+omg kb916 info --json
+omg kb916 keys --layer 1 --json
+omg kb916 profile get --json
+omg kb916 light get --json
+omg kb916 macro list --json
+omg kb916 doctor fn --json
+omg kb916 light gif anim.gif --yes
+omg kb916 light music --yes
+```
+
+Compx mouse examples:
+
+```sh
+omg mouse info --json
+omg mouse battery --json
+omg mouse config --json
+omg mouse set polling 1000 --yes --json
+```
+
+Use each command's `--help` for complete arguments. Image and music lighting streams are long-lived writes. They require `--yes`, restore the previous lighting state on normal exit or Ctrl-C, and must not be force-killed. See the incident guidance in [AGENTS.md](AGENTS.md) before using these paths.
+
+### Profiles
+
+```sh
+omg profile export backup.json
+omg profile export backup.json --full
+omg profile import backup.json --dry-run
+omg profile import backup.json --yes
+```
+
+Profile import validates the document, matches the device by protocol and identity fields, saves a pre-import backup, then applies supported changes. khub916 and SparkPlayJoy profile data are export-only; whole-profile import is not implemented for those paths.
+
+## Safety model
+
+The write safeguards are enforced in code. They are not a substitute for checking the exact device and planned change.
+
+| Rule | What the CLI does |
+| --- | --- |
+| Opt-in writes | Mutations require `--yes`; desired-state apply also requires its dry-run approval hash |
+| Read-back | Mutations verify by reading values back where the device protocol allows it |
+| Range checks | Performance values, palette indices, and writable mouse flash ranges are validated before sending |
+| Trustworthy base | Full-table edits stop if the initial read is empty, short, failed, or contains values that cannot safely be edited |
+| Unknown values | Unknown keymap tags remain opaque and byte-preserved; they are not offered as editable values |
+| Blacklisted commands | Dangerous reset, firmware, pairing, RF, bootloader, and unsupported khub916 writes are not implemented |
+| Device privacy | Serial numbers are not emitted in normal output |
+
+`kb polling set` is a documented verification exception: the keyboard restarts and may leave the bus before read-back. The CLI reports that result as unverified instead of treating it as a verified write.
+
+## Architecture
+
+The workspace keeps device discovery separate from protocol commands. Protocol crates accept injected links so packet tests do not need a live keyboard or mouse.
+
+| Crate | Responsibility |
+| --- | --- |
+| `omg-hid` | HID discovery, device identity, and link transport |
+| `omg-proto-he` | HE keyboard v2 protocol |
+| `omg-proto-khub916` | K1/K98 wired protocol and documented wireless transport path |
+| `omg-proto-mouse` | Compx mouse protocol |
+| `omg-proto-sparkplayjoy` | Read-only 6×21 analog protocol |
+| `omg-model` | Key labels, layouts, and model data |
+| `omg-music` | Audio analysis and lighting frames for the CLI runtime |
+| `omg` | CLI, JSON output, plans, profiles, and device workflows |
+| `omg-tui` | Separate terminal interface crate; parity with the CLI is not complete |
+| `web/` | Vite/WebHID PWA with confirmation and snapshot safeguards |
+
+The dependency direction is `omg` → protocol/model crates → `omg-hid`. The HID crate does not issue protocol commands. See [AGENTS.md](AGENTS.md) for the full layout and rules.
+
+## Platform notes
+
+| OS | HID path | Notes |
+| --- | --- | --- |
+| macOS | hidapi / IOHIDManager | Terminal or app permissions may be required; details in [docs/platforms.md](docs/platforms.md). |
+| Linux | hidraw | A udev `uaccess` rule is recommended for non-root access. |
+| Windows | HIDClass through hidapi | No vendor driver is required for the documented device paths. |
+
+The web PWA uses WebHID and therefore requires a supported Chromium-based browser. Native CLI access and browser access use separate permission systems.
+
+## Troubleshooting
+
+| Symptom | Likely cause | What to try |
+| --- | --- | --- |
+| `omg devices` finds nothing | Device permission, cable, interface, or unsupported model | Check the USB connection and [OS permission notes](docs/platforms.md); run `omg probe --json` after discovery works |
+| A write stops before sending | Missing `--yes`, invalid range, unsupported command, or unsafe table base | Read the error, inspect the current state, and do not replace an unreadable table with defaults |
+| `config apply` says approval is missing or stale | The submitted hash does not match the current dry-run plan | Re-run `omg config apply <file>`, review the new plan, and approve its exact hash |
+| A write is reported unverified | The device restarted or its protocol does not provide a usable read-back | Treat the result as unverified; do not claim the value persisted |
+| A K1/K98 wireless device is unsupported | Wireless transport lacks live hardware verification | Connect a supported wired device; wireless verification is still pending |
+| WebHID cannot connect | Browser or OS does not expose the selected HID interface | Use a supported Chromium browser and review the Web PWA's connection state |
+| A stream was interrupted forcefully | The lighting restore handler may not have run | Do not force-kill stream commands; if state looks wrong, follow the recovery notes in [AGENTS.md](AGENTS.md) |
+
+## Limitations
+
+- K1/K98 screen writes and unsupported khub916 mutations remain unavailable.
+- K1/K98 wireless transport has no live hardware verification.
+- HE keyboard and Compx mouse paths need live hardware verification on their target devices.
+- SparkPlayJoy support is read-only; live verification on a V75-family board is pending.
+- Profile import support differs by protocol. khub916 and SparkPlayJoy are export-only.
+- `omg-tui` is a separate, incomplete interface. Agent workflows should use the CLI.
+- The WebHID PWA requires browser support and does not replace native HID permissions.
+
+Hardware claims in this README distinguish code-verified, synthetic-tested, and live-verified behavior. Consult the linked protocol documents for evidence details.
+
+## FAQ
+
+### Does `omg` write settings automatically?
+
+No. Read commands do not write. Mutations require `--yes`; `config apply` also requires the hash from a dry run.
+
+### Can an agent use `omg` without a connected device?
+
+Yes for offline commands such as `omg config schema`, `omg config validate`, and `omg cli-schema`. Device reads and writes require a supported connected device.
+
+### Does `--json` work for every command?
+
+Data-emitting commands support `--json`. `omg cli-schema` always emits JSON. Use `omg <command> --help` to check command-specific flags.
+
+### Can I restore an exported profile on any GravaStar device?
+
+No. Import support depends on the protocol and implemented write paths. khub916 and SparkPlayJoy profiles are export-only today.
+
+### Is K1/K98 wireless supported?
+
+The transport code exists, but it has not been verified on wireless hardware. The verified K1 Pro path is wired USB.
+
+### Which devices have been tested live?
+
+Selected K1 Pro reads and writes, plus one still-image and check-pattern LED run, have live verification. HE keyboards, SparkPlayJoy travel, and Compx mouse behavior still need hardware verification. See the protocol documents for details.
 
 ## Development
 
+Run the same checks used by CI from the repository root:
+
 ```sh
-cargo build            # debug build
-cargo clippy           # workspace lints (clippy::all = warn)
-cargo test             # unit tests incl. codec tests with mock Link
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python -m pip install -r schemas/requirements.txt
+python schemas/test_schema.py
+npm --prefix web ci
+npm --prefix web run build
+npm --prefix web test
+npm --prefix web run smoke
 ```
 
-Workspace layout and contribution rules: [AGENTS.md](AGENTS.md).
-Protocol specifications: [docs/](docs/). Design and milestone plan:
-[docs/plan.md](docs/plan.md). Issue tracker (beads): `br list`, TUI `bv`.
+The CI workflow is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Protocol behavior should be tested with captured or synthetic packets through mock links, not a live device. Read [docs/plan.md](docs/plan.md) and [AGENTS.md](AGENTS.md) before changing device behavior.
+
+## Project notes
+
+`omg` is not affiliated with GravaStar. “GravaStar” is a trademark of its owner. This project reimplements documented or publicly observable device protocols and does not redistribute vendor software, firmware, or artwork.
