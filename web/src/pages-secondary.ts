@@ -756,7 +756,9 @@ function renderConfig(root: HTMLElement): void {
   renderProfileHistory(root);
 }
 
-// ── Page: Rhythm (vendor rhythm — MusicMAxisPlug companion) ────────────
+// ── Page: Rhythm — redirect stub (vendor rhythm page; music-reactive
+//    lighting lives on the Music page now). Kept only so legacy
+//    #/rhythm deep links land somewhere honest.
 
 function renderRhythm(root: HTMLElement): void {
   root.replaceChildren();
@@ -930,7 +932,7 @@ export type SecondaryPageId = 'basic' | 'config' | 'rhythm' | 'setting' | 'custo
 export const SECONDARY_PAGES: readonly { id: SecondaryPageId; path: string; title: string }[] = [
   { id: 'basic', path: '/basic', title: 'Keyboard layout' },
   { id: 'config', path: '/config', title: 'Backup & restore' },
-  { id: 'rhythm', path: '/rhythm', title: 'Music lighting' },
+  { id: 'rhythm', path: '/rhythm', title: 'Music lighting (redirect)' },
   { id: 'setting', path: '/setting', title: 'Sleep timer' },
   { id: 'customconfig', path: '/customconfig', title: 'Custom config (JSON)' },
 ] as const;

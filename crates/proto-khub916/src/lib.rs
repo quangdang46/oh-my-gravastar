@@ -919,16 +919,24 @@ impl Khub916 {
     /// §Safety 6). [`Self::write_keymap`] cannot tell a complete table from
     /// a truncated one — it zero-pads to 128 either way — so a caller that
     /// built `values` from a short read would wipe the tail and still get a
-    /// `verified` result. Here the base read is validated first:
+    /// `verified` result. Here the base read is validated first, fail
+    /// closed:
     ///
     /// - an **empty** base read is an error (device/garbled reply);
+    /// - the cross-arg completeness reference must exist and agree — a
+    ///   missing reference aborts rather than trusting a non-empty read;
     /// - an edit addressing a slot outside the base is an error (the slot
     ///   does not exist on this model — refuse rather than grow the table);
-    /// - a base **shorter** than the expected per-model count is caught by
-    ///   the cross-arg check below.
+    /// - **unknown-tag gate** (§Safety 6/7): after `edit`, every slot whose
+    ///   value *changed* must decode to a known tag, and no untouched slot
+    ///   may change. Opaque values (e.g. tag `0x08` on the Fn layer) are
+    ///   carried through byte-identical and refused as edit targets —
+    ///   never defaulted to 0.
     ///
     /// `edit` receives the base and mutates it in place. It runs *after*
-    /// validation, so an edit closure cannot paper over a bad read.
+    /// base validation, so an edit closure cannot paper over a bad read;
+    /// the unknown-tag gate runs after `edit` (it needs the diff), still
+    /// before any byte is sent.
     pub fn write_keymap_rmw<F>(&mut self, layer: u8, system: u8, edit: F) -> Result<WriteOutcome>
     where
         F: FnOnce(&mut Vec<u32>) -> Result<()>,
@@ -940,19 +948,24 @@ impl Khub916 {
                 "khub916 keymap read for arg 0x{arg:02X} returned no entries — refusing to write"
             );
         }
-        // The device reports one fixed slot count per model for every arg,
-        // so compare against the other layers before trusting this one.
-        // Args with a different count mean a partial read.
+        let base = values.clone();
+        // Fail closed: without a cross-arg reference a truncated read is
+        // indistinguishable from a complete one, and `write_keymap` would
+        // zero-pad the missing tail and still report `verified`.
         let reference = self.keymap_slot_count_reference(arg)?;
-        if let Some(n) = reference {
-            if values.len() != n {
-                bail!(
-                    "khub916 keymap read for arg 0x{arg:02X} returned {} entries but this \
-                     keyboard reports {n} for its other key sets — the read looks \
-                     incomplete, refusing to write",
-                    values.len()
-                );
-            }
+        let Some(n) = reference else {
+            bail!(
+                "khub916 keymap completeness reference reads empty (arg 0x{arg:02X} probe) \
+                 — refusing to write without a trustworthy base (AGENTS.md §Safety 6)"
+            );
+        };
+        if values.len() != n {
+            bail!(
+                "khub916 keymap read for arg 0x{arg:02X} returned {} entries but this \
+                 keyboard reports {n} for its other key sets — the read looks \
+                 incomplete, refusing to write",
+                values.len()
+            );
         }
         edit(&mut values)?;
         if values.len() > KEYMAP_ENTRIES {
@@ -961,13 +974,42 @@ impl Khub916 {
                 values.len()
             );
         }
+        if values.len() < base.len() {
+            bail!(
+                "khub916 keymap edit shrank the table from {} to {} entries — refusing to write",
+                base.len(),
+                values.len()
+            );
+        }
+        // Unknown-tag gate: only slots the edit actually changed may be
+        // new, and the new value must decode to a known tag. Untouched
+        // opaque slots (tag 0x08 Fn values) pass through byte-identical.
+        for (i, (&old, &new)) in base.iter().zip(values.iter()).enumerate() {
+            if old == new {
+                continue;
+            }
+            if matches!(decode_key_value(old), KeyValue::Unknown { .. }) {
+                bail!(
+                    "khub916 keymap slot {i} (arg 0x{arg:02X}) holds opaque value \
+                     0x{old:08X} (unknown tag) — refusing to overwrite it; opaque \
+                     slots are preserved byte-identical (AGENTS.md §Safety 7)"
+                );
+            }
+            if matches!(decode_key_value(new), KeyValue::Unknown { .. }) {
+                bail!(
+                    "khub916 keymap slot {i} (arg 0x{arg:02X}): new value 0x{new:08X} \
+                     has an unknown tag — refusing to write an undocumented \
+                     encoding (AGENTS.md §Safety 7)"
+                );
+            }
+        }
         self.write_keymap(layer, system, &values)
     }
 
     /// Slot count reported by a *different* arg, used by
     /// [`Self::write_keymap_rmw`] as a completeness reference; `None` when
-    /// that probe reads empty (portable models that leave a layer unused),
-    /// in which case a non-empty base is all that can be checked.
+    /// that probe reads empty (portable models that leave a layer unused).
+    /// RMW callers treat `None` as abort (fail closed).
     ///
     /// The device reports one fixed slot count per model for every arg
     /// (K1 Pro: 126), so a count that disagrees with any other arg means a
@@ -1997,9 +2039,11 @@ mod tests {
     #[test]
     fn rmw_applies_edit_and_verifies() {
         // Base read (arg 0) + reference probe (arg 1) + read-back (arg 0).
+        // Edit target decodes to a known tag (tag 0x00 Normal) so it
+        // passes the §Safety 7 gate; 0x08000000 would be opaque tag 0x08.
         let base: Vec<u32> = (0..126).map(|i| 0x1000 + i).collect();
         let mut edited = base.clone();
-        edited[4] = 0x0800_0000;
+        edited[4] = 0x000E_0029;
         let link = MockLink::new(vec![
             Ok(keymap_read_response(0, &base)),   // base read
             Ok(keymap_read_response(1, &base)),   // reference probe
@@ -2009,7 +2053,7 @@ mod tests {
         let mut kb = Khub916::new(Box::new(link), 6);
         let out = kb
             .write_keymap_rmw(0, 0, |values| {
-                values[4] = 0x0800_0000;
+                values[4] = 0x000E_0029;
                 Ok(())
             })
             .unwrap();
@@ -2019,7 +2063,7 @@ mod tests {
         assert_eq!(sh.feature_writes.len(), 1);
         assert_eq!(
             &sh.feature_writes[0].1[7 + 4 * 4..7 + 4 * 4 + 4],
-            &0x0800_0000u32.to_be_bytes()
+            &0x000E_0029u32.to_be_bytes()
         );
         // Untouched slots survive byte-identically.
         assert_eq!(
@@ -2086,26 +2130,98 @@ mod tests {
     }
 
     #[test]
-    fn rmw_reference_probe_is_skipped_when_empty() {
-        // A model that leaves arg 1 unused reports an empty Fn layer; that
-        // must not block editing arg 0 (no reference available).
+    fn rmw_refuses_when_reference_probe_reads_empty() {
+        // Fail closed (§Safety 6): with no cross-arg reference a short
+        // read is indistinguishable from a complete one, so RMW aborts
+        // before any write byte is sent.
         let base: Vec<u32> = vec![0x2900; 126];
+        let link = MockLink::new(vec![
+            Ok(keymap_read_response(0, &base)), // base read
+            Ok(keymap_read_response(1, &[])),   // probe: empty reference
+        ]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        let err = kb
+            .write_keymap_rmw(0, 0, |values| {
+                values[0] = 0x29;
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("trustworthy base"), "unexpected error: {err}");
+        assert!(shared.borrow().feature_writes.is_empty());
+    }
+
+    #[test]
+    fn rmw_refuses_editing_opaque_unknown_tag_slot() {
+        // Tag 0x08 Fn-layer values are undocumented/opaque (AGENTS.md
+        // incident log): overwriting one must be refused, while leaving
+        // it untouched carries it through byte-identical.
+        let mut base: Vec<u32> = vec![0x0000_0004; 126];
+        base[4] = 0x0802_0000; // opaque tag-0x08 slot
+        let link = MockLink::new(vec![
+            Ok(keymap_read_response(0, &base)),
+            Ok(keymap_read_response(1, &base)),
+        ]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        let err = kb
+            .write_keymap_rmw(0, 0, |values| {
+                values[4] = 0; // `set key … none` on an opaque slot
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("opaque"), "unexpected error: {err}");
+        assert!(shared.borrow().feature_writes.is_empty());
+    }
+
+    #[test]
+    fn rmw_preserves_untouched_opaque_slots_byte_identical() {
+        let mut base: Vec<u32> = vec![0x0000_0004; 126];
+        base[4] = 0x0802_0000; // opaque tag-0x08 slot, left untouched
         let mut edited = base.clone();
         edited[0] = 0x29;
         let link = MockLink::new(vec![
             Ok(keymap_read_response(0, &base)),   // base read
-            Ok(keymap_read_response(1, &[])),     // probe: Fn layer unused
+            Ok(keymap_read_response(1, &base)),   // reference probe
             Ok(keymap_read_response(0, &edited)), // read-back
         ]);
+        let shared = link.shared();
         let mut kb = Khub916::new(Box::new(link), 6);
-        assert!(
-            kb.write_keymap_rmw(0, 0, |values| {
+        let out = kb
+            .write_keymap_rmw(0, 0, |values| {
                 values[0] = 0x29;
                 Ok(())
             })
-            .unwrap()
-            .verified
+            .unwrap();
+        assert!(out.verified);
+        let sh = shared.borrow();
+        assert_eq!(
+            &sh.feature_writes[0].1[7 + 4 * 4..7 + 4 * 4 + 4],
+            &0x0802_0000u32.to_be_bytes(),
+            "opaque slot must survive byte-identical"
         );
+    }
+
+    #[test]
+    fn rmw_refuses_new_value_with_unknown_tag() {
+        let base: Vec<u32> = vec![0x0000_0004; 126];
+        let link = MockLink::new(vec![
+            Ok(keymap_read_response(0, &base)),
+            Ok(keymap_read_response(1, &base)),
+        ]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        let err = kb
+            .write_keymap_rmw(0, 0, |values| {
+                values[0] = 0xDEAD_BEEF; // tag 0xDE: undocumented
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown tag"), "unexpected error: {err}");
+        assert!(shared.borrow().feature_writes.is_empty());
     }
 
     #[test]

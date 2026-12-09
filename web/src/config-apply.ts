@@ -16,8 +16,8 @@
  *
  * Only the khub916 wired subset is lowered — the same sections the Rust
  * `omg config apply` executes today (keymap patch/replace, macros +
- * binds, settings.sleep_seconds). Everything else reports `not_applied`
- * with the same reasons, never a silent skip.
+ * binds, settings.sleep_seconds, lighting). Everything else reports
+ * `not_applied` with the same reasons, never a silent skip.
  */
 
 import type { PlannedOp, WriteOutcomeLike } from './safety/transaction.ts';
@@ -30,7 +30,19 @@ import {
   type MacroEntry,
   type StepKind,
 } from './proto/macro916.ts';
-import { profileWithSleepSeconds } from './proto/khub916.ts';
+import { profileWithSleepSeconds, decodeKeyValue } from './proto/khub916.ts';
+import {
+  COLOR_MODEL,
+  CUSTOM_LIGHT_SLOTS,
+  buildCustomColors,
+  colorsEqual,
+  decodeLightState,
+  lightModeInfo,
+  parseColor,
+  withGroupColor,
+  withLightMode,
+  type Rgb,
+} from './proto/light.ts';
 
 /** Structural subset of `Khub916Session` this module needs (hid.ts). */
 export interface ConfigSession {
@@ -40,6 +52,10 @@ export interface ConfigSession {
   writeMacroRegion(data: Uint8Array): Promise<WriteOutcomeLike>;
   profile(): Promise<{ raw: Uint8Array }>;
   writeProfile(profile: Uint8Array): Promise<WriteOutcomeLike>;
+  lightColorData(): Promise<Uint8Array>;
+  customLightColors(): Promise<readonly Rgb[]>;
+  writeCustomLightColors(colors: readonly Rgb[]): Promise<WriteOutcomeLike>;
+  writeLightData(data: Uint8Array): Promise<WriteOutcomeLike>;
 }
 
 export interface ConfigSectionPlan {
@@ -78,7 +94,9 @@ export function planConfigSections(doc: Record<string, unknown>): ConfigSectionP
       } else if (key === 'settings' && modeStr === '') {
         ok = true;
       } else if (key === 'lighting') {
-        why = 'lighting apply lowering not yet wired to desired-state';
+        // khub916 lighting IS the `kb916 light apply` schema (always a
+        // patch — `lighting.mode` inside the section is the effect id).
+        ok = true;
       } else if (key === 'advanced_keys') {
         why = 'advanced_keys apply lowering not yet wired to desired-state';
       } else {
@@ -200,6 +218,9 @@ export const NEEDED_SNAPSHOT: Record<string, SnapshotSectionName[]> = {
   macros: ['macro', 'keymap'],
   // settings.sleep_seconds rewrites the profile blob.
   settings: ['profile'],
+  // lighting writes custom colours (cmd 6), the profile blob (cmd 4)
+  // and the light-data blob (cmd 10).
+  lighting: ['lighting', 'profile'],
 };
 
 /** Deterministic JSON: object keys sorted recursively (arrays keep order). */
@@ -285,6 +306,28 @@ function hasOpaqueSteps(e: MacroEntry): string | null {
   return null;
 }
 
+/** §Safety 7 gate (mirrors the Rust `write_keymap_rmw` unknown-tag
+ *  gate): a changed slot must hold a known-tag value today and take a
+ *  known-tag value tomorrow. Unchanged opaque slots pass through
+ *  byte-identical; an *edit* of an opaque slot — or writing an
+ *  undocumented encoding into a known slot — aborts before any byte
+ *  is sent. */
+function assertKeymapSlotEditable(old: number, next: number, idx: number): void {
+  if ((old >>> 0) === (next >>> 0)) return;
+  if (old !== 0 && decodeKeyValue(old >>> 0).kind === 'unknown') {
+    throw new Error(
+      `keymap slot ${idx} holds opaque value 0x${(old >>> 0).toString(16)} (unknown tag) — ` +
+        'refusing to overwrite it; opaque slots are preserved byte-identical (§Safety 7)',
+    );
+  }
+  if (next !== 0 && decodeKeyValue(next >>> 0).kind === 'unknown') {
+    throw new Error(
+      `keymap slot ${idx}: new value 0x${(next >>> 0).toString(16)} has an unknown tag — ` +
+        'refusing to write an undocumented encoding (§Safety 7)',
+    );
+  }
+}
+
 async function applyKeymapPatch(
   session: ConfigSession,
   km: Record<string, unknown>,
@@ -305,6 +348,7 @@ async function applyKeymapPatch(
     if (idx >= values.length) {
       throw new Error(`keymap index ${idx} out of range: arg has ${values.length} slots`);
     }
+    assertKeymapSlotEditable(base[idx] ?? 0, v, idx);
     values[idx] = v;
   }
   return session.writeKeymap(layer, system, values);
@@ -327,6 +371,12 @@ async function applyKeymapReplace(
     throw new Error(
       `keymap replace: config has ${wants.length} values but device reports ${base.length} slots`,
     );
+  }
+  // §Safety 7: a replace doc must not overwrite/zero opaque slots
+  // (unknown tag, e.g. tag 0x08 on the Fn layer) — they are preserved
+  // byte-identical; a desired value differing there aborts the apply.
+  for (let i = 0; i < base.length; i++) {
+    assertKeymapSlotEditable(base[i] ?? 0, wants[i] ?? 0, i);
   }
   return session.writeKeymap(layer, system, wants);
 }
@@ -458,11 +508,101 @@ async function applySleepSeconds(
   return session.writeProfile(blob);
 }
 
+/** Apply the khub916 `lighting` section — port of the Rust
+ *  `kb916_light::apply_lighting` sequence (cmd 6 → cmd 4 → cmd 10, each
+ *  read-back verified by the session). The section value IS the
+ *  `kb916 light apply` config (`docs/lighting-schema.md`); there is no
+ *  section `mode` — `lighting.mode` here is the effect id. Field
+ *  resolution errors throw before any byte is sent; a failed/unverified
+ *  step throws so the transaction stops and reports honestly. */
+async function applyLighting(
+  session: ConfigSession,
+  section: Record<string, unknown>,
+): Promise<WriteOutcomeLike> {
+  const has = (k: string): boolean => section[k] !== undefined;
+  if (
+    !has('mode') && !has('speed') && !has('brightness') &&
+    !has('color_model') && !has('color') && !has('keys')
+  ) {
+    throw new Error('light config is empty — nothing to apply');
+  }
+  if (has('color_model') && section.color_model !== 1 && section.color_model !== 2) {
+    throw new Error('color_model must be 1 (monochrome) or 2 (mixing)');
+  }
+  const profile = await session.profile();
+  const lightBlob = await session.lightColorData();
+  const customNow = await session.customLightColors();
+  const current = decodeLightState(profile.raw);
+  if (current === null) {
+    throw new Error('khub916 profile too short to decode light state');
+  }
+  const mode = has('mode') ? (section.mode as number) : current.mode;
+  const modeInfo = lightModeInfo(mode);
+  const speed = has('speed') ? (section.speed as number) : current.speed;
+  const brightness = has('brightness') ? (section.brightness as number) : current.brightness;
+  let colorModel: number;
+  if (has('color_model')) colorModel = section.color_model as number;
+  else if (has('color')) colorModel = COLOR_MODEL.MONOCHROME;
+  else if (has('mode')) colorModel = modeInfo?.defaultColorModel ?? current.colorModel;
+  else colorModel = current.colorModel;
+  if (has('color') && colorModel !== COLOR_MODEL.MONOCHROME) {
+    throw new Error("'color' only applies with color_model 1 (monochrome)");
+  }
+  if (speed > 20 || brightness > 20) {
+    throw new Error('speed/brightness must be ≤ 20 (vendor limit)');
+  }
+  // Profile blob built BEFORE any write (bad mode fails untouched).
+  const profileBlob = withLightMode(profile.raw, mode, speed, brightness, colorModel);
+  let groupBlob: Uint8Array | null = null;
+  if (has('color') && colorModel === COLOR_MODEL.MONOCHROME) {
+    const c = parseColor(section.color, 'color');
+    groupBlob = withGroupColor(lightBlob, mode, c);
+    if (groupBlob === null) {
+      throw new Error(
+        `mode ${mode} has no colour group in the ${lightBlob.length}-byte light blob ` +
+          '(vendor: modes 0/19/275/277 and ids ≥23 carry no group)',
+      );
+    }
+  }
+  let newCustom: Rgb[] | null = null;
+  let customUnchanged = false;
+  if (has('keys')) {
+    newCustom = buildCustomColors(
+      section.keys as Parameters<typeof buildCustomColors>[0],
+      customNow,
+    );
+    customUnchanged = colorsEqual(newCustom, customNow);
+  }
+  let last: WriteOutcomeLike = { verified: true };
+  if (newCustom !== null && !customUnchanged) {
+    last = await session.writeCustomLightColors(newCustom);
+    if (last.verified === false) {
+      throw new Error('lighting custom_colors write not verified by read-back');
+    }
+  }
+  const profileUnchanged =
+    profileBlob.length === profile.raw.length &&
+    profileBlob.every((b, i) => b === profile.raw[i]);
+  if (!profileUnchanged) {
+    last = await session.writeProfile(profileBlob);
+    if (last.verified === false) {
+      throw new Error('lighting profile write not verified by read-back');
+    }
+  }
+  if (groupBlob !== null) {
+    last = await session.writeLightData(groupBlob);
+    if (last.verified === false) {
+      throw new Error('lighting group_color write not verified by read-back');
+    }
+  }
+  return last;
+}
+
 /**
  * Lower a validated khub916 doc into transaction ops. Order matches the
- * Rust apply: keymap → macros (incl. binds) → settings. Ops for sections
- * the plan marked `not_applied` are never produced — the caller reports
- * them separately.
+ * Rust apply: keymap → macros (incl. binds) → lighting → settings. Ops
+ * for sections the plan marked `not_applied` are never produced — the
+ * caller reports them separately.
  */
 export function configToOps(
   doc: Record<string, unknown>,
@@ -493,6 +633,17 @@ export function configToOps(
       label: `macros (${macros.length} entr${macros.length === 1 ? 'y' : 'ies'})`,
       payload: macros,
       apply: () => applyMacros(session, macros as Record<string, unknown>[]),
+    });
+  }
+
+  const lighting = doc.lighting as Record<string, unknown> | undefined;
+  if (lighting && typeof lighting === 'object') {
+    ops.push({
+      type: 'light_write',
+      section: 'lighting',
+      label: 'lighting (mode/colour/custom colours)',
+      payload: lighting,
+      apply: () => applyLighting(session, lighting),
     });
   }
 

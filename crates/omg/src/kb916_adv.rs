@@ -134,6 +134,31 @@ fn read_state(kb: &mut omg_proto_khub916::Khub916) -> Result<(Vec<u8>, Vec<u32>)
     Ok((blob, keymap))
 }
 
+/// Read the cmd-146 history blob **twice** and require both reads to
+/// agree byte-for-byte after normalization, before planning an adv-key
+/// write on it (§Safety 6). Within ~60 s after a cmd-18 write this
+/// firmware returns unrelated firmware-memory pages for cmd 146
+/// (live-tested, `docs/advkeys-schema.md`) — a single garbage read
+/// zero-padded into a 512-byte write-back would fabricate history.
+/// Two disagreeing reads abort; stable content (even mid-window stable
+/// garbage) cannot be distinguished here, hence the double-read is the
+/// documented ceiling of this gate until bead dd0 resolves cmd-18.
+fn read_validated_blob(kb: &mut omg_proto_khub916::Khub916) -> Result<Vec<u8>> {
+    let first = kb.adv_key_config()?;
+    advkey::validate_blob_base(&first)?;
+    let second = kb.adv_key_config()?;
+    advkey::validate_blob_base(&second)?;
+    if advkey::normalize_blob(&first) != advkey::normalize_blob(&second) {
+        bail!(
+            "khub916 adv-key history read disagreed with itself on re-read — the \
+             device cmd-146 read-back is unstable right now (known ~60 s window \
+             after a cmd-18 write); refusing to plan on an untrustworthy base, \
+             retry shortly (AGENTS.md §Safety 6)"
+        );
+    }
+    Ok(first)
+}
+
 fn list_json(device: &omg_hid::DeviceInfo, blob: &[u8], keymap: &[u32]) -> Value {
     let entries = advkey::history_entries(blob);
     let bindings = advkey::scan_adv_bindings(keymap);
@@ -343,8 +368,12 @@ pub fn cmd(cli: &Cli, command: &Kb916Adv) -> Result<ExitCode> {
             // Read state, plan purely, then perform the vendor's two
             // writes in order: keymap (cmd 3, sendKeyConfiguration
             // header) then history blob (cmd 18). Each is read-back
-            // verified inside the proto crate.
-            let (blob, keymap) = read_state(&mut kb)?;
+            // verified inside the proto crate. The history base is
+            // double-read validated first (§Safety 6): a cmd-146 read
+            // inside the known post-cmd-18 garbage window must never
+            // become the planning base.
+            let blob = read_validated_blob(&mut kb)?;
+            let keymap = kb.key_values(0)?;
             let plan = match command {
                 Kb916AdvSet::Mt {
                     key,
@@ -450,7 +479,22 @@ pub fn cmd(cli: &Cli, command: &Kb916Adv) -> Result<ExitCode> {
                     history_outcome.command, history_note
                 );
             }
-            Ok(ExitCode::SUCCESS)
+            // Honest exit: an unverified history write means the binding
+            // may silently do nothing (cmd-18 persistence is unconfirmed
+            // on K1 Pro — bead dd0). Report success only when both
+            // writes verified, matching the HE/mouse unverified→exit-1
+            // convention; scripts must not read this as success.
+            if history_verified && keymap_outcome.verified {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!(
+                    "error: adv-key set not fully verified (keymap={}, history={}) — \
+                     treat the binding as not applied until `omg kb916 adv list` \
+                     confirms it",
+                    keymap_outcome.verified, history_verified
+                );
+                Ok(ExitCode::from(1))
+            }
         }
     }
 }

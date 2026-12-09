@@ -22,6 +22,7 @@ use omg_hid::{find_devices, DeviceInfo};
 use omg_proto_khub916::macro916::{self, MacroEntry};
 use serde_json::{json, Value};
 
+use crate::kb916_light;
 use crate::kb916_macro;
 use crate::{device_matches, kb916_session, parse_kb916_key_value, print_json, Cli, Yes};
 
@@ -234,10 +235,10 @@ fn plan_sections(doc: &Value) -> Vec<SectionPlan> {
             ("khub916", "keymap", "patch") | ("khub916", "keymap", "replace") => (true, ""),
             ("khub916", "macros", "") => (true, ""),
             ("khub916", "settings", "") => (true, ""),
-            ("khub916", "lighting", _) => (
-                false,
-                "lighting apply lowering not yet wired to desired-state",
-            ),
+            // khub916 lighting IS the `kb916 light apply` schema
+            // (docs/device-config-schema.md §4) — lowered through the same
+            // verified cmd 6→4→10 sequence.
+            ("khub916", "lighting", _) => (true, ""),
             ("khub916", "advanced_keys", _) => (
                 false,
                 "advanced_keys apply lowering not yet wired to desired-state",
@@ -463,6 +464,45 @@ fn mouse_lighting_to_light(l: &Value) -> Result<omg_proto_mouse::Light> {
 /// read-modify-write path. Rollback snapshots are captured separately
 /// *before* this runs — see `snap_khub916` — so a write-then-verify
 /// failure can never lose the pre-write state.
+/// Apply the khub916 `lighting` section through the verified
+/// `kb916 light apply` sequence (cmd 6 custom colours → cmd 4 profile →
+/// cmd 10 group colour). The section value is parsed with the exact
+/// `LightConfig` rules of `omg kb916 light apply` (`parse_light_config`)
+/// so both surfaces enforce one contract; there is no section `mode`
+/// here — this section is always a patch. Rollback snapshots are
+/// captured separately *before* this runs — see `snap_khub916`.
+fn apply_khub_lighting(
+    kb: &mut omg_proto_khub916::Khub916,
+    section: &Value,
+) -> Result<Vec<String>> {
+    let text = serde_json::to_string(section)?;
+    let cfg = kb916_light::parse_light_config(&text)?;
+    let report = kb916_light::apply_lighting(kb, &cfg)?;
+    let mut lines = Vec::new();
+    for s in &report.steps {
+        let step = s["step"].as_str().unwrap_or("?");
+        if let Some(err) = s["error"].as_str() {
+            lines.push(format!("lighting {step}: FAILED — {err}"));
+        } else if let Some(why) = s["skipped"].as_str() {
+            lines.push(format!("lighting {step}: skipped ({why})"));
+        } else {
+            lines.push(format!(
+                "lighting {step}: {} (cmd {})",
+                if s["verified"].as_bool() == Some(true) {
+                    "verified"
+                } else {
+                    "UNVERIFIED"
+                },
+                s["command"]
+            ));
+        }
+    }
+    if report.failed {
+        bail!("lighting: one or more light writes failed verification");
+    }
+    Ok(lines)
+}
+
 fn apply_khub_keymap(kb: &mut omg_proto_khub916::Khub916, km: &Value) -> Result<Vec<String>> {
     let layer = km["layer"].as_u64().unwrap_or(0) as u8;
     let system = km["system"].as_u64().unwrap_or(0) as u8;
@@ -832,6 +872,26 @@ fn snap_khub916(kb: &mut omg_proto_khub916::Khub916, doc: &Value) -> Result<Valu
         sections.insert(
             "settings".into(),
             json!({"kind":"khub916-profile","raw":hex(&p.raw)}),
+        );
+    }
+    if doc.get("lighting").is_some() {
+        // Lighting writes cmd 6 (custom colours), cmd 4 (profile) and
+        // cmd 10 (light-data blob) — snapshot all three read-backs so
+        // rollback can restore the exact pre-apply lighting state.
+        let p = kb.profile()?;
+        let blob = kb.light_color_data()?;
+        let custom = kb.custom_light_colors()?;
+        sections.insert(
+            "lighting".into(),
+            json!({
+                "kind": "khub916-lighting",
+                "profile": hex(&p.raw),
+                "light_data": hex(&blob),
+                "custom": custom
+                    .iter()
+                    .map(|c| json!({"r": c.r, "g": c.g, "b": c.b}))
+                    .collect::<Vec<_>>(),
+            }),
         );
     }
     Ok(Value::Object(sections))
@@ -1345,6 +1405,15 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                             })()
                         );
                     }
+                    if let Some(lighting) = doc.get("lighting") {
+                        section!(
+                            "lighting",
+                            (|| -> SectionOut {
+                                let changes = apply_khub_lighting(kb, lighting)?;
+                                Ok((changes, "applied_verified", false))
+                            })()
+                        );
+                    }
                     if let Some(st) = doc.get("settings") {
                         if let Some(secs) = st.get("sleep_seconds").and_then(Value::as_u64) {
                             section!(
@@ -1597,6 +1666,57 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                         _ => {
                             any_failed = true;
                             results.push(json!({"section":"settings","status":"failed","detail":"profile restore failed"}));
+                        }
+                    }
+                }
+            }
+            if let Some(l) = sections.get("lighting") {
+                if l["kind"].as_str() == Some("khub916-lighting") {
+                    // Restore cmd 6 → cmd 4 → cmd 10 from the snapshot,
+                    // each read-back verified; any failure is reported,
+                    // never silently swallowed.
+                    let restore = (|| -> Result<()> {
+                        let custom: Vec<omg_proto_khub916::Rgb> = l["custom"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .map(|c| omg_proto_khub916::Rgb {
+                                        r: c["r"].as_u64().unwrap_or(0) as u8,
+                                        g: c["g"].as_u64().unwrap_or(0) as u8,
+                                        b: c["b"].as_u64().unwrap_or(0) as u8,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !custom.is_empty() {
+                            let o = kb.write_custom_light_colors(&custom)?;
+                            if !o.verified {
+                                bail!("custom colours read-back mismatch");
+                            }
+                        }
+                        let profile = unhex(l["profile"].as_str().unwrap_or(""))?;
+                        if !profile.is_empty() {
+                            let o = kb.write_profile(&profile)?;
+                            if !o.verified {
+                                bail!("profile read-back mismatch");
+                            }
+                        }
+                        let blob = unhex(l["light_data"].as_str().unwrap_or(""))?;
+                        if !blob.is_empty() {
+                            let o = kb.write_light_data(&blob)?;
+                            if !o.verified {
+                                bail!("light data read-back mismatch");
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match restore {
+                        Ok(()) => results.push(json!({
+                            "section":"lighting","status":"rolled_back","detail":"lighting restored (cmd 6/4/10)",
+                        })),
+                        Err(e) => {
+                            any_failed = true;
+                            results.push(json!({"section":"lighting","status":"failed","detail":format!("{e:#}")}));
                         }
                     }
                 }

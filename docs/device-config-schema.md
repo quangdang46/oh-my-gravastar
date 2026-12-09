@@ -13,12 +13,12 @@ out-of-schema-range light fields are omitted with a stderr warning),
 `omg config diff <file>` prints leaf `{path, doc, device}` differences
 against live state (exit 1 on any diff), `omg config verify <file>`
 adds the apply-coverage report (`not_applied` sections apply cannot
-lower — note `khub916` `lighting` is currently one) and exits 0 only
+lower) and exits 0 only
 when the device already matches, and `omg config apply <file>
 [--dry-run|--yes]` binds the device, runs layer-2 semantic checks
 (slot conflicts, opaque-step preservation, capability gating) and
 prints a per-section plan. **Apply coverage today:** compx `settings`/`lighting` `replace`,
-khub916 `keymap` patch/replace, `macros`, and `settings.sleep_seconds`.
+khub916 `keymap` patch/replace, `macros`, `lighting`, and `settings.sleep_seconds`.
 Everything else is reported `not_applied` with an explicit reason — a
 schema-valid document is never reported as apply-able. The Web validator
 (AJV) and the remaining section lowerings are still pending. JSON Schema
@@ -775,7 +775,8 @@ there's a specific document shape to apply it to:
   (`crates/omg/src/config.rs`). Apply lowering exists for: compx
   `settings`/`lighting` `replace`, khub916 `keymap` patch/replace,
   `macros` (with the `StepKind::Other` fail-closed guard and post-write
-  entry comparison), `macros[].bind`, and `settings.sleep_seconds`.
+  entry comparison), `macros[].bind`, `lighting` (via the verified
+  `kb916 light apply` sequence), and `settings.sleep_seconds`.
   Every other section reports `not_applied` with an explicit reason.
   `apply --yes` captures a read-only snapshot of every section BEFORE
   the first write and persists it as `<id>.snapshots.json` — if the

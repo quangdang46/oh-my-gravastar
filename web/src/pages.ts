@@ -231,18 +231,31 @@ function renderDevice(root: HTMLElement): void {
 
   // Rarely-used pages live here instead of the sidebar (W0 IA —
   // diagnostics, profiles/history and settings are Device concerns).
+  // Links are capability-gated exactly like the dashboard quick actions
+  // (dashboard.ts): a feature this hardware does not support is hidden,
+  // never shown as usable.
+  const caps = getCapabilities({
+    vendorId: app.connected.device.vendorId,
+    productId: app.connected.device.productId,
+    productName: app.connected.device.productName ?? null,
+    uuid: snap.info.uuid,
+    catalogModel: snap.info.catalogModel,
+    catalogName: snap.info.catalogName,
+    screenSize: snap.info.screenSize ?? 0,
+  });
   const more = card('More options');
   const moreLinks = el('div', 'home-links');
-  for (const [path, label] of [
-    ['/config', 'Backup & restore'],
-    ['/customconfig', 'Custom config (JSON)'],
-    ['/basic', 'Keyboard layout info'],
-    ['/diagnostics', 'Diagnostics'],
-    ['/advanced', 'Advanced keys'],
-    ['/music', 'Music lighting'],
-    ['/assistant', 'AI assistant'],
-    ['/setting', 'Sleep timer'],
+  for (const [path, label, feature] of [
+    ['/config', 'Backup & restore', undefined],
+    ['/customconfig', 'Custom config (JSON)', undefined],
+    ['/basic', 'Keyboard layout info', undefined],
+    ['/diagnostics', 'Diagnostics', undefined],
+    ['/advanced', 'Advanced keys', 'adv-keys'],
+    ['/music', 'Music lighting', 'music-reactive'],
+    ['/assistant', 'AI assistant', undefined],
+    ['/setting', 'Sleep timer', undefined],
   ] as const) {
+    if (feature && !isFeatureAvailable(caps, feature)) continue;
     const a = el('a', '', label);
     a.href = `#${path}`;
     moreLinks.append(a);

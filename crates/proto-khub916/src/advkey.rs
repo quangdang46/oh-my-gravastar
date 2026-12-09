@@ -154,6 +154,62 @@ pub fn normalize_blob(blob: &[u8]) -> [u8; ADV_BLOB_BYTES] {
     out
 }
 
+/// Validate a raw cmd-146 read as a trustworthy planning base
+/// (AGENTS.md §Safety 6) and return its normalized 512-byte view.
+///
+/// The vendor reply is the full 512-byte blob (lib.rs/spec cmd 146);
+/// unlike the keymap read, no trailing-zero trim is documented here, so a
+/// short reply is suspicious. Zero-padding is only sound when the cut
+/// falls after the last live byte — and that condition cannot be proven
+/// from the short read alone (the padding invents exactly the bytes that
+/// would prove it). Fail closed instead:
+///
+/// - an **empty** or **oversized** reply aborts;
+/// - a reply shorter than the SOCD+MT regions (400 B) aborts: it cannot
+///   even cover the first two history regions, so the missing bytes are
+///   live region data, not a zero tail;
+/// - a reply that **ends with live (non-zero) data** aborts: with the
+///   known region layout the tail is TGL slots + the cleared footer, so
+///   a cut through non-zero bytes means the device truncated mid-blob
+///   rather than trimming zeros. A reply ending in zeros may be a
+///   legitimate zero-tail trim and passes (normalized zero-padded).
+///
+/// Garbage *content* of the right length (the ~60 s post-cmd-18 window
+/// where cmd 146 returns unrelated firmware pages) is caught by the
+/// caller's double-read agreement check, not here.
+pub fn validate_blob_base(raw: &[u8]) -> Result<[u8; ADV_BLOB_BYTES]> {
+    if raw.is_empty() {
+        bail!(
+            "khub916 adv-key history read returned no bytes — refusing to plan on \
+             an empty base (AGENTS.md §Safety 6)"
+        );
+    }
+    if raw.len() > ADV_BLOB_BYTES {
+        bail!(
+            "khub916 adv-key history read returned {} bytes (> {ADV_BLOB_BYTES}) — \
+             refusing to plan on an oversized base",
+            raw.len()
+        );
+    }
+    if raw.len() < SOCD_REGION_BYTES + MT_REGION_BYTES {
+        bail!(
+            "khub916 adv-key history read returned {} of {ADV_BLOB_BYTES} bytes \
+             (shorter than the SOCD+MT regions) — refusing to plan on a \
+             truncated base (AGENTS.md §Safety 6)",
+            raw.len()
+        );
+    }
+    if raw.last().copied().unwrap_or(0) != 0 {
+        bail!(
+            "khub916 adv-key history read returned {} bytes ending in live \
+             (non-zero) data — the reply looks truncated mid-blob, refusing \
+             to plan on it (AGENTS.md §Safety 6)",
+            raw.len()
+        );
+    }
+    Ok(normalize_blob(raw))
+}
+
 // ── Vendor algorithms (faithful ports) ───────────────────────────────────
 
 /// Vendor `processHistory`: copy `region`, scan slots of `slot` bytes
@@ -247,7 +303,10 @@ fn plan(
     entry: &[u8],
     apply: impl FnOnce(u32 /*base*/, &mut Vec<u32>),
 ) -> Result<AdvPlan> {
-    let mut b = normalize_blob(blob);
+    // §Safety 6: plan only on a trustworthy base — a short/garbled cmd-146
+    // read aborts here instead of being zero-padded into a fabricated
+    // 512-byte write-back.
+    let mut b = validate_blob_base(blob)?;
     // Vendor clears TGL region bytes 110/111 (= blob 510/511) on every
     // adv-key write, whatever kind is being set.
     b[ADV_BLOB_BYTES - 2] = 0;
@@ -800,6 +859,47 @@ mod tests {
         let long = vec![0xCDu8; 600];
         let b2 = normalize_blob(&long);
         assert!(b2.iter().all(|&x| x == 0xCD));
+    }
+
+    #[test]
+    fn validate_blob_base_rejects_empty_and_truncated_reads() {
+        // Empty reply: abort (§Safety 6).
+        assert!(validate_blob_base(&[]).is_err());
+        // Shorter than SOCD+MT (400 B): live region data would be missing.
+        assert!(validate_blob_base(&vec![0u8; 399]).is_err());
+        assert!(validate_blob_base(&[0xABu8; 100]).is_err());
+        // Oversized reply: not a cmd-146 blob at all.
+        assert!(validate_blob_base(&vec![0u8; ADV_BLOB_BYTES + 1]).is_err());
+        // Cut mid-blob through live TGL data (last byte non-zero): abort.
+        let mut cut = vec![0u8; 450];
+        cut[449] = 0x04;
+        assert!(validate_blob_base(&cut).is_err());
+    }
+
+    #[test]
+    fn validate_blob_base_accepts_full_and_zero_tail_trimmed_reads() {
+        // Full 512 B reply with live TGL data in the tail: OK.
+        let mut full = vec![0u8; ADV_BLOB_BYTES];
+        full[3] = 7;
+        full[400] = 0x20;
+        assert_eq!(validate_blob_base(&full).unwrap(), normalize_blob(&full));
+        // Zero-tail trim (≥400 B, ends in zeros): OK, zero-padded.
+        let mut trimmed = vec![0u8; 440];
+        trimmed[3] = 7;
+        let ok = validate_blob_base(&trimmed).unwrap();
+        assert_eq!(&ok[..440], &trimmed[..]);
+        assert!(ok[440..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn planners_reject_truncated_blob_base() {
+        // A truncated cmd-146 base must abort planning, never be
+        // zero-padded into a fabricated 512-byte write-back (§Safety 6).
+        let short = vec![0xABu8; 100];
+        let km = vec![1u32, 2, 3, 4];
+        assert!(plan_socd(&short, &km, 1, 2, 0).is_err());
+        assert!(plan_mt(&short, &km, 1, 4, 5, 50).is_err());
+        assert!(plan_tgl(&[], &km, 1, 2).is_err());
     }
 
     #[test]

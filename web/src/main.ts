@@ -2,8 +2,9 @@
  * oh-my-gravastar web UI — khub916 wired configurator shell.
  *
  * Vendor-clone layout (docs/research/khub-webapp/MainLayout): collapsible
- * sidebar + topbar + routed pages. Read-only: only query commands
- * (130/131/132/133/134/135/138) are issued; no write opcodes exist.
+ * sidebar + topbar + routed pages. Writes go through the safety layer
+ * (confirm dialog + snapshot + read-back verify); capability gating in
+ * `core/` hides features the connected hardware does not support.
  */
 
 import { mountShell } from './shell.ts';

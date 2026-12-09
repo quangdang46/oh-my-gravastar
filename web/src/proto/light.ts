@@ -343,6 +343,67 @@ export function buildPresetColors(spec: KeysPresetSpec): Rgb[] {
   }
 }
 
+/**
+ * Build the full 126-slot custom table from a `keys` spec — port of
+ * `build_custom_colors` in kb916_light.rs: explicit `colors` table, or
+ * preset base (`solid`/`gradient`/`rainbow`) over the current table,
+ * then sparse `entries` overrides on top.
+ */
+export function buildCustomColors(
+  spec: {
+    preset?: string;
+    color?: unknown;
+    to?: unknown;
+    entries?: { index?: number; pos?: number; color: unknown }[];
+    colors?: unknown[];
+  },
+  current: readonly Rgb[],
+): Rgb[] {
+  let out: Rgb[];
+  if (spec.colors !== undefined) {
+    if (spec.colors.length !== CUSTOM_LIGHT_SLOTS) {
+      throw new Error(
+        `keys.colors must contain exactly ${CUSTOM_LIGHT_SLOTS} colours, got ${spec.colors.length}`,
+      );
+    }
+    out = spec.colors.map((v, i) => parseColor(v, `keys.colors[${i}]`));
+  } else if (spec.preset !== undefined) {
+    if (spec.preset !== 'solid' && spec.preset !== 'gradient' && spec.preset !== 'rainbow') {
+      throw new Error(`unknown keys.preset '${spec.preset}' (want solid|gradient|rainbow)`);
+    }
+    out = buildPresetColors({
+      preset: spec.preset,
+      color: spec.color,
+      to: spec.to,
+    });
+  } else {
+    out = current.map((c) => ({ ...c }));
+  }
+  if (spec.entries !== undefined) {
+    for (let i = 0; i < spec.entries.length; i++) {
+      const e = spec.entries[i]!;
+      let idx: number;
+      if (e.index !== undefined && e.pos === undefined) {
+        idx = e.index;
+      } else if (e.pos !== undefined && e.index === undefined) {
+        if (e.pos < 8 || (e.pos - 8) % 4 !== 0) {
+          throw new Error(`keys.entries[${i}].pos ${e.pos} is not a key position (want 8+4n)`);
+        }
+        idx = (e.pos - 8) / 4;
+      } else if (e.index !== undefined && e.pos !== undefined) {
+        throw new Error(`keys.entries[${i}] sets both index and pos — pick one`);
+      } else {
+        throw new Error(`keys.entries[${i}] needs index or pos`);
+      }
+      if (idx < 0 || idx >= CUSTOM_LIGHT_SLOTS) {
+        throw new Error(`keys.entries[${i}] slot ${idx} out of range 0..${CUSTOM_LIGHT_SLOTS - 1}`);
+      }
+      out[idx] = parseColor(e.color, `keys.entries[${i}].color`);
+    }
+  }
+  return out;
+}
+
 /** True when two 126-slot tables are identical (skip-unchanged check). */
 export function colorsEqual(a: readonly Rgb[], b: readonly Rgb[]): boolean {
   return a.length === b.length && a.every((c, i) => c.r === b[i]?.r && c.g === b[i]?.g && c.b === b[i]?.b);

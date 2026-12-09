@@ -187,9 +187,11 @@ checklist). HE `kb macro` (paged actions): code-tested only.
 | Calibration | [blocked-by-hardware] | `omg kb calibration` — requires `--yes`, may be unverified read-back |
 | Travel viz, per-key perf presets | [missing] in UI | no web UI at all for HE (bead `xp0`) |
 
-**Must not appear for K1 Pro** — capability registry (bead `zlb`) does not
-exist yet; today the web UI simply has no HE pages, but nothing *enforces*
-hiding them.
+**Must not appear for K1 Pro** — the capability registry
+(`web/src/core/capabilities.ts` + `feature-registry.ts`) enforces this:
+the Performance nav item is gated on the `actuation` capability
+(`performanceNavVisible()` in `web/src/pages.ts`) and dashboard actions
+on `isFeatureAvailable`.
 
 ## H. Device config (P1/P2)
 
@@ -200,7 +202,7 @@ hiding them.
 | OS mode | [partial] | `omg kb os set` (HE) code-tested |
 | Battery/charging | [shipped] | `kb916 power`, `omg mouse battery` (mouse code-tested) |
 | Sleep timer | [shipped] | `kb916 set sleep`, `profile get`, web setting page — live-verified |
-| Desired-state JSON config | [partial] | `omg config schema/validate/apply/rollback` (Draft 2020-12 artifact shared with Web AJV validator, per-section snapshot+journal); apply covers compx `settings`/`lighting` replace + khub916 `keymap`/`macros`/`sleep_seconds` — everything else reports `not_applied`. Web Custom config page validates, shows the same capability plan, and applies the khub916 subset via the safety transaction layer (`web/src/config-apply.ts`) (`docs/device-config-schema.md`) |
+| Desired-state JSON config | [partial] | `omg config schema/validate/apply/rollback` (Draft 2020-12 artifact shared with Web AJV validator, per-section snapshot+journal); apply covers compx `settings`/`lighting` replace + khub916 `keymap`/`macros`/`lighting`/`sleep_seconds` — everything else reports `not_applied`. Web Custom config page validates, shows the same capability plan, and applies the khub916 subset via the safety transaction layer (`web/src/config-apply.ts`) (`docs/device-config-schema.md`) |
 | Power saving | [partial] | sleep covers part of it |
 | Debounce | [missing] | no protocol evidence |
 | NKRO/6KRO | [missing] | — |

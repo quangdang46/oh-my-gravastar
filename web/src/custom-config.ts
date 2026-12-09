@@ -368,7 +368,7 @@ export function renderCustomConfig(root: HTMLElement): void {
               return;
             }
             // doApply owns the lock from here (including its release).
-            void doApply(doc, ops, statusLine, hash);
+            void doApply(doc, ops, statusLine, hash, plan);
           }),
         )
         .catch((e) => {
@@ -383,6 +383,7 @@ export function renderCustomConfig(root: HTMLElement): void {
     ops: ReturnType<typeof configToOps>,
     statusLine: HTMLElement,
     planHash?: string,
+    plan?: ReturnType<typeof planConfigSections>,
   ): Promise<void> {
     // `applying` is already true here — the caller (applyBtn handler)
     // sets the lock before this is invoked and it owns releasing it on
@@ -427,18 +428,33 @@ export function renderCustomConfig(root: HTMLElement): void {
       (j) =>
         `${j.section ?? j.op}: ${j.result}${j.error ? ` — ${j.error}` : ''}`,
     );
+    // Sections the plan could not lower never became ops — surface them
+    // in the verdict instead of letting the apply read as a clean Done.
+    const skipped = (plan ?? []).filter((s) => s.status === 'not_applied');
+    const skippedText =
+      skipped.length > 0
+        ? ` ${skipped.length} section(s) not applied: ${skipped
+            .map((s) => `${s.name} (${s.detail})`)
+            .join('; ')}.`
+        : '';
     const verdict = result.ok
-      ? 'Done'
+      ? skipped.length > 0
+        ? 'Done (with skipped sections)'
+        : 'Done'
       : result.completed
         ? 'Finished with unverified writes'
         : 'Stopped early';
     statusLine.textContent =
       `${verdict}: ${result.counts.success} ok, ${result.counts.unverified} unverified, ` +
-      `${result.counts.failed} failed${result.completed ? '' : ' (stopped early)'}. ` +
+      `${result.counts.failed} failed${result.completed ? '' : ' (stopped early)'}.` +
+      `${skippedText} ` +
       `Restore point: ${snap.id} (Backup & restore page).` +
       (planHash ? ` Plan: ${planHash.slice(0, 16)}.` : '');
     const ul = el('ul', 'fact-list');
     for (const l of lines) ul.append(el('li', '', l));
+    for (const s of skipped) {
+      ul.append(el('li', '', `${s.name}: not_applied — ${s.detail}`));
+    }
     applyBody.append(ul);
     void doc;
   }

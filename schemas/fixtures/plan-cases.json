@@ -5,72 +5,151 @@
       "name": "khub916 keymap patch planned",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "keymap": { "layer": 0, "system": 0, "mode": "patch", "entries": [] }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "keymap": {
+          "layer": 0,
+          "system": 0,
+          "mode": "patch",
+          "entries": []
+        }
       },
-      "expect": { "keymap": "planned" }
+      "expect": {
+        "keymap": "planned"
+      }
     },
     {
       "name": "khub916 keymap replace planned",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "keymap": { "layer": 0, "system": 0, "mode": "replace", "values": [] }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "keymap": {
+          "layer": 0,
+          "system": 0,
+          "mode": "replace",
+          "values": []
+        }
       },
-      "expect": { "keymap": "planned" }
+      "expect": {
+        "keymap": "planned"
+      }
     },
     {
       "name": "khub916 macros planned",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "macros": [{ "index": 0, "steps": [] }]
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "macros": [
+          {
+            "index": 0,
+            "steps": []
+          }
+        ]
       },
-      "expect": { "macros": "planned" }
+      "expect": {
+        "macros": "planned"
+      }
     },
     {
       "name": "khub916 settings planned",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "settings": { "sleep_seconds": 30 }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "settings": {
+          "sleep_seconds": 30
+        }
       },
-      "expect": { "settings": "planned" }
+      "expect": {
+        "settings": "planned"
+      }
     },
     {
-      "name": "khub916 lighting not applied",
+      "name": "khub916 lighting planned",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "lighting": { "mode": "static" }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "lighting": {
+          "mode": "static"
+        }
       },
-      "expect": { "lighting": "not_applied" }
+      "expect": {
+        "lighting": "planned"
+      }
     },
     {
       "name": "khub916 advanced_keys not applied",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "advanced_keys": { "mode": "replace", "entries": [] }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "advanced_keys": {
+          "mode": "replace",
+          "entries": []
+        }
       },
-      "expect": { "advanced_keys": "not_applied" }
+      "expect": {
+        "advanced_keys": "not_applied"
+      }
     },
     {
       "name": "khub916 mixed doc plans only wired sections",
       "doc": {
         "schema_version": 1,
-        "device": { "protocol": "khub916", "vid": 7789, "pid": 62721 },
-        "keymap": { "layer": 0, "system": 0, "mode": "patch", "entries": [] },
-        "macros": [{ "index": 0, "steps": [] }],
-        "settings": { "sleep_seconds": 30 },
-        "lighting": { "mode": "static" },
-        "advanced_keys": { "mode": "replace", "entries": [] }
+        "device": {
+          "protocol": "khub916",
+          "vid": 7789,
+          "pid": 62721
+        },
+        "keymap": {
+          "layer": 0,
+          "system": 0,
+          "mode": "patch",
+          "entries": []
+        },
+        "macros": [
+          {
+            "index": 0,
+            "steps": []
+          }
+        ],
+        "settings": {
+          "sleep_seconds": 30
+        },
+        "lighting": {
+          "mode": "static"
+        },
+        "advanced_keys": {
+          "mode": "replace",
+          "entries": []
+        }
       },
       "expect": {
         "keymap": "planned",
         "macros": "planned",
         "settings": "planned",
-        "lighting": "not_applied",
+        "lighting": "planned",
         "advanced_keys": "not_applied"
       }
     }

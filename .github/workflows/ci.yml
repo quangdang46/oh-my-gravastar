@@ -77,3 +77,6 @@ jobs:
 
       - name: Smoke suite (incl. shared schema/config fixtures)
         run: npm run smoke
+
+      - name: HE smoke (mock transport, no hardware)
+        run: npm run smoke-he

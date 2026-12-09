@@ -5026,8 +5026,6 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
             kb916_write_report(cli, &device, &change, &outcome)
         }
         Kb916Set::Keymap { file, .. } => {
-            let arg = (layer & 3) | ((system & 1) << 2);
-            let current = kb.key_values(arg)?;
             let text = if file == "-" {
                 std::io::read_to_string(std::io::stdin())
                     .map_err(|e| anyhow!("cannot read keymap from stdin: {e}"))?
@@ -5036,18 +5034,26 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
                     .map_err(|e| anyhow!("cannot read keymap file '{file}': {e}"))?
             };
             let values = parse_kb916_key_values(&text)?;
-            if values.len() != current.len() {
-                bail!(
-                    "keymap file has {} values but the device reports {} entries for arg 0x{arg:02X} — full-table writes must match the read length",
-                    values.len(),
-                    current.len()
-                );
-            }
             let change = format!(
                 "keymap layer {layer} system {system}: {} entries replaced",
                 values.len()
             );
-            let outcome = kb.write_keymap(layer, system, &values)?;
+            // Route through RMW so the §Safety 6 base validation (non-empty,
+            // cross-arg completeness, fail-closed reference) and the
+            // §Safety 7 unknown-tag gate apply exactly as for `set key` —
+            // a direct `write_keymap` on length-match alone could pad a
+            // truncated pair and still report verified.
+            let outcome = kb.write_keymap_rmw(layer, system, |current| {
+                if values.len() != current.len() {
+                    bail!(
+                        "keymap file has {} values but the device reports {} entries — full-table writes must match the read length",
+                        values.len(),
+                        current.len()
+                    );
+                }
+                current.copy_from_slice(&values);
+                Ok(())
+            })?;
             kb916_write_report(cli, &device, &change, &outcome)
         }
         Kb916Set::Sleep { seconds, .. } => {
@@ -5669,7 +5675,22 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
         }
         println!("wrote {file}");
     }
-    Ok(ExitCode::SUCCESS)
+    // Honest exit: wireless/screen entries are skipped as unsupported
+    // (no readable state). When *nothing* was captured, exit 3 like the
+    // direct unsupported commands (`kb916_unsupported`) instead of
+    // reporting success for a no-op export. Mixed exports (some devices
+    // captured, some skipped) stay exit 0 with the skip noted per entry.
+    let captured = entries.iter().any(|e| {
+        e["profiles"]
+            .as_array()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    });
+    if captured {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(3))
+    }
 }
 
 /// Directory for pre-import backups, created lazily on the first write:

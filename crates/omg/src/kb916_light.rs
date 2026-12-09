@@ -30,7 +30,7 @@ use crate::{kb916_session, print_json, Cli, Kb916Light};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LightConfig {
+pub(crate) struct LightConfig {
     /// Schema version; must be 1 when present.
     schema: Option<u32>,
     /// Effect mode id (vendor table: 0=off, 1=always_on, …, 277=custom).
@@ -53,7 +53,7 @@ struct LightConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct KeysSpec {
+pub(crate) struct KeysSpec {
     /// Client-side preset generating all 126 slot colours:
     /// `"solid"`, `"gradient"` or `"rainbow"`.
     preset: Option<String>,
@@ -71,7 +71,7 @@ struct KeysSpec {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct KeyEntry {
+pub(crate) struct KeyEntry {
     /// 0-based slot index (0..125).
     index: Option<usize>,
     /// Vendor position `8 + index*4`.
@@ -344,21 +344,21 @@ pub fn cmd_get(cli: &Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `omg kb916 light apply <file.json> --yes` — apply a JSON lighting
-/// config. Every field is resolved against the current device state
-/// first; writes run cmd 6 → cmd 4 → cmd 10, each read-back verified.
-pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
-    // --yes gate BEFORE any device access (docs/plan.md §2).
-    // (yes.yes checked by caller in cmd dispatch)
-    let text = if file == "-" {
-        std::io::read_to_string(std::io::stdin())
-            .map_err(|e| anyhow!("cannot read light config from stdin: {e}"))?
-    } else {
-        std::fs::read_to_string(file)
-            .map_err(|e| anyhow!("cannot read light config '{file}': {e}"))?
-    };
+/// Outcome of one [`apply_lighting`] run: the `change` summary plus the
+/// per-step write report (`steps` entries carry `step`/`verified`/
+/// `skipped`/`error` keys, identical to the CLI's JSON output).
+pub(crate) struct LightApplyReport {
+    pub change: Value,
+    pub steps: Vec<Value>,
+    pub failed: bool,
+}
+
+/// Parse + shape-check a `kb916 light apply` config document. Shared by
+/// the standalone command and `omg config apply`'s khub916 lighting
+/// lowering so both enforce identical rules.
+pub(crate) fn parse_light_config(text: &str) -> Result<LightConfig> {
     let cfg: LightConfig =
-        serde_json::from_str(&text).map_err(|e| anyhow!("invalid light config JSON: {e}"))?;
+        serde_json::from_str(text).map_err(|e| anyhow!("invalid light config JSON: {e}"))?;
     if let Some(v) = cfg.schema {
         if v != 1 {
             bail!("unsupported light config schema {v} (want 1)");
@@ -376,12 +376,20 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
     if cfg.color_model == Some(0) || cfg.color_model.map(|m| m > 2).unwrap_or(false) {
         bail!("color_model must be 1 (monochrome) or 2 (mixing)");
     }
+    Ok(cfg)
+}
 
-    let (device, mut kb) = match kb916_session(cli)? {
-        Ok(s) => s,
-        Err(code) => return Ok(code),
-    };
-
+/// Apply a lighting config to an open wired khub916 session: resolve
+/// every field against current device state first, then write
+/// cmd 6 (custom colours) → cmd 4 (profile) → cmd 10 (group colour),
+/// each read-back verified inside the proto crate. The returned
+/// report's `failed` flag is set when any step errored or came back
+/// unverified; field-resolution errors (bad colour, mode without a
+/// colour group, …) return `Err` before any byte is sent.
+pub(crate) fn apply_lighting(
+    kb: &mut omg_proto_khub916::Khub916,
+    cfg: &LightConfig,
+) -> Result<LightApplyReport> {
     // ── Read current state ────────────────────────────────────────────
     let profile = kb.profile()?;
     let light_blob = kb.light_color_data()?;
@@ -481,9 +489,14 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
                 })
                 .collect();
             match kb.write_custom_light_colors(&wire) {
-                Ok(o) => steps.push(json!({
-                    "step": "custom_colors", "command": o.command, "verified": o.verified,
-                })),
+                Ok(o) => {
+                    if !o.verified {
+                        failed = true;
+                    }
+                    steps.push(json!({
+                        "step": "custom_colors", "command": o.command, "verified": o.verified,
+                    }))
+                }
                 Err(e) => {
                     failed = true;
                     steps.push(json!({
@@ -500,9 +513,14 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
         steps.push(json!({ "step": "profile", "skipped": "unchanged" }));
     } else {
         match kb.write_profile(&profile_blob) {
-            Ok(o) => steps.push(json!({
-                "step": "profile", "command": o.command, "verified": o.verified,
-            })),
+            Ok(o) => {
+                if !o.verified {
+                    failed = true;
+                }
+                steps.push(json!({
+                    "step": "profile", "command": o.command, "verified": o.verified,
+                }))
+            }
             Err(e) => {
                 failed = true;
                 steps.push(json!({
@@ -514,13 +532,18 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
 
     if let Some((trip, blob)) = &group_rgb {
         match kb.write_light_data(blob) {
-            Ok(o) => steps.push(json!({
-                "step": "group_color",
-                "command": o.command,
-                "verified": o.verified,
-                "mode": mode,
-                "color": rgb_json(pm::Rgb { r: trip.r, g: trip.g, b: trip.b }),
-            })),
+            Ok(o) => {
+                if !o.verified {
+                    failed = true;
+                }
+                steps.push(json!({
+                    "step": "group_color",
+                    "command": o.command,
+                    "verified": o.verified,
+                    "mode": mode,
+                    "color": rgb_json(pm::Rgb { r: trip.r, g: trip.g, b: trip.b }),
+                }))
+            }
             Err(e) => {
                 failed = true;
                 steps.push(json!({
@@ -538,6 +561,35 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
         "custom_colors": new_custom.is_some(),
         "group_color": group_rgb.as_ref().map(|(t, _)| rgb_json(pm::Rgb { r: t.r, g: t.g, b: t.b })),
     });
+    Ok(LightApplyReport {
+        change,
+        steps,
+        failed,
+    })
+}
+
+/// `omg kb916 light apply <file.json> --yes` — apply a JSON lighting
+/// config. Every field is resolved against the current device state
+/// first; writes run cmd 6 → cmd 4 → cmd 10, each read-back verified.
+pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
+    // --yes gate BEFORE any device access (docs/plan.md §2).
+    // (yes.yes checked by caller in cmd dispatch)
+    let text = if file == "-" {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| anyhow!("cannot read light config from stdin: {e}"))?
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| anyhow!("cannot read light config '{file}': {e}"))?
+    };
+    let cfg = parse_light_config(&text)?;
+
+    let (device, mut kb) = match kb916_session(cli)? {
+        Ok(s) => s,
+        Err(code) => return Ok(code),
+    };
+
+    let report = apply_lighting(&mut kb, &cfg)?;
+    let (change, steps, failed) = (report.change, report.steps, report.failed);
 
     if cli.json {
         print_json(&json!({
@@ -549,10 +601,15 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
     } else {
         println!(
             "light apply: mode {} -> {}, speed {} -> {}, brightness {} -> {}, colour model {} -> {}",
-            current.mode, mode, current.speed, speed, current.brightness, brightness,
-            current.color_model, color_model
+            change["mode"]["from"], change["mode"]["to"],
+            change["speed"]["from"], change["speed"]["to"],
+            change["brightness"]["from"], change["brightness"]["to"],
+            change["color_model"]["from"], change["color_model"]["to"]
         );
-        if new_custom.is_some() {
+        if steps.iter().any(|s| s["step"] == "custom_colors") {
+            let custom_unchanged = steps
+                .iter()
+                .any(|s| s["step"] == "custom_colors" && s.get("skipped").is_some());
             if custom_unchanged {
                 println!(
                     "custom colours: unchanged ({} slots)",

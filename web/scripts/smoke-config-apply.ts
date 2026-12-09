@@ -46,8 +46,8 @@ function check(name: string, cond: boolean, extra = ''): void {
 {
   const p = planConfigSections(doc({ lighting: {}, advanced_keys: {} }));
   check(
-    'khub916 lighting/advanced_keys not_applied',
-    p.every((s) => s.status === 'not_applied') && /not yet wired/.test(p[0]!.detail),
+    'khub916 lighting planned, advanced_keys not_applied',
+    p[0]!.status === 'planned' && p[1]!.status === 'not_applied' && /not yet wired/.test(p[1]!.detail),
   );
 }
 {
@@ -129,7 +129,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
   const calls = { writeKeymap: [] as unknown[][], writeMacroRegion: 0, writeProfile: 0 };
   return {
     calls,
-    keyValues: async () => [0x01000000, 0x02000000, 0x03000000],
+    keyValues: async () => [0x00000004, 0x00000005, 0x00000006], // tag-0x00 Normal slots
     writeKeymap: async (l: number, s: number, v: readonly number[]) => {
       calls.writeKeymap.push([l, s, ...v]);
       return { verified: true };
@@ -144,6 +144,10 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
       calls.writeProfile++;
       return { verified: true };
     },
+    lightColorData: async () => new Uint8Array(483),
+    customLightColors: async () => [],
+    writeCustomLightColors: async () => ({ verified: true }),
+    writeLightData: async () => ({ verified: true }),
     ...over,
   };
 }
@@ -164,7 +168,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
   const call = s.calls.writeKeymap[0]!;
   check(
     'patch edits only the targeted slot',
-    call[0] === 1 && call[1] === 0 && call[2] === 0x01000000 && call[3] === 0xa5,
+    call[0] === 1 && call[1] === 0 && call[2] === 0x00000004 && call[3] === 0xa5,
     JSON.stringify(call),
   );
 }

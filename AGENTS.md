@@ -129,8 +129,9 @@ npm --prefix web run smoke
 npm --prefix web test
 ```
 
-`cargo fmt` is not enforced; match surrounding style. Windows-only CI is the
-clean-checkout run.
+`cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+are enforced in CI (3-OS matrix: ubuntu/macos/windows) plus a
+device-config schema job and the web job — keep local runs matching.
 
 ## Incident log — khub916 cmd-8 stream wedge (2026-11)
 
