@@ -14,7 +14,7 @@
     "smoke-device-config": "node scripts/smoke-device-config.ts"
   },
   "devDependencies": {
-    "typescript": "^5.9.0",
+    "typescript": "^7.0.2",
     "vite": "^7.1.0"
   },
   "dependencies": {
