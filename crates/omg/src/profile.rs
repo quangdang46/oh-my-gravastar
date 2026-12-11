@@ -21,9 +21,9 @@
 //!
 //! Per-device `state` is protocol-specific and captures every readable
 //! setting (see the `*_state` functions). Writes on import go through each
-//! proto crate's setters with read-back verification; khub916 stays
-//! export-only (no whole-profile import mapping — individual writes are
-//! `omg kb916 set …`) and sparkplayjoy is never written (read-only).
+//! proto crate's setters with read-back verification. khub916 wired
+//! entries import section-by-section (see [`khub916_plan`]); the wireless
+//! and screen interfaces and sparkplayjoy are never written.
 
 use std::path::Path;
 
@@ -37,12 +37,15 @@ use serde_json::{json, Map, Value};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Human-readable reason khub916 entries are never written on import.
-/// (The proto write commands themselves are live-verified on a K1 Pro and
-/// exposed as `omg kb916 set …`; whole-profile import mapping is not
-/// implemented, so entries stay export-only.)
-pub const KHUB916_WRITE_SKIP: &str =
-    "khub916 profile import is not implemented; use `omg kb916 set` for individual verified writes (docs/protocol-khub916.md)";
+/// Human-readable reason khub916 wireless entries are never written on
+/// import: the 916_wireLess transport has no live hardware verification
+/// and is not exposed for normal use.
+pub const KHUB916_WIRELESS_WRITE_SKIP: &str =
+    "khub916 wireless profile import is unsupported (916_wireLess transport is hardware-unverified); connect the wired interface";
+
+/// Human-readable reason khub916 screen entries are never written.
+pub const KHUB916_SCREEN_WRITE_SKIP: &str =
+    "khub916 screen interface is write-only; nothing to apply";
 
 /// SparkPlayJoy has no write path at all (read-only protocol).
 pub const SPARK_WRITE_SKIP: &str = "sparkplayjoy protocol is read-only; nothing to apply";
@@ -526,7 +529,8 @@ pub fn mouse_state(m: &mut pm::CompxMouse) -> Result<Value> {
 }
 
 /// khub916 wired: device info, all 8 keymap args, profile blob, power,
-/// per-key light colours; `--full` adds the light-data and macro blobs.
+/// per-key light colours; `--full` adds the light-data, macro and
+/// adv-key history blobs (the sections whole-profile import restores).
 pub fn khub916_state(kb: &mut khub::Khub916, full: bool) -> Result<Value> {
     let mut st = Map::new();
     st.insert("device_info".into(), sec(kb.device_info()));
@@ -563,6 +567,25 @@ pub fn khub916_state(kb: &mut khub::Khub916, full: bool) -> Result<Value> {
         st.insert(
             "macro_hex".into(),
             sec(kb.macro_region().map(|b| hex_bytes(&b))),
+        );
+        // Adv history: double-read agreement before the blob is trusted
+        // as a backup/import section (cmd 146 returns unrelated firmware
+        // pages for ~60 s after a cmd-18 write — see kb916_adv.rs).
+        st.insert(
+            "adv_history_hex".into(),
+            sec((|| {
+                let first = kb.adv_key_config()?;
+                let a = khub::advkey::validate_blob_base(&first)?;
+                let second = kb.adv_key_config()?;
+                let b = khub::advkey::validate_blob_base(&second)?;
+                if a != b {
+                    bail!(
+                        "khub916 adv-key history read disagreed with itself on re-read — \
+                         refusing to export an untrustworthy blob"
+                    );
+                }
+                Ok(hex_bytes(&a))
+            })()),
         );
     }
     Ok(Value::Object(st))
@@ -1364,6 +1387,1122 @@ pub fn he_apply(kb: &mut he::HeKeyboard, writes: &[HeWrite]) -> Result<Vec<Strin
     Ok(results)
 }
 
+// ── Import: khub916 wired ──────────────────────────────────────────────
+//
+// Whole-profile import maps each exported section to an existing
+// verified write. Planning is read-only: every exported section is
+// parsed and validated fail-closed *before* any write is planned, then
+// diffed against the live device. A malformed or opaque section aborts
+// that section only — the rest still apply and the overall result is
+// reported partial (never silent success). System keymap args 4–7 are
+// compared but never written (batch-5 config-lowering guard: only
+// args 0–3, system 0, have a verified write mapping).
+
+/// One planned khub916 section write.
+#[derive(Clone, Debug)]
+enum KhubWrite {
+    Macro(Vec<u8>),
+    AdvHistory(Vec<u8>),
+    Keymap { arg: u8, values: Vec<u32> },
+    CustomLight(Vec<khub::Rgb>),
+    Profile(Vec<u8>),
+    LightData(Vec<u8>),
+}
+
+impl KhubWrite {
+    /// Apply order: macro region and adv history first (keymap slots
+    /// bind into them), then keymap layers, then the lighting trio in
+    /// the config-apply order cmd 6 → cmd 4 → cmd 10.
+    fn priority(&self) -> u8 {
+        match self {
+            KhubWrite::Macro(_) => 0,
+            KhubWrite::AdvHistory(_) => 1,
+            KhubWrite::Keymap { .. } => 2,
+            KhubWrite::CustomLight(_) => 3,
+            KhubWrite::Profile(_) => 4,
+            KhubWrite::LightData(_) => 5,
+        }
+    }
+}
+
+/// Per-section import verdict. `status` is one of planned / unchanged /
+/// skipped / error before apply, then applied / failed / unverified.
+#[derive(Clone, Debug)]
+pub struct KhubSection {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    pub changed: Option<usize>,
+    pub verified: Option<bool>,
+    /// True when this section means the whole profile was not fully
+    /// restored (error, unsupported skip, absent section, unverified).
+    pub incomplete: bool,
+    write: Option<KhubWrite>,
+}
+
+impl KhubSection {
+    fn new(name: &str, status: &str, detail: String, incomplete: bool) -> Self {
+        KhubSection {
+            name: name.to_string(),
+            status: status.to_string(),
+            detail,
+            changed: None,
+            verified: None,
+            incomplete,
+            write: None,
+        }
+    }
+
+    fn error(name: &str, detail: String) -> Self {
+        Self::new(name, "error", detail, true)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "section": self.name,
+            "status": self.status,
+            "detail": self.detail,
+            "changed": self.changed,
+            "verified": self.verified,
+            "incomplete": self.incomplete,
+        })
+    }
+}
+
+/// A validated, diffed khub916 import plan (read-only until applied).
+#[derive(Clone, Debug)]
+pub struct KhubImportPlan {
+    pub sections: Vec<KhubSection>,
+}
+
+impl KhubImportPlan {
+    pub fn has_writes(&self) -> bool {
+        self.sections.iter().any(|s| s.write.is_some())
+    }
+
+    /// True when any section could not be / was not fully restored.
+    pub fn incomplete(&self) -> bool {
+        self.sections.iter().any(|s| s.incomplete)
+    }
+
+    /// True only when every section applied or was already identical
+    /// and every write read-back verified.
+    pub fn verified(&self) -> bool {
+        !self.incomplete()
+            && self
+                .sections
+                .iter()
+                .all(|s| s.verified != Some(false) && s.status != "planned")
+    }
+
+    pub fn changes(&self) -> Vec<String> {
+        self.sections
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.status.as_str(),
+                    "planned" | "applied" | "failed" | "unverified"
+                )
+            })
+            .map(|s| format!("{}: {}", s.name, s.detail))
+            .collect()
+    }
+
+    pub fn notes(&self) -> Vec<String> {
+        self.sections
+            .iter()
+            .filter(|s| matches!(s.status.as_str(), "skipped" | "error" | "unchanged"))
+            .map(|s| format!("{}: {}", s.name, s.detail))
+            .collect()
+    }
+
+    pub fn sections_json(&self) -> Vec<Value> {
+        self.sections.iter().map(KhubSection::to_json).collect()
+    }
+}
+
+/// `{"error": "…"}` section marker written by the exporter.
+fn section_error(v: &Value) -> Option<String> {
+    v.get("error")
+        .and_then(Value::as_str)
+        .map(|e| format!("section unreadable at export: {e}"))
+}
+
+/// Strict hex byte string (export format: even length, hex digits only).
+fn parse_hex_bytes(v: &Value, what: &str) -> Result<Vec<u8>> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| anyhow!("{what}: must be a hex string"))?;
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{what}: malformed hex ({} chars)", s.len());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16)
+                .map_err(|_| anyhow!("{what}: malformed hex at byte {}", i / 2))
+        })
+        .collect()
+}
+
+/// Strict exported keymap value: `0x` + exactly 8 hex digits.
+fn parse_key_value(v: &Value, what: &str) -> Result<u32> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| anyhow!("{what}: must be a \"0x........\" string"))?;
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| anyhow!("{what}: '{s}' is not a 0x-prefixed value"))?;
+    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{what}: '{s}' must carry exactly 8 hex digits");
+    }
+    u32::from_str_radix(hex, 16).map_err(|_| anyhow!("{what}: '{s}' is not valid hex"))
+}
+
+fn parse_keymap_values(v: &Value, what: &str) -> Result<Vec<u32>> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("{what}: must be an array of key values"))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| parse_key_value(x, &format!("{what}[{i}]")))
+        .collect()
+}
+
+fn parse_light_colors(v: &Value) -> Result<Vec<khub::Rgb>> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("light_colors: must be an array"))?;
+    if arr.len() != khub::CUSTOM_LIGHT_ENTRIES {
+        bail!(
+            "light_colors: {} entries (want exactly {})",
+            arr.len(),
+            khub::CUSTOM_LIGHT_ENTRIES
+        );
+    }
+    arr.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if let Some(e) = section_error(c) {
+                bail!("light_colors[{i}]: {e}");
+            }
+            let index = usize_at(c, "index").map_err(|e| anyhow!("light_colors[{i}]: {e:#}"))?;
+            if index != i {
+                bail!("light_colors[{i}]: index field is {index}, out of order");
+            }
+            if let Some(pos) = c.get("pos") {
+                let pos = pos
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("light_colors[{i}]: 'pos' must be an integer"))?;
+                if pos != (8 + i * 4) as u64 {
+                    bail!(
+                        "light_colors[{i}]: pos {pos} != {} (vendor pos = 8 + index*4)",
+                        8 + i * 4
+                    );
+                }
+            }
+            Ok(khub::Rgb {
+                r: u8_at(c, "r").map_err(|e| anyhow!("light_colors[{i}]: {e:#}"))?,
+                g: u8_at(c, "g").map_err(|e| anyhow!("light_colors[{i}]: {e:#}"))?,
+                b: u8_at(c, "b").map_err(|e| anyhow!("light_colors[{i}]: {e:#}"))?,
+            })
+        })
+        .collect()
+}
+
+fn is_unknown_value(v: u32) -> bool {
+    matches!(khub::decode_key_value(v), khub::KeyValue::Unknown { .. })
+}
+
+/// Slots whose value changes and either side carries an unknown tag
+/// (§Safety 7: opaque slots are read-only and byte-preserved; a new
+/// unknown encoding is never written).
+fn opaque_changed_slots(current: &[u32], want: &[u32]) -> Vec<usize> {
+    current
+        .iter()
+        .zip(want)
+        .enumerate()
+        .filter(|(_, (old, new))| {
+            old != new && (is_unknown_value(**old) || is_unknown_value(**new))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn diff_count<T: PartialEq>(current: &[T], want: &[T]) -> usize {
+    current.iter().zip(want).filter(|(a, b)| a != b).count()
+}
+
+/// Validate an adv history blob's stored key values: every non-empty
+/// slot must decode to a known tag (§Safety 7).
+fn validate_adv_values(blob: &[u8]) -> Result<()> {
+    for entry in khub::advkey::history_entries(blob) {
+        for v in &entry.values {
+            if is_unknown_value(*v) {
+                bail!(
+                    "adv_history: {} slot {} stores opaque value 0x{v:08X} (unknown tag 0x{:02X}) — refusing to write an undocumented encoding",
+                    entry.kind.name(),
+                    entry.slot,
+                    (v >> 24) as u8
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Is a captured khub916 state a restorable pre-import backup? Every
+/// section import can write must be present and pass the same
+/// fail-closed validation the import plan applies to the source file;
+/// anything less aborts the import before the first write.
+pub fn khub916_backup_restorable(state: &Value) -> Result<(), String> {
+    let fail = |e: anyhow::Error| e.to_string();
+    let km = state
+        .get("keymap")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "backup keymap section missing".to_string())?;
+    let mut slot_count: Option<usize> = None;
+    for arg in 0..8u8 {
+        let v = km
+            .get(&arg.to_string())
+            .ok_or_else(|| format!("backup keymap arg {arg} missing"))?;
+        if let Some(e) = section_error(v) {
+            return Err(format!("backup keymap arg {arg}: {e}"));
+        }
+        let values = parse_keymap_values(v, &format!("keymap.{arg}")).map_err(fail)?;
+        if values.is_empty() || values.len() > khub::KEYMAP_ENTRIES {
+            return Err(format!(
+                "backup keymap arg {arg} has {} entries",
+                values.len()
+            ));
+        }
+        match slot_count {
+            None => slot_count = Some(values.len()),
+            Some(n) if n != values.len() => {
+                return Err(format!(
+                    "backup keymap arg {arg} has {} entries, other args report {n}",
+                    values.len()
+                ));
+            }
+            _ => {}
+        }
+    }
+    let profile = state
+        .get("profile")
+        .ok_or_else(|| "backup profile section missing".to_string())?;
+    if let Some(e) = section_error(profile) {
+        return Err(format!("backup profile: {e}"));
+    }
+    let hex = profile
+        .get("hex")
+        .ok_or_else(|| "backup profile.hex missing".to_string())?;
+    let blob = parse_hex_bytes(hex, "profile.hex").map_err(fail)?;
+    khub::validate_profile_blob(&blob).map_err(fail)?;
+    let colors = state
+        .get("light_colors")
+        .ok_or_else(|| "backup light_colors section missing".to_string())?;
+    if let Some(e) = section_error(colors) {
+        return Err(format!("backup light_colors: {e}"));
+    }
+    parse_light_colors(colors).map_err(fail)?;
+    let light = state
+        .get("light_data_hex")
+        .ok_or_else(|| "backup light_data_hex missing (capture with --full)".to_string())?;
+    if let Some(e) = section_error(light) {
+        return Err(format!("backup light_data: {e}"));
+    }
+    let blob = parse_hex_bytes(light, "light_data_hex").map_err(fail)?;
+    khub::light::validate_light_data_base(&blob).map_err(fail)?;
+    let macro_hex = state
+        .get("macro_hex")
+        .ok_or_else(|| "backup macro_hex missing (capture with --full)".to_string())?;
+    if let Some(e) = section_error(macro_hex) {
+        return Err(format!("backup macro: {e}"));
+    }
+    let region = parse_hex_bytes(macro_hex, "macro_hex").map_err(fail)?;
+    khub::macro916::parse_macro_region(&region).map_err(fail)?;
+    let adv = state
+        .get("adv_history_hex")
+        .ok_or_else(|| "backup adv_history_hex missing (capture with --full)".to_string())?;
+    if let Some(e) = section_error(adv) {
+        return Err(format!("backup adv_history: {e}"));
+    }
+    let blob = parse_hex_bytes(adv, "adv_history_hex").map_err(fail)?;
+    let blob = khub::advkey::validate_blob_base(&blob).map_err(fail)?;
+    validate_adv_values(&blob).map_err(fail)?;
+    Ok(())
+}
+
+/// Diff an exported khub916 `state` object against the live wired
+/// keyboard. Read-only: sends no writes. Every exported section is
+/// parsed/validated first; a malformed, short, opaque-changing or
+/// unreadable section becomes an `error` section (aborted before any
+/// write to it) while the remaining sections still plan.
+pub fn khub916_plan(kb: &mut khub::Khub916, state: &Value) -> Result<KhubImportPlan> {
+    if !state.is_object() {
+        bail!("khub916 state: must be an object");
+    }
+    let mut sections: Vec<KhubSection> = Vec::new();
+    // Cross-section facts for dependency checks after planning.
+    let mut macro_entry_count: Option<usize> = None;
+    let mut macro_bad = false;
+    let mut adv_blob: Option<Vec<u8>> = None;
+    let mut adv_bad = false;
+    let mut arg0_want: Option<Vec<u32>> = None;
+
+    // ── Keymap args 0–7 (write 0–3 only) ──
+    match state.get("keymap") {
+        None => sections.push(KhubSection::new(
+            "keymap",
+            "skipped",
+            "not present in export; keymap not restored".into(),
+            true,
+        )),
+        Some(km) => {
+            if let Some(e) = section_error(km) {
+                sections.push(KhubSection::error("keymap", e));
+            } else if let Some(obj) = km.as_object() {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                        sections.push(KhubSection::error(
+                            &format!("keymap.{key}"),
+                            format!("unknown keymap arg '{key}' (want 0..=7)"),
+                        ));
+                    }
+                }
+                for arg in 0..8u8 {
+                    let name = format!("keymap.{arg}");
+                    let Some(v) = obj.get(&arg.to_string()) else {
+                        sections.push(KhubSection::new(
+                            &name,
+                            "skipped",
+                            "arg not present in export; layer not restored".into(),
+                            true,
+                        ));
+                        continue;
+                    };
+                    if let Some(e) = section_error(v) {
+                        sections.push(KhubSection::error(&name, e));
+                        continue;
+                    }
+                    let want = match parse_keymap_values(v, &name) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            sections.push(KhubSection::error(&name, format!("{e:#}")));
+                            continue;
+                        }
+                    };
+                    if arg == 0 {
+                        arg0_want = Some(want.clone());
+                    }
+                    if want.is_empty() || want.len() > khub::KEYMAP_ENTRIES {
+                        sections.push(KhubSection::error(
+                            &name,
+                            format!(
+                                "exported table has {} entries (want 1..={}) — refusing a short/oversized whole-table write",
+                                want.len(),
+                                khub::KEYMAP_ENTRIES
+                            ),
+                        ));
+                        continue;
+                    }
+                    if kb.is_poisoned() {
+                        sections.push(KhubSection::error(
+                            &name,
+                            "session poisoned by an earlier transport error; layer not read or written".into(),
+                        ));
+                        continue;
+                    }
+                    let current = match kb.key_values(arg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            sections.push(KhubSection::error(
+                                &name,
+                                format!("live read failed: {e:#}; layer aborted"),
+                            ));
+                            continue;
+                        }
+                    };
+                    if current.len() != want.len() {
+                        sections.push(KhubSection::error(
+                            &name,
+                            format!(
+                                "exported table has {} entries but this keyboard reports {} — refusing whole-table restore across slot counts",
+                                want.len(),
+                                current.len()
+                            ),
+                        ));
+                        continue;
+                    }
+                    let changed = diff_count(&current, &want);
+                    if changed == 0 {
+                        let mut s = KhubSection::new(
+                            &name,
+                            "unchanged",
+                            format!("{} slots already identical", want.len()),
+                            false,
+                        );
+                        s.changed = Some(0);
+                        s.verified = Some(true);
+                        sections.push(s);
+                        continue;
+                    }
+                    if arg >= 4 {
+                        let mut s = KhubSection::new(
+                            &name,
+                            "skipped",
+                            format!(
+                                "{changed} slot(s) differ; system keymap args 4-7 have no verified write mapping and are never written"
+                            ),
+                            true,
+                        );
+                        s.changed = Some(changed);
+                        sections.push(s);
+                        continue;
+                    }
+                    let opaque = opaque_changed_slots(&current, &want);
+                    if !opaque.is_empty() {
+                        sections.push(KhubSection::error(
+                            &name,
+                            format!(
+                                "changed slot(s) {opaque:?} carry opaque unknown tags — layer aborted before writing; opaque slots are byte-preserved (AGENTS.md §Safety 7)"
+                            ),
+                        ));
+                        continue;
+                    }
+                    let mut s = KhubSection::new(
+                        &name,
+                        "planned",
+                        format!(
+                            "rewrite layer {arg} ({} slots, {changed} changed)",
+                            want.len()
+                        ),
+                        false,
+                    );
+                    s.changed = Some(changed);
+                    s.write = Some(KhubWrite::Keymap { arg, values: want });
+                    sections.push(s);
+                }
+            } else {
+                sections.push(KhubSection::error(
+                    "keymap",
+                    "must be an object keyed by arg 0..=7".into(),
+                ));
+            }
+        }
+    }
+
+    // ── Profile/config blob ──
+    match state.get("profile") {
+        None => sections.push(KhubSection::new(
+            "profile",
+            "skipped",
+            "not present in export; profile blob not restored".into(),
+            true,
+        )),
+        Some(p) => {
+            let want = (|| -> Result<Vec<u8>> {
+                if let Some(e) = section_error(p) {
+                    bail!("{e}");
+                }
+                let hex = p
+                    .get("hex")
+                    .ok_or_else(|| anyhow!("profile: missing 'hex'"))?;
+                let blob = parse_hex_bytes(hex, "profile.hex")?;
+                khub::validate_profile_blob(&blob)?;
+                if let Some(bytes) = p.get("bytes") {
+                    let bytes = bytes
+                        .as_u64()
+                        .ok_or_else(|| anyhow!("profile.bytes: must be an integer"))?;
+                    if bytes != blob.len() as u64 {
+                        bail!(
+                            "profile.bytes {bytes} disagrees with hex length {}",
+                            blob.len()
+                        );
+                    }
+                }
+                let decoded = khub::Profile { raw: blob.clone() };
+                if let Some(mode) = p.get("light_mode") {
+                    if !mode.is_null() && mode.as_u64() != decoded.light_mode().map(u64::from) {
+                        bail!("profile.light_mode disagrees with the blob bytes");
+                    }
+                }
+                if let Some(sleep) = p.get("sleep_seconds") {
+                    if !sleep.is_null() && sleep.as_u64() != decoded.sleep_seconds().map(u64::from)
+                    {
+                        bail!("profile.sleep_seconds disagrees with the blob bytes");
+                    }
+                }
+                Ok(blob)
+            })();
+            match want {
+                Err(e) => sections.push(KhubSection::error("profile", format!("{e:#}"))),
+                Ok(want) => {
+                    if kb.is_poisoned() {
+                        sections.push(KhubSection::error(
+                            "profile",
+                            "session poisoned by an earlier transport error; profile not read or written".into(),
+                        ));
+                    } else {
+                        match kb.profile().and_then(|cur| {
+                            khub::validate_profile_blob(&cur.raw)
+                                .map(|()| cur.raw)
+                                .map_err(|e| anyhow!("live profile blob untrustworthy: {e:#}"))
+                        }) {
+                            Err(e) => sections.push(KhubSection::error(
+                                "profile",
+                                format!("{e:#}; section aborted"),
+                            )),
+                            Ok(current) => {
+                                let changed = diff_count(&current, &want);
+                                if changed == 0 {
+                                    let mut s = KhubSection::new(
+                                        "profile",
+                                        "unchanged",
+                                        "128-byte profile blob already identical".into(),
+                                        false,
+                                    );
+                                    s.changed = Some(0);
+                                    s.verified = Some(true);
+                                    sections.push(s);
+                                } else {
+                                    let mut s = KhubSection::new(
+                                        "profile",
+                                        "planned",
+                                        format!(
+                                            "write 128-byte profile blob ({changed} byte(s) differ)"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(changed);
+                                    s.write = Some(KhubWrite::Profile(want));
+                                    sections.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Custom light colours ──
+    match state.get("light_colors") {
+        None => sections.push(KhubSection::new(
+            "light_colors",
+            "skipped",
+            "not present in export; custom colours not restored".into(),
+            true,
+        )),
+        Some(v) => {
+            let want = match section_error(v) {
+                Some(e) => Err(anyhow!("{e}")),
+                None => parse_light_colors(v),
+            };
+            match want {
+                Err(e) => sections.push(KhubSection::error("light_colors", format!("{e:#}"))),
+                Ok(want) => {
+                    if kb.is_poisoned() {
+                        sections.push(KhubSection::error(
+                            "light_colors",
+                            "session poisoned by an earlier transport error; colours not read or written".into(),
+                        ));
+                    } else {
+                        match kb.custom_light_colors() {
+                            Err(e) => sections.push(KhubSection::error(
+                                "light_colors",
+                                format!("live read failed: {e:#}; section aborted"),
+                            )),
+                            Ok(current) => {
+                                let changed = current
+                                    .iter()
+                                    .zip(&want)
+                                    .filter(|(c, w)| (c.r, c.g, c.b) != (w.r, w.g, w.b))
+                                    .count();
+                                if changed == 0 {
+                                    let mut s = KhubSection::new(
+                                        "light_colors",
+                                        "unchanged",
+                                        "126 custom colours already identical".into(),
+                                        false,
+                                    );
+                                    s.changed = Some(0);
+                                    s.verified = Some(true);
+                                    sections.push(s);
+                                } else {
+                                    let mut s = KhubSection::new(
+                                        "light_colors",
+                                        "planned",
+                                        format!(
+                                            "write 126 custom colours ({changed} slot(s) differ)"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(changed);
+                                    s.write = Some(KhubWrite::CustomLight(want));
+                                    sections.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Light data blob (full export only) ──
+    match state.get("light_data_hex") {
+        None => sections.push(KhubSection::new(
+            "light_data",
+            "skipped",
+            "not present in export (capture with --full); light data not restored".into(),
+            true,
+        )),
+        Some(v) => {
+            let want = (|| -> Result<Vec<u8>> {
+                if let Some(e) = section_error(v) {
+                    bail!("{e}");
+                }
+                let blob = parse_hex_bytes(v, "light_data_hex")?;
+                khub::light::validate_light_data_base(&blob)?;
+                Ok(blob)
+            })();
+            match want {
+                Err(e) => sections.push(KhubSection::error("light_data", format!("{e:#}"))),
+                Ok(want) => {
+                    if kb.is_poisoned() {
+                        sections.push(KhubSection::error(
+                            "light_data",
+                            "session poisoned by an earlier transport error; light data not read or written".into(),
+                        ));
+                    } else {
+                        match kb.light_color_data().and_then(|cur| {
+                            khub::light::validate_light_data_base(&cur)
+                                .map(|()| cur)
+                                .map_err(|e| anyhow!("live light data untrustworthy: {e:#}"))
+                        }) {
+                            Err(e) => sections.push(KhubSection::error(
+                                "light_data",
+                                format!("{e:#}; section aborted"),
+                            )),
+                            Ok(current) => {
+                                let changed = diff_count(&current, &want);
+                                if changed == 0 {
+                                    let mut s = KhubSection::new(
+                                        "light_data",
+                                        "unchanged",
+                                        "483-byte light data already identical".into(),
+                                        false,
+                                    );
+                                    s.changed = Some(0);
+                                    s.verified = Some(true);
+                                    sections.push(s);
+                                } else {
+                                    let mut s = KhubSection::new(
+                                        "light_data",
+                                        "planned",
+                                        format!(
+                                            "write 483-byte light data ({changed} byte(s) differ)"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(changed);
+                                    s.write = Some(KhubWrite::LightData(want));
+                                    sections.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Macro region (full export only) ──
+    match state.get("macro_hex") {
+        None => sections.push(KhubSection::new(
+            "macro",
+            "skipped",
+            "not present in export (capture with --full); macro region not restored".into(),
+            true,
+        )),
+        Some(v) => {
+            let want = (|| -> Result<(Vec<u8>, usize)> {
+                if let Some(e) = section_error(v) {
+                    bail!("{e}");
+                }
+                let region = parse_hex_bytes(v, "macro_hex")?;
+                // Strict parse (batch 5): a malformed region is never
+                // rebuilt or written back over the live table.
+                let entries = khub::macro916::parse_macro_region(&region)?;
+                let padded = khub::macro916::pad_macro_region(&region)?;
+                Ok((padded, entries.len()))
+            })();
+            match want {
+                Err(e) => {
+                    macro_bad = true;
+                    sections.push(KhubSection::error("macro", format!("{e:#}")));
+                }
+                Ok((want, count)) => {
+                    macro_entry_count = Some(count);
+                    if kb.is_poisoned() {
+                        macro_bad = true;
+                        sections.push(KhubSection::error(
+                            "macro",
+                            "session poisoned by an earlier transport error; macro region not read or written".into(),
+                        ));
+                    } else {
+                        match kb.macro_region().and_then(|cur| {
+                            khub::macro916::parse_macro_region(&cur)
+                                .map_err(|e| anyhow!("live macro region untrustworthy: {e:#}"))?;
+                            khub::macro916::pad_macro_region(&cur)
+                        }) {
+                            Err(e) => {
+                                macro_bad = true;
+                                sections.push(KhubSection::error(
+                                    "macro",
+                                    format!("{e:#}; section aborted"),
+                                ));
+                            }
+                            Ok(current) => {
+                                let changed = diff_count(&current, &want);
+                                if changed == 0 {
+                                    let mut s = KhubSection::new(
+                                        "macro",
+                                        "unchanged",
+                                        format!(
+                                            "macro region already identical ({count} macro(s))"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(0);
+                                    s.verified = Some(true);
+                                    sections.push(s);
+                                } else {
+                                    let mut s = KhubSection::new(
+                                        "macro",
+                                        "planned",
+                                        format!(
+                                            "write macro region ({count} macro(s), {changed} byte(s) differ)"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(changed);
+                                    s.write = Some(KhubWrite::Macro(want));
+                                    sections.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Adv-key history (full export only) ──
+    match state.get("adv_history_hex") {
+        None => sections.push(KhubSection::new(
+            "adv_history",
+            "skipped",
+            "not present in export (capture with --full); adv-key history not restored".into(),
+            true,
+        )),
+        Some(v) => {
+            let want = (|| -> Result<Vec<u8>> {
+                if let Some(e) = section_error(v) {
+                    bail!("{e}");
+                }
+                let raw = parse_hex_bytes(v, "adv_history_hex")?;
+                let blob = khub::advkey::validate_blob_base(&raw)?;
+                validate_adv_values(&blob)?;
+                Ok(blob.to_vec())
+            })();
+            match want {
+                Err(e) => {
+                    adv_bad = true;
+                    sections.push(KhubSection::error("adv_history", format!("{e:#}")));
+                }
+                Ok(want) => {
+                    adv_blob = Some(want.clone());
+                    if kb.is_poisoned() {
+                        adv_bad = true;
+                        sections.push(KhubSection::error(
+                            "adv_history",
+                            "session poisoned by an earlier transport error; adv history not read or written".into(),
+                        ));
+                    } else {
+                        // Double-read agreement, same gate as adv set:
+                        // cmd 146 is unstable after a cmd-18 write.
+                        let current = (|| -> Result<Vec<u8>> {
+                            let first = kb.adv_key_config()?;
+                            let a = khub::advkey::validate_blob_base(&first)?;
+                            let second = kb.adv_key_config()?;
+                            let b = khub::advkey::validate_blob_base(&second)?;
+                            if a != b {
+                                bail!(
+                                    "live adv-key history read disagreed with itself on re-read — section aborted, retry shortly"
+                                );
+                            }
+                            Ok(a.to_vec())
+                        })();
+                        match current {
+                            Err(e) => {
+                                adv_bad = true;
+                                sections.push(KhubSection::error("adv_history", format!("{e:#}")));
+                            }
+                            Ok(current) => {
+                                let changed = diff_count(&current, &want);
+                                if changed == 0 {
+                                    let mut s = KhubSection::new(
+                                        "adv_history",
+                                        "unchanged",
+                                        "512-byte adv-key history already identical".into(),
+                                        false,
+                                    );
+                                    s.changed = Some(0);
+                                    s.verified = Some(true);
+                                    sections.push(s);
+                                } else {
+                                    let mut s = KhubSection::new(
+                                        "adv_history",
+                                        "planned",
+                                        format!(
+                                            "write 512-byte adv-key history ({changed} byte(s) differ; cmd-18 persistence is unconfirmed on K1 Pro)"
+                                        ),
+                                        false,
+                                    );
+                                    s.changed = Some(changed);
+                                    s.write = Some(KhubWrite::AdvHistory(want));
+                                    sections.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Read-only / unknown sections ──
+    for key in ["device_info", "power"] {
+        if state.get(key).is_some() {
+            sections.push(KhubSection::new(
+                key,
+                "skipped",
+                "read-only identity/state; nothing to restore".into(),
+                false,
+            ));
+        }
+    }
+    if let Some(obj) = state.as_object() {
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "device_info"
+                    | "keymap"
+                    | "profile"
+                    | "power"
+                    | "light_colors"
+                    | "light_data_hex"
+                    | "macro_hex"
+                    | "adv_history_hex"
+            ) {
+                sections.push(KhubSection::new(
+                    key,
+                    "skipped",
+                    "unknown section; not restored".into(),
+                    true,
+                ));
+            }
+        }
+    }
+
+    // ── Cross-section dependency checks ──
+    // Adv bindings in the exported arg-0 keymap must reference a
+    // non-empty history slot in the exported blob.
+    if let (Some(blob), Some(arg0)) = (&adv_blob, &arg0_want) {
+        let dangling: Vec<usize> = khub::advkey::scan_adv_bindings(arg0)
+            .iter()
+            .filter(|b| khub::advkey::binding_payload(blob, b).is_none())
+            .map(|b| b.index)
+            .collect();
+        if !dangling.is_empty() {
+            adv_bad = true;
+            if let Some(s) = sections.iter_mut().find(|s| s.name == "adv_history") {
+                s.status = "error".into();
+                s.detail = format!(
+                    "exported keymap slot(s) {dangling:?} bind adv history slots that are empty in the exported blob — adv section aborted"
+                );
+                s.incomplete = true;
+                s.write = None;
+            }
+        }
+    }
+    // A planned keymap layer that binds macros/adv keys must not land
+    // when its dependency section is malformed, nor reference a macro
+    // index the exported region does not carry.
+    for s in sections.iter_mut() {
+        let Some(KhubWrite::Keymap { values, .. }) = &s.write else {
+            continue;
+        };
+        let macro_refs: Vec<u32> = values
+            .iter()
+            .filter(|v| (*v >> 24) == 0x03)
+            .copied()
+            .collect();
+        let adv_refs = values.iter().any(|v| matches!(v >> 24, 0x20..=0x22));
+        let problem = if macro_bad && !macro_refs.is_empty() {
+            Some(
+                "layer binds macros but the macro section aborted — layer aborted before writing"
+                    .to_string(),
+            )
+        } else if let Some(count) = macro_entry_count {
+            macro_refs
+                .iter()
+                .find(|v| (*v & 0xFF) as usize >= count)
+                .map(|v| {
+                    format!(
+                        "layer binds macro index {} but the exported region carries {count} macro(s) — layer aborted before writing",
+                        v & 0xFF
+                    )
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            (adv_bad && adv_refs).then(|| {
+                "layer binds adv keys but the adv_history section aborted — layer aborted before writing"
+                    .to_string()
+            })
+        });
+        if let Some(detail) = problem {
+            s.status = "error".into();
+            s.detail = detail;
+            s.incomplete = true;
+            s.write = None;
+        }
+    }
+
+    Ok(KhubImportPlan { sections })
+}
+
+/// Execute a khub916 import plan. The unknown-UUID gate runs before
+/// the first write packet (`--allow-unknown-model` is honoured via
+/// [`khub::Khub916::set_allow_unknown_model`], set by the caller).
+/// Sections apply in dependency order; a failed macro/adv write skips
+/// dependent keymap layers, other sections still attempt, and every
+/// outcome is recorded on the plan — partial failure is never
+/// reported as success.
+pub fn khub916_apply(kb: &mut khub::Khub916, plan: &mut KhubImportPlan) -> Result<()> {
+    kb.ensure_writes_allowed()?;
+    let mut order: Vec<usize> = (0..plan.sections.len())
+        .filter(|&i| plan.sections[i].write.is_some())
+        .collect();
+    order.sort_by_key(|&i| {
+        plan.sections[i]
+            .write
+            .as_ref()
+            .map(KhubWrite::priority)
+            .unwrap_or(u8::MAX)
+    });
+    let mut macro_failed = false;
+    let mut adv_failed = false;
+    for i in order {
+        let write = plan.sections[i].write.take().expect("filtered above");
+        // Dependency gate: never bind keymap slots into a macro/adv
+        // table whose own write just failed.
+        if let KhubWrite::Keymap { values, .. } = &write {
+            let binds_macro = values.iter().any(|v| (v >> 24) == 0x03);
+            let binds_adv = values.iter().any(|v| matches!(v >> 24, 0x20..=0x22));
+            if (macro_failed && binds_macro) || (adv_failed && binds_adv) {
+                let s = &mut plan.sections[i];
+                s.status = "skipped".into();
+                s.detail = format!(
+                    "{} — skipped: {} write failed, refusing to bind into it",
+                    s.detail,
+                    if macro_failed && binds_macro {
+                        "macro"
+                    } else {
+                        "adv_history"
+                    }
+                );
+                s.incomplete = true;
+                s.verified = Some(false);
+                continue;
+            }
+        }
+        if kb.is_poisoned() {
+            let s = &mut plan.sections[i];
+            s.status = "failed".into();
+            s.detail = format!(
+                "{} — not attempted: session poisoned by an earlier transport error",
+                s.detail
+            );
+            s.incomplete = true;
+            s.verified = Some(false);
+            continue;
+        }
+        let outcome = match &write {
+            KhubWrite::Macro(region) => kb.write_macro_region(region),
+            KhubWrite::AdvHistory(blob) => kb.write_adv_key_config(blob),
+            KhubWrite::Keymap { arg, values } => {
+                // RMW path re-reads the base, cross-checks slot count
+                // and re-runs the opaque-tag gate at write time.
+                let values = values.clone();
+                kb.write_keymap_rmw(*arg, 0, |cur| {
+                    if cur.len() != values.len() {
+                        bail!(
+                            "keymap table has {} slots, export carries {} — refusing whole-table restore",
+                            cur.len(),
+                            values.len()
+                        );
+                    }
+                    *cur = values;
+                    Ok(())
+                })
+            }
+            KhubWrite::CustomLight(colors) => kb.write_custom_light_colors(colors),
+            KhubWrite::Profile(blob) => kb.write_profile(blob),
+            KhubWrite::LightData(blob) => kb.write_light_data(blob),
+        };
+        let s = &mut plan.sections[i];
+        match outcome {
+            Ok(o) if o.verified => {
+                s.status = "applied".into();
+                s.detail = format!("{} — verified by read-back (cmd {})", s.detail, o.command);
+                s.verified = Some(true);
+            }
+            Ok(o) => {
+                s.status = "unverified".into();
+                s.detail = format!(
+                    "{} — sent (cmd {}) but read-back did not confirm; treat as not persisted",
+                    s.detail, o.command
+                );
+                s.incomplete = true;
+                s.verified = Some(false);
+                match write {
+                    KhubWrite::Macro(_) => macro_failed = true,
+                    KhubWrite::AdvHistory(_) => adv_failed = true,
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                s.status = "failed".into();
+                s.detail = format!("{} — FAILED: {e:#}", s.detail);
+                s.incomplete = true;
+                s.verified = Some(false);
+                match write {
+                    KhubWrite::Macro(_) => macro_failed = true,
+                    KhubWrite::AdvHistory(_) => adv_failed = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1642,6 +2781,8 @@ mod tests {
                 132 => {
                     let mut p = vec![0u8; 128];
                     p[24] = 30;
+                    p[126] = 0x5A;
+                    p[127] = 0xA5;
                     resp.extend_from_slice(&p);
                 }
                 // power read (135)
@@ -1649,9 +2790,11 @@ mod tests {
                 // custom light read (134): 378 plane bytes
                 134 => resp.extend_from_slice(&[0x5Au8; 378]),
                 // light data read (138)
-                138 => resp.extend_from_slice(&[0xA5u8; 480]),
-                // macro read (133)
-                133 => resp.extend_from_slice(&[0x3Cu8; 512]),
+                138 => resp.extend_from_slice(&[0xA5u8; 483]),
+                // macro read (133): erased region
+                133 => resp.extend_from_slice(&[0u8; 512]),
+                // adv history read (146): empty blob
+                146 => resp.extend_from_slice(&[0u8; 512]),
                 _ => bail!("mock: unexpected cmd {cmd}"),
             }
             let _ = arg;
@@ -1691,6 +2834,7 @@ mod tests {
         // --full blobs are absent without the flag.
         assert!(st.get("light_data_hex").is_none());
         assert!(st.get("macro_hex").is_none());
+        assert!(st.get("adv_history_hex").is_none());
     }
 
     #[test]
@@ -1698,8 +2842,322 @@ mod tests {
         let link = Box::new(KhubMock { sent: Vec::new() });
         let mut kb = khub::Khub916::new(link, 6);
         let st = khub916_state(&mut kb, true).unwrap();
-        assert_eq!(st["light_data_hex"].as_str().unwrap().len(), 960);
+        assert_eq!(st["light_data_hex"].as_str().unwrap().len(), 966);
         assert_eq!(st["macro_hex"].as_str().unwrap().len(), 1024);
+        assert_eq!(st["adv_history_hex"].as_str().unwrap().len(), 1024);
+        // A full capture passes the pre-import backup gate.
+        khub916_backup_restorable(&st).unwrap();
+    }
+
+    // ── khub916 import: stateful mock device ──────────────────────────
+
+    #[derive(Clone)]
+    struct MockDevice {
+        uuid: [u8; 6],
+        keymap: Vec<Vec<u32>>,
+        profile: Vec<u8>,
+        colors: Vec<(u8, u8, u8)>,
+        light: Vec<u8>,
+        macro_region: Vec<u8>,
+        adv: Vec<u8>,
+        writes: Vec<u8>,
+    }
+
+    fn valid_profile(sleep: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 128];
+        p[10] = 15;
+        p[24] = sleep;
+        p[56] = 0xFF;
+        p[57] = 0xFF;
+        p[126] = 0x5A;
+        p[127] = 0xA5;
+        p
+    }
+
+    fn macro_region_named(name: &str) -> Vec<u8> {
+        let entries = vec![khub::macro916::MacroEntry {
+            name: name.to_string(),
+            steps: vec![khub::macro916::MacroStep {
+                action: 0,
+                delay_ms: 8,
+                usage: 4,
+                kind: khub::macro916::StepKind::Key,
+            }],
+        }];
+        khub::macro916::pad_macro_region(&khub::macro916::build_macro_region(&entries).unwrap())
+            .unwrap()
+    }
+
+    fn adv_blob_with_socd() -> Vec<u8> {
+        let mut blob = vec![0u8; 512];
+        blob[0..4].copy_from_slice(&0x0000_0004u32.to_be_bytes());
+        blob[4..8].copy_from_slice(&0x0000_0005u32.to_be_bytes());
+        blob
+    }
+
+    fn mock_device() -> MockDevice {
+        // 126 slots per arg; arg 0 binds macro 0 + an SOCD adv slot,
+        // arg 1 (Fn) carries an opaque tag-0x08 value that must survive
+        // byte-identical when unchanged.
+        let mut keymap: Vec<Vec<u32>> = (0..8)
+            .map(|arg| {
+                (0..126u32)
+                    .map(|i| 0x04 + ((i + arg as u32) % 40))
+                    .collect()
+            })
+            .collect();
+        keymap[0][0] = khub::macro916::macro_key_value(1, 1, 0);
+        keymap[0][1] = 0x2000_0000; // SOCD slot 0
+        keymap[1][4] = 0x0802_0000; // opaque Fn value
+        MockDevice {
+            uuid: [0x03, 0, 0, 0, 0x01, 0x97], // catalog K1 Pro
+            keymap,
+            profile: valid_profile(30),
+            colors: (0..126u8)
+                .map(|i| (i, i.wrapping_add(1), i.wrapping_add(2)))
+                .collect(),
+            light: vec![0x11u8; 483],
+            macro_region: macro_region_named("hello"),
+            adv: adv_blob_with_socd(),
+            writes: Vec::new(),
+        }
+    }
+
+    struct StatefulMock(std::sync::Arc<std::sync::Mutex<MockDevice>>);
+
+    impl Link for StatefulMock {
+        fn write(&mut self, _id: u8, _data: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, _t: Duration) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn feature_write(&mut self, _id: u8, payload: &[u8]) -> Result<()> {
+            let mut d = self.0.lock().unwrap();
+            let cmd = payload[0];
+            d.writes.push(cmd);
+            match cmd {
+                3 => {
+                    let arg = payload[1] as usize;
+                    let values: Vec<u32> = payload[7..7 + 126 * 4]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    d.keymap[arg] = values;
+                }
+                4 => d.profile = payload[7..7 + 128].to_vec(),
+                5 => d.macro_region = payload[7..7 + 512].to_vec(),
+                6 => {
+                    for i in 0..126 {
+                        d.colors[i] = (payload[7 + i], payload[7 + 126 + i], payload[7 + 252 + i]);
+                    }
+                }
+                10 => d.light = payload[7..7 + 483].to_vec(),
+                18 => d.adv = payload[7..7 + 512].to_vec(),
+                _ => bail!("mock: unexpected write cmd {cmd}"),
+            }
+            Ok(())
+        }
+        fn feature_exchange(
+            &mut self,
+            _report_id: u8,
+            payload: &[u8],
+            _t: Duration,
+        ) -> Result<Option<Vec<u8>>> {
+            let d = self.0.lock().unwrap();
+            let cmd = payload[0];
+            let arg = payload[1];
+            let mut resp = payload[..7].to_vec();
+            match cmd {
+                130 => {
+                    resp.extend_from_slice(&d.uuid);
+                    resp.extend_from_slice(&[0x01, 0x00, 0x00]);
+                }
+                131 => {
+                    for v in &d.keymap[arg as usize] {
+                        resp.extend_from_slice(&v.to_be_bytes());
+                    }
+                }
+                132 => resp.extend_from_slice(&d.profile),
+                133 => resp.extend_from_slice(&d.macro_region),
+                134 => {
+                    for plane in 0..3 {
+                        for c in &d.colors {
+                            resp.push([c.0, c.1, c.2][plane]);
+                        }
+                    }
+                }
+                135 => resp.extend_from_slice(&[0x64, 0x11]),
+                138 => resp.extend_from_slice(&d.light),
+                146 => resp.extend_from_slice(&d.adv),
+                _ => bail!("mock: unexpected read cmd {cmd}"),
+            }
+            Ok(Some(resp))
+        }
+    }
+
+    fn stateful_kb(dev: &std::sync::Arc<std::sync::Mutex<MockDevice>>) -> khub::Khub916 {
+        khub::Khub916::new(Box::new(StatefulMock(dev.clone())), 6)
+    }
+
+    #[test]
+    fn khub916_export_import_round_trip() {
+        let dev = std::sync::Arc::new(std::sync::Mutex::new(mock_device()));
+        let exported = {
+            let mut kb = stateful_kb(&dev);
+            khub916_state(&mut kb, true).unwrap()
+        };
+        khub916_backup_restorable(&exported).unwrap();
+
+        // Mutate the device away from the export in every writable
+        // section (system args 4-7 stay identical, Fn opaque slot too).
+        {
+            let mut d = dev.lock().unwrap();
+            for layer in d.keymap.iter_mut().take(4) {
+                layer[10] = 0x0000_0029;
+            }
+            d.profile = valid_profile(5);
+            d.colors = vec![(9, 9, 9); 126];
+            d.light = vec![0x22u8; 483];
+            d.macro_region = macro_region_named("other");
+            d.adv = vec![0u8; 512];
+            d.writes.clear();
+        }
+
+        let mut kb = stateful_kb(&dev);
+        let mut plan = khub916_plan(&mut kb, &exported).unwrap();
+        assert!(plan.has_writes(), "{:?}", plan.sections_json());
+        assert!(!plan.incomplete(), "{:?}", plan.sections_json());
+        // Planning is read-only.
+        assert!(dev.lock().unwrap().writes.is_empty());
+
+        khub916_apply(&mut kb, &mut plan).unwrap();
+        assert!(plan.verified(), "{:?}", plan.sections_json());
+        assert!(!plan.incomplete());
+
+        let d = dev.lock().unwrap();
+        // Dependency order: macro, adv, keymap, colours, profile, light.
+        assert_eq!(d.writes, vec![5, 18, 3, 3, 3, 3, 6, 4, 10]);
+        assert_eq!(d.profile, valid_profile(30));
+        assert_eq!(d.light, vec![0x11u8; 483]);
+        assert_eq!(d.macro_region, macro_region_named("hello"));
+        assert_eq!(d.adv, adv_blob_with_socd());
+        assert_eq!(d.keymap[0][0], khub::macro916::macro_key_value(1, 1, 0));
+        assert_eq!(d.keymap[1][4], 0x0802_0000, "opaque Fn slot preserved");
+        assert_ne!(d.colors[0], (9, 9, 9));
+    }
+
+    #[test]
+    fn khub916_import_unchanged_is_no_write() {
+        let dev = std::sync::Arc::new(std::sync::Mutex::new(mock_device()));
+        let exported = {
+            let mut kb = stateful_kb(&dev);
+            khub916_state(&mut kb, true).unwrap()
+        };
+        let mut kb = stateful_kb(&dev);
+        let plan = khub916_plan(&mut kb, &exported).unwrap();
+        assert!(!plan.has_writes(), "{:?}", plan.sections_json());
+        assert!(!plan.incomplete(), "{:?}", plan.sections_json());
+        assert!(dev.lock().unwrap().writes.is_empty());
+    }
+
+    #[test]
+    fn khub916_import_malformed_sections_abort_without_silent_success() {
+        let dev = std::sync::Arc::new(std::sync::Mutex::new(mock_device()));
+        let mut exported = {
+            let mut kb = stateful_kb(&dev);
+            khub916_state(&mut kb, true).unwrap()
+        };
+        // Corrupt several sections in different ways; leave profile
+        // valid but different so one section still applies.
+        exported["keymap"]["0"][3] = json!("not-a-value");
+        exported["keymap"]["1"][4] = json!("0x00000029"); // overwrite opaque Fn slot
+        exported["keymap"]["5"][0] = json!("0x00000029"); // system layer differs
+        exported["light_data_hex"] = json!(hex_bytes(&[0u8; 480])); // not 483
+        exported["macro_hex"] = json!(hex_bytes(&[0x3Cu8; 512])); // strict parse fails
+        exported["adv_history_hex"] = json!(hex_bytes(&[0u8; 100])); // truncated
+        exported["profile"]["hex"] = json!(hex_bytes(&valid_profile(7)));
+        exported["profile"]["sleep_seconds"] = json!(7);
+        dev.lock().unwrap().writes.clear();
+
+        let mut kb = stateful_kb(&dev);
+        let mut plan = khub916_plan(&mut kb, &exported).unwrap();
+        assert!(plan.incomplete());
+        let status = |name: &str| {
+            plan.sections
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.status.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(status("keymap.0"), "error");
+        assert_eq!(status("keymap.1"), "error", "opaque overwrite aborted");
+        assert_eq!(status("keymap.5"), "skipped", "system arg never written");
+        assert_eq!(status("light_data"), "error");
+        assert_eq!(status("macro"), "error");
+        assert_eq!(status("adv_history"), "error");
+        assert_eq!(status("profile"), "planned");
+
+        khub916_apply(&mut kb, &mut plan).unwrap();
+        // Partial: profile landed, everything else reported, overall
+        // never verified.
+        assert!(plan.incomplete());
+        assert!(!plan.verified());
+        let d = dev.lock().unwrap();
+        assert_eq!(d.writes, vec![4], "only the valid profile section wrote");
+        assert_eq!(d.profile, valid_profile(7));
+        assert_eq!(d.keymap[1][4], 0x0802_0000, "opaque slot untouched");
+    }
+
+    #[test]
+    fn khub916_import_unknown_uuid_gate_and_override() {
+        let mut device = mock_device();
+        device.uuid = [0x09, 9, 9, 9, 9, 9]; // not in catalog
+        let dev = std::sync::Arc::new(std::sync::Mutex::new(device));
+        let exported = {
+            let mut kb = stateful_kb(&dev);
+            khub916_state(&mut kb, true).unwrap()
+        };
+        dev.lock().unwrap().profile = valid_profile(5);
+        dev.lock().unwrap().writes.clear();
+
+        // Without the override: gate refuses before any write packet.
+        let mut kb = stateful_kb(&dev);
+        let mut plan = khub916_plan(&mut kb, &exported).unwrap();
+        assert!(plan.has_writes());
+        let err = khub916_apply(&mut kb, &mut plan).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--allow-unknown-model"),
+            "{err:#}"
+        );
+        assert!(dev.lock().unwrap().writes.is_empty());
+
+        // With the explicit override the same plan applies.
+        let mut kb = stateful_kb(&dev);
+        kb.set_allow_unknown_model(true);
+        let mut plan = khub916_plan(&mut kb, &exported).unwrap();
+        khub916_apply(&mut kb, &mut plan).unwrap();
+        assert!(plan.verified(), "{:?}", plan.sections_json());
+        assert_eq!(dev.lock().unwrap().profile, valid_profile(30));
+    }
+
+    #[test]
+    fn khub916_import_absent_full_sections_are_partial() {
+        let dev = std::sync::Arc::new(std::sync::Mutex::new(mock_device()));
+        let exported = {
+            let mut kb = stateful_kb(&dev);
+            khub916_state(&mut kb, false).unwrap() // no --full blobs
+        };
+        let mut kb = stateful_kb(&dev);
+        let plan = khub916_plan(&mut kb, &exported).unwrap();
+        assert!(plan.incomplete(), "non-full export cannot fully restore");
+        for name in ["light_data", "macro", "adv_history"] {
+            let s = plan.sections.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(s.status, "skipped", "{name}");
+            assert!(s.incomplete, "{name}");
+        }
+        // And such a capture is not a restorable backup either.
+        assert!(khub916_backup_restorable(&exported).is_err());
     }
 
     #[test]

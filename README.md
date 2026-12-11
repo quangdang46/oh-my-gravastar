@@ -246,7 +246,7 @@ omg profile import backup.json --dry-run
 omg profile import backup.json --yes
 ```
 
-Profile import validates the document, matches the device by protocol and identity fields, saves a pre-import backup, then applies supported changes. khub916 and SparkPlayJoy profile data are export-only; whole-profile import is not implemented for those paths.
+Profile import validates the document, matches the device by protocol and identity fields, saves a complete pre-import backup, then applies supported changes section-by-section with read-back verification. khub916 wired entries restore keymap layers 0-3, the profile blob, custom colours and — from a `--full` export — light data, the macro region and adv-key history; system keymap args 4-7 are compared but never written, malformed or opaque sections abort that section and report partial (exit 1), and an unknown-UUID board needs `--allow-unknown-model` in addition to `--yes`. khub916 wireless/screen and SparkPlayJoy entries are skipped as unsupported (exit 3 when nothing else applies).
 
 ## Safety model
 
@@ -335,7 +335,7 @@ even when nothing matches.
 - K1/K98 wireless transport has no live hardware verification.
 - HE keyboard and Compx mouse paths need live hardware verification on their target devices.
 - SparkPlayJoy support is read-only; live verification on a V75-family board is pending.
-- Profile import support differs by protocol. khub916 and SparkPlayJoy are export-only.
+- Profile import support differs by protocol. khub916 wired import is section-wise: system keymap args 4-7 are never written (a differing system layer reports partial), a non-`--full` export cannot restore light data/macros/adv history, and cmd-18 adv-history persistence is unconfirmed on K1 Pro, so an unverified adv section reports partial. khub916 wireless/screen and SparkPlayJoy entries are skipped.
 - `omg-tui` is a separate, incomplete interface. Agent workflows should use the CLI.
 - The WebHID PWA requires browser support and does not replace native HID permissions.
 
@@ -357,7 +357,7 @@ Data-emitting commands support `--json`. `omg cli-schema` always emits JSON. Use
 
 ### Can I restore an exported profile on any GravaStar device?
 
-No. Import support depends on the protocol and implemented write paths. khub916 and SparkPlayJoy profiles are export-only today.
+No. Import support depends on the protocol and implemented write paths. khub916 wired, HE and mouse profiles import; khub916 wireless/screen and SparkPlayJoy entries are skipped as unsupported.
 
 ### Is K1/K98 wireless supported?
 

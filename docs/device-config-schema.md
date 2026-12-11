@@ -71,10 +71,10 @@ still open are in §10.
 - It has no **validate-without-a-device** step — `load_profile`/
   `validate_profile` only check `schema == 1` and array shapes exist; it does
   not check per-field ranges, enums, or capability before attempting writes.
-- khub916 import is **export-only** (`KHUB916_WRITE_SKIP`) — there is no
-  read-modify-write mapping from a profile `state` object back onto the
-  device for khub916, only for HE (`he_plan`/`HeWrite`) and the mouse
-  (`mouse_config_from_json`).
+- khub916 wired import now maps a profile `state` object back onto the
+  device section-by-section (`khub916_plan`/`khub916_apply`), alongside HE
+  (`he_plan`/`HeWrite`) and the mouse (`mouse_config_from_json`); wireless
+  and screen entries are still skipped.
 - It is one win-or-lose blob per device, not a sparse "change only these
   fields" patch — `kb916 light apply` and the web `SetKeymapOp.entries`
   pattern (`web/src/agent/action-schema.ts`) already prove sparse patches are

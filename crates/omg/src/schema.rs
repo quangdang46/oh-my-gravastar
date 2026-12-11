@@ -182,7 +182,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["profile", "import"],
-        "{file,dry_run,results:[{device,status,…}]} — per-device apply report; candidates consumed per entry, ambiguity requires --device, incomplete pre-import backup aborts before writes, unverified exits 1",
+        "{file,dry_run,results:[{device,status,partial,backup,changes,notes,sections:[{section,status,detail,changed,verified,incomplete}],verified}]} — per-device apply report; candidates consumed per entry, ambiguity requires --device, incomplete pre-import backup aborts before writes, khub916 wired sections apply individually (system args 4-7 never written, malformed/opaque section aborts that section), partial/unverified exits 1, all-skipped unsupported exits 3, all-no-device exits 2",
     ),
     (
         &["device", "list"],
