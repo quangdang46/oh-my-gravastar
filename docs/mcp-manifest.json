@@ -7197,7 +7197,7 @@
       },
       "approval": "local state write: no device mutation; host approval recommended",
       "command": "profile export",
-      "description": "Export readable device state to a JSON profile file. `--full` adds the large raw blobs (khub916 per-mode light data and macro region as hex)",
+      "description": "Export readable device state to a JSON backup snapshot file. `--full` adds the large raw blobs (khub916 per-mode light data and macro region as hex). For declarative editing use `omg config get`",
       "device": "all_supported",
       "exit_codes": {
         "0": "ok",
@@ -7265,7 +7265,7 @@
       },
       "approval": "device write: host must obtain explicit user approval, then pass --yes; config apply also requires --approve <plan_hash> from a dry run",
       "command": "profile import",
-      "description": "Import a profile file. `--dry-run` (global flag) prints the planned changes without writing; real writes require `--yes` (same contract as every other write command, docs/plan.md §2)",
+      "description": "Restore a profile snapshot file. `--dry-run` (global flag) prints the planned changes without writing; real writes require `--yes` (same contract as every other write command, docs/plan.md §2)",
       "device": "all_supported",
       "exit_codes": {
         "0": "ok",

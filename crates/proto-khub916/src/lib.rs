@@ -1993,6 +1993,51 @@ mod tests {
     }
 
     #[test]
+    fn catalog_and_layout_match_shared_parity_fixture() {
+        // Issue #27: catalog vs web proto/khub916.ts CATALOG, and the
+        // layout model set / slot count vs web layout-tables.ts, pinned
+        // through the shared fixture both sides assert against.
+        let fx: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/fixtures/identity-catalog-layout.json"
+        ))
+        .expect("parity fixture parses");
+        let catalog: Vec<serde_json::Value> = CATALOG
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "model": e.model,
+                    "name": e.name,
+                    "uuid": e.uuid.to_string(),
+                    "key_type": e.key_type,
+                })
+            })
+            .collect();
+        assert_eq!(serde_json::Value::Array(catalog), fx["catalog"]);
+        assert_eq!(
+            fx["layout"]["slots"].as_u64().unwrap() as usize,
+            CUSTOM_LIGHT_ENTRIES
+        );
+        let mut layout_models: Vec<&str> = fx["layout"]["model_layout"]
+            .as_object()
+            .expect("model_layout object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        layout_models.sort_unstable();
+        let mut catalog_models: Vec<&str> = CATALOG.iter().map(|e| e.model).collect();
+        catalog_models.sort_unstable();
+        assert_eq!(layout_models, catalog_models);
+        // Every layout table id referenced exists in the fixture tables.
+        let tables = fx["layout"]["tables"].as_object().expect("tables object");
+        for table_id in fx["layout"]["model_layout"].as_object().unwrap().values() {
+            assert!(
+                tables.contains_key(table_id.as_str().unwrap()),
+                "{table_id}"
+            );
+        }
+    }
+
+    #[test]
     fn serde_device_info() {
         let link = Box::new(MockLink::new(vec![Ok(info_response())]));
         let mut kb = Khub916::new(link, 6);
