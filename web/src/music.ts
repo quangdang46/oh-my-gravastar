@@ -52,6 +52,28 @@ import {
   type LedPoint,
   type Rgba,
 } from './proto/gifmap.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES } from './proto/khub916.ts';
+import { decodeLightState } from './proto/light.ts';
+
+/**
+ * Cmd-8 snapshot sanity gate (AGENTS.md): the saved profile/light-data
+ * pair is what Stop writes back, so refuse to start streaming from a
+ * short/garbled/undecodable capture instead of restoring garbage later.
+ */
+function assertSavedLighting(profileRaw: Uint8Array, lightData: Uint8Array): void {
+  if (profileRaw.length !== PROFILE_BYTES) {
+    throw new Error(`saved profile is ${profileRaw.length} bytes, expected exactly ${PROFILE_BYTES} — not starting the stream`);
+  }
+  if (profileRaw[PROFILE_BYTES - 2] !== 0x5a || profileRaw[PROFILE_BYTES - 1] !== 0xa5) {
+    throw new Error('saved profile lacks the 5A A5 validity marker — not starting the stream');
+  }
+  if (decodeLightState(profileRaw) === null) {
+    throw new Error('saved profile lighting state is undecodable — not starting the stream');
+  }
+  if (lightData.length !== LIGHT_DATA_BYTES) {
+    throw new Error(`saved light data is ${lightData.length} bytes, expected exactly ${LIGHT_DATA_BYTES} — not starting the stream`);
+  }
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -861,10 +883,12 @@ export class MusicPage {
     this.setPixelStatus('Saving your current lighting…');
     this.syncPixelButtons();
     try {
-      const [profile, lightData] = await Promise.all([
-        c.session.profile(),
-        c.session.lightColorData(),
-      ]);
+      // Sequential reads — never concurrent feature reports on this
+      // transport (the session queue serializes, but callers must not
+      // rely on Promise.all ordering either).
+      const profile = await c.session.profile();
+      const lightData = await c.session.lightColorData();
+      assertSavedLighting(profile.raw, lightData);
       this.pixelSaved = { profile: profile.raw, lightData };
     } catch (e) {
       this.setPixelStatus(
@@ -1407,10 +1431,12 @@ export class MusicPage {
     this.setGifStatus('Saving your current lighting…');
     this.syncGifButtons();
     try {
-      const [profile, lightData] = await Promise.all([
-        c.session.profile(),
-        c.session.lightColorData(),
-      ]);
+      // Sequential reads — never concurrent feature reports on this
+      // transport (the session queue serializes, but callers must not
+      // rely on Promise.all ordering either).
+      const profile = await c.session.profile();
+      const lightData = await c.session.lightColorData();
+      assertSavedLighting(profile.raw, lightData);
       this.gifSaved = { profile: profile.raw, lightData };
     } catch (e) {
       this.setGifStatus(
@@ -1721,10 +1747,12 @@ export class MusicPage {
       // Snapshot lighting for restore BEFORE streaming (CLI parity:
       // profile + cmd-138 light data, fresh reads not the page snapshot).
       this.setPageStatus('Saving your current lighting…');
-      const [profile, lightData] = await Promise.all([
-        c.session.profile(),
-        c.session.lightColorData(),
-      ]);
+      // Sequential reads — never concurrent feature reports on this
+      // transport (the session queue serializes, but callers must not
+      // rely on Promise.all ordering either).
+      const profile = await c.session.profile();
+      const lightData = await c.session.lightColorData();
+      assertSavedLighting(profile.raw, lightData);
       this.saved = { profile: profile.raw, lightData };
     } catch (e) {
       this.teardownAudio();

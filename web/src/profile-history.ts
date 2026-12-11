@@ -392,20 +392,48 @@ export class ProfileHistory {
     this.storage = storage;
   }
 
-  private load(): ProfileHistoryEntry[] {
-    if (this.entries) return this.entries;
+  /**
+   * Read the store fresh from storage. Corrupt data is quarantined
+   * under a `.corrupt-` key (never silently reset/orphaned); entries
+   * that fail validation are dropped only after quarantining the raw
+   * payload that contained them.
+   */
+  private loadFresh(): ProfileHistoryEntry[] {
+    const raw = this.storage.getItem(PROFILE_HISTORY_KEY);
+    if (!raw) {
+      this.entries = [];
+      return this.entries;
+    }
     try {
-      const raw = this.storage.getItem(PROFILE_HISTORY_KEY);
-      const arr = raw ? (JSON.parse(raw) as unknown) : [];
-      this.entries = Array.isArray(arr) ? arr.filter(isEntry) : [];
+      const arr = JSON.parse(raw) as unknown;
+      if (!Array.isArray(arr)) throw new Error('profile history is not an array');
+      const valid = arr.filter(isEntry);
+      if (valid.length !== arr.length) {
+        this.quarantine(raw);
+      }
+      this.entries = valid;
     } catch {
+      this.quarantine(raw);
       this.entries = [];
     }
     return this.entries;
   }
 
-  private persist(): void {
-    this.storage.setItem(PROFILE_HISTORY_KEY, JSON.stringify(this.load()));
+  private quarantine(raw: string): void {
+    try {
+      this.storage.setItem(`${PROFILE_HISTORY_KEY}.corrupt-${Date.now().toString(36)}`, raw);
+    } catch { /* best-effort preservation */ }
+  }
+
+  private load(): ProfileHistoryEntry[] {
+    // Always re-read: another tab may have added/removed entries, and
+    // a cached list persisted later would clobber them (cross-tab).
+    return this.loadFresh();
+  }
+
+  private persist(list: ProfileHistoryEntry[]): void {
+    this.entries = list;
+    this.storage.setItem(PROFILE_HISTORY_KEY, JSON.stringify(list));
   }
 
   /** Newest-first entries (full docs — callers must not mutate them). */
@@ -417,25 +445,23 @@ export class ProfileHistory {
     return this.load().find((e) => e.id === id) ?? null;
   }
 
-  /** Prepend `entry`, enforce the bound, persist. */
+  /** Prepend `entry`, enforce the bound, persist (re-read first). */
   add(entry: ProfileHistoryEntry): void {
-    const list = this.load();
-    list.unshift(entry);
-    if (list.length > PROFILE_HISTORY_MAX) list.length = PROFILE_HISTORY_MAX;
-    this.persist();
+    const current = this.loadFresh().filter((e) => e.id !== entry.id);
+    const list = [entry, ...current].slice(0, PROFILE_HISTORY_MAX);
+    this.persist(list);
   }
 
   remove(id: string): boolean {
-    const list = this.load();
-    const i = list.findIndex((e) => e.id === id);
-    if (i < 0) return false;
-    list.splice(i, 1);
-    this.persist();
+    const current = this.loadFresh();
+    const list = current.filter((e) => e.id !== id);
+    if (list.length === current.length) return false;
+    this.persist(list);
     return true;
   }
 
   clear(): void {
-    this.load().length = 0;
-    this.persist();
+    this.loadFresh();
+    this.persist([]);
   }
 }

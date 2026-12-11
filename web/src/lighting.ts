@@ -55,11 +55,12 @@ import { confirmDialog } from './modal.ts';
 import { createEditBar, syncEditBar, type EditBarView } from './edit-model.ts';
 import { parseSceneConfig, renderScenesSection } from './lighting-scenes.ts';
 import {
-  SnapshotStore,
-  snapshotBeforeWrite,
   snapshotBytes,
+  snapshotIsComplete,
   type DeviceSnapshot,
 } from './safety/index.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { rollbackSections } from './safety/rollback.ts';
 
 // ── DOM helpers (same style as pages.ts) ───────────────────────────────
 
@@ -990,10 +991,35 @@ class LightingView {
   // ── Apply ──────────────────────────────────────────────────────────
 
   /** Confirm dialog: shows the exact JSON + planned writes. */
-  private confirmAndApply(): void {
-    if (this.applying || !app.connected) return;
+  private async confirmAndApply(): Promise<void> {
+    if (this.applying || !app.connected || !app.snapshot) return;
+    // Unknown-mode gate: an effect id outside LIGHT_MODES may only be
+    // kept exactly as-is (per-key colours may still change); editing
+    // its speed/brightness/colour model is refused.
+    const live = decodeLightState(app.snapshot.profile.raw);
+    if (!lightModeInfo(this.mode)) {
+      const keeping =
+        live !== null && this.mode === live.mode &&
+        this.speed === live.speed && this.brightness === live.brightness &&
+        (this.colorModel || live.colorModel) === live.colorModel;
+      if (!keeping) {
+        setStatus(`Effect ${this.mode} is not a known lighting mode — refusing to write it. Pick a known effect, or leave the current effect unchanged.`, true);
+        return;
+      }
+    }
+    const session = app.connected.session;
+    let backupSnap: DeviceSnapshot;
+    try {
+      backupSnap = await captureRequiredBackup(
+        session, 'Lighting apply', ['lighting', 'profile'],
+        identityOf(app.connected.device, app.snapshot.info),
+      );
+    } catch (e) {
+      setStatus(`Saving failed: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const json = this.configJson();
-    void confirmDialog({
+    const ok = await confirmDialog({
       title: 'Save these lighting changes?',
       bodyText:
         'This writes the new effect, colours and speed to the keyboard and ' +
@@ -1003,21 +1029,21 @@ class LightingView {
       impact: {
         affected: ['Lighting effect', 'Colours', 'Speed'],
         persistent: true,
-        // apply() captures a SnapshotStore restore point before the
-        // first write byte (may be partial if a device read fails).
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, ['lighting', 'profile']),
         rollback: 'full',
         restartRisk: false,
       },
       preText: json,
       hint: 'You can save a full backup of the keyboard first on the Backup & restore page.',
       confirmLabel: 'Save to keyboard',
-    }).then((ok) => {
-      if (ok) void this.apply();
     });
+    if (!ok) return;
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
+    await this.apply(backupSnap);
   }
 
-  private async apply(): Promise<void> {
+  private async apply(backupSnap: DeviceSnapshot): Promise<void> {
     const c = app.connected;
     if (!c) return;
     this.applying = true;
@@ -1036,19 +1062,8 @@ class LightingView {
       // last, so it is the newest data). A failed/partial snapshot never
       // blocks an approved write — it is logged and we fall back to
       // direct reads.
-      log('Saving a restore point…');
-      let snap: DeviceSnapshot | null = null;
-      try {
-        snap = await snapshotBeforeWrite(new SnapshotStore(), c.session, 'Lighting apply');
-        log(
-          snap.errors
-            ? 'Restore point saved (partial — some device reads failed)'
-            : 'Restore point saved',
-          'dim',
-        );
-      } catch (e) {
-        log(`Restore point could not be saved: ${msg(e)} — continuing without one`, 'dim');
-      }
+      const snap: DeviceSnapshot = backupSnap;
+      log(`Restore point saved (${snap.id})`, 'dim');
 
       // Fresh reads — SEQUENTIAL: concurrent feature reports poison the
       // session on this firmware (same rule as state.loadSnapshot).
@@ -1081,7 +1096,16 @@ class LightingView {
       if (speed > 20 || brightness > 20) throw new Error('speed/brightness must be ≤ 20');
 
       // Profile blob — built BEFORE any write so a bad mode fails early.
-      const profileBlob = withLightMode(profileRaw, this.mode, speed, brightness, colorModel);
+      // Unknown mode kept unchanged: never rewrite its profile record.
+      const unknownKeeping =
+        !info && this.mode === st.mode && speed === st.speed &&
+        brightness === st.brightness && colorModel === st.colorModel;
+      if (!info && !unknownKeeping) {
+        throw new Error(`effect ${this.mode} is not a known lighting mode — refusing to write it`);
+      }
+      const profileBlob = unknownKeeping
+        ? profileRaw
+        : withLightMode(profileRaw, this.mode, speed, brightness, colorModel);
 
       // Group colour (cmd 10): monochrome single-colour modes only.
       let newLightBlob: Uint8Array | null = null;
@@ -1129,6 +1153,7 @@ class LightingView {
         },
       ];
       let failed = false;
+      const attempted: ('lighting' | 'profile')[] = [];
       for (const s of steps) {
         if (!s.needed) {
           log(`${s.name}: ${s.skipNote}`, 'dim');
@@ -1138,6 +1163,7 @@ class LightingView {
           log(`${s.name}: skipped — stopped after an earlier failure`, 'dim');
           continue;
         }
+        attempted.push(s.name === 'Effect' ? 'profile' : 'lighting');
         try {
           await s.run();
           log(`${s.name}: saved and checked`, 'ok');
@@ -1148,8 +1174,15 @@ class LightingView {
       }
 
       if (failed) {
+        const rb = await rollbackSections(snap, c.session, [...new Set(attempted)], { approve: () => true }).catch(() => null);
         log(
-          'Stopped — the remaining steps were not sent. The keyboard may be in a mixed old/new state.',
+          rb && rb.failed === 0 && rb.unavailable.length === 0
+            ? 'Rolled back to the pre-write restore point.'
+            : 'Rollback did not fully confirm — restore manually from Backup & restore.',
+          'warn',
+        );
+        log(
+          'Stopped — the remaining steps were not sent.',
           'warn',
         );
         setStatus(

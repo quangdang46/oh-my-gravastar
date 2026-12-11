@@ -43,7 +43,9 @@ import {
   type QuestionChip,
 } from './assistant-core.ts';
 import { getCapabilities, type DeviceLike } from './core/index.ts';
-import { SnapshotStore, snapshotBeforeWrite } from './safety/index.ts';
+import { SnapshotStore, snapshotIsComplete, type SnapshotSectionName } from './safety/index.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { rollbackSections } from './safety/rollback.ts';
 import type { Khub916Session } from './hid.ts';
 
 // ── DOM helpers (same style as pages.ts) ───────────────────────────────
@@ -467,7 +469,35 @@ class AssistantView {
   ): Promise<void> {
     const c = app.connected;
     if (!c || this.writesBlocked()) return;
-
+    // Required backup sections derived from the plan itself.
+    const required = new Set<SnapshotSectionName>();
+    let hasAdv = false;
+    for (const pop of plan.ops) {
+      switch (pop.op.op) {
+        case 'set_keymap': required.add('keymap'); break;
+        case 'set_light': required.add('lighting'); required.add('profile'); break;
+        case 'set_macro': required.add('macro'); required.add('keymap'); break;
+        case 'set_adv': required.add('keymap'); hasAdv = true; break;
+        case 'set_profile_section': required.add('profile'); break;
+        case 'restore_snapshot':
+          for (const sec of pop.op.sections ?? ['keymap', 'lighting', 'macro', 'profile']) required.add(sec);
+          break;
+      }
+    }
+    const store = new SnapshotStore();
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(
+        c.session, 'Assistant apply', [...required],
+        identityOf(c.device, app.snapshot?.info), store,
+      );
+    } catch (e) {
+      this.addBot(
+        `Aborted before any write — ${e instanceof Error ? e.message : String(e)}. Nothing was sent.`,
+        'agent-msg agent-bot agent-error',
+      );
+      return;
+    }
     const details = [
       ...plan.diffSummary,
       '',
@@ -481,33 +511,26 @@ class AssistantView {
       details,
       impact: {
         persistent: true,
-        // executePlan takes a SnapshotStore backup before the first write.
-        backupCaptured: true,
-        rollback: 'full',
+        backupCaptured: snapshotIsComplete(backupSnap, [...required]),
+        rollback: hasAdv ? 'partial' : 'full',
         restartRisk: false,
       },
       confirmLabel: 'Apply changes',
       cancelLabel: 'Cancel',
     });
     if (!ok || this.destroyed) return;
-
+    // R6: recheck session identity + write gate after the dialog.
+    try {
+      assertSessionStillCurrent(c.session, app.connected, app.reconnectedSilently);
+      if (this.writesBlocked()) throw new Error('changes are paused after an automatic reconnect — reconnect to edit');
+    } catch (e) {
+      this.addBot(`Aborted — ${e instanceof Error ? e.message : String(e)} Nothing was sent.`, 'agent-msg agent-bot agent-error');
+      return;
+    }
     this.busy = true;
     this.syncChrome();
     try {
-      const store = new SnapshotStore();
-      // SAFETY-SPEC §5: never write without a restore point — abort on
-      // snapshot failure, same as the profile-import path.
-      let backupNote = '';
-      try {
-        const snap = await snapshotBeforeWrite(store, c.session, 'Assistant apply');
-        backupNote = ` Backup ${snap.id} saved.`;
-      } catch (e) {
-        this.addBot(
-          `Aborted before any write — could not save a backup: ${e instanceof Error ? e.message : String(e)}. Nothing was sent.`,
-          'agent-msg agent-bot agent-error',
-        );
-        return;
-      }
+      const backupNote = ` Backup ${backupSnap.id} saved.`;
 
       const result: ExecuteResult = await executePlan(plan, {
         session: c.session,
@@ -516,7 +539,25 @@ class AssistantView {
         // The confirm dialog above IS the L2 approval for this plan.
         approve: () => true,
       });
-      this.renderResult(result, backupNote);
+      let note = backupNote;
+      if (result.tx && (!result.tx.completed || result.tx.counts.failed > 0)) {
+        const touched = new Set<SnapshotSectionName>();
+        for (const j of result.tx.journal) {
+          if (!j.entered) continue;
+          if (j.section === 'keymap' || j.section === 'advkeys') touched.add('keymap');
+          else if (j.section === 'lighting') { touched.add('lighting'); touched.add('profile'); }
+          else if (j.section === 'macro') touched.add('macro');
+          else if (j.section === 'profile') touched.add('profile');
+          else if (j.section === 'snapshot') for (const sec of required) touched.add(sec);
+        }
+        if (touched.size > 0) {
+          const rb = await rollbackSections(backupSnap, c.session, [...touched], { approve: () => true }).catch(() => null);
+          note += rb && rb.failed === 0 && rb.unavailable.length === 0
+            ? ' Rolled back to the pre-apply backup.'
+            : ' Rollback did not fully confirm — restore the backup manually if needed.';
+        }
+      }
+      this.renderResult(result, note);
       // Device state changed — drop the cached context and re-read the
       // app snapshot so the rest of the UI stays honest.
       ctxCache = null;

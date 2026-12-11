@@ -67,6 +67,9 @@ import {
   type KeymapDiff,
 } from './keymap-diff.ts';
 import { confirmDialog } from './modal.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { snapshotIsComplete, type DeviceSnapshot as SafetySnapshot } from './safety/snapshots.ts';
+import { rollbackSections } from './safety/rollback.ts';
 import { createEditBar, syncEditBar } from './edit-model.ts';
 import './remap.css';
 
@@ -403,18 +406,27 @@ function describeChange(c: PendingChange, blocks: readonly KeyBlock[]): string {
  * true only when the user explicitly confirms the listed changes.
  * Thin wrapper over the shared modal (./modal.ts).
  */
-function confirmWrite(title: string, lines: string[], confirmLabel: string): Promise<boolean> {
-  return confirmDialog({
+async function confirmWrite(
+  title: string,
+  lines: string[],
+  confirmLabel: string,
+): Promise<SafetySnapshot | null> {
+  if (!app.connected || !app.snapshot) return null;
+  const session = app.connected.session;
+  // Capture + completeness gate BEFORE the dialog claims a backup.
+  const backupSnap = await captureRequiredBackup(
+    session,
+    'Key remap save',
+    ['keymap'],
+    identityOf(app.connected.device, app.snapshot.info),
+  );
+  const ok = await confirmDialog({
     title,
     details: lines,
-    // §7 impact block: persistent keymap write, read-back verified.
-    // Profile-history auto-capture keeps a restore point for the
-    // keymap section (baseline on connect + after each write), so a
-    // Backup & restore rollback covers this change.
     impact: {
       affected: ['Key assignments on the edited layer(s)'],
       persistent: true,
-      backupCaptured: true,
+      backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
       rollback: 'full',
       restartRisk: false,
     },
@@ -423,6 +435,9 @@ function confirmWrite(title: string, lines: string[], confirmLabel: string): Pro
       'The keyboard checks each change was saved.',
     confirmLabel,
   });
+  if (!ok) return null;
+  assertSessionStillCurrent(session, app.connected, app.reconnectedSilently);
+  return backupSnap;
 }
 
 /** Max rows rendered per key set in the diff panel (rest summarised). */
@@ -491,7 +506,7 @@ function renderDiffPanel(
  * (the session already verified them by read-back) and the undo history
  * is cleared: committed values changed underneath it.
  */
-async function writeChanges(changes: ReadonlyMap<number, number>): Promise<void> {
+async function writeChanges(changes: ReadonlyMap<number, number>, backupSnap?: SafetySnapshot): Promise<void> {
   if (busy || changes.size === 0 || !app.connected || !app.snapshot) return;
   const arg = currentArg();
   // Last-line defence (bead nw5): never build a whole-table write on an
@@ -505,6 +520,7 @@ async function writeChanges(changes: ReadonlyMap<number, number>): Promise<void>
   const layer = arg & 3;
   const system = (arg >> 2) & 1;
   const session = app.connected.session;
+  let entered = false;
   busy = true;
   sync();
   try {
@@ -520,7 +536,14 @@ async function writeChanges(changes: ReadonlyMap<number, number>): Promise<void>
       }
       values[index] = v >>> 0;
     }
-    await session.writeKeymap(layer, system, values);
+    entered = true;
+    try {
+      await session.writeKeymap(layer, system, values);
+    } finally {
+      // Behavior editor caches arg-0 as a write base — any entered
+      // remap write (landed or failed) invalidates it.
+      behaviorEditor.invalidateAdvCache();
+    }
     const decoded: KeyEntry[] = values.map((v) => {
       const kv = decodeKeyValue(v);
       return { value: v, kv, label: keyValueLabel(kv) };
@@ -532,6 +555,10 @@ async function writeChanges(changes: ReadonlyMap<number, number>): Promise<void>
       `Saved ${changes.size} key change(s) — checked on the keyboard.`,
     );
   } catch (e) {
+    if (entered && backupSnap) {
+      await rollbackSections(backupSnap, session, ['keymap'], { approve: () => true }).catch(() => null);
+      app.snapshot?.keymaps.delete(arg);
+    }
     setStatus(`Could not save the key changes: ${e instanceof Error ? e.message : String(e)}`, true);
   } finally {
     busy = false;
@@ -558,7 +585,9 @@ async function applyAll(): Promise<void> {
           `This Save writes only ${keymapArgLabel(arg)} — the changes on the other key sets stay staged.`,
         ]
       : [];
-  const ok = await confirmWrite(
+  let backupSnap: SafetySnapshot | null;
+  try {
+    backupSnap = await confirmWrite(
     `Save ${changes.length} key change(s)?`,
     [
       `Pending overall: ${diffSummary(diff)}.`,
@@ -566,8 +595,12 @@ async function applyAll(): Promise<void> {
       ...changes.map((c) => describeChange(c, blocks)),
     ],
     'Save to keyboard',
-  );
-  if (ok) await writeChanges(pending);
+    );
+  } catch (e) {
+    setStatus(`Could not save the key changes: ${e instanceof Error ? e.message : String(e)}`, true);
+    return;
+  }
+  if (backupSnap) await writeChanges(pending, backupSnap);
 }
 
 async function applyOne(index: number): Promise<void> {
@@ -577,15 +610,21 @@ async function applyOne(index: number): Promise<void> {
   const { blocks } = blocksForModel();
   const c: PendingChange = { index, oldValue: committedValue(arg, index), newValue };
   const diff = buildKeymapDiff(edits, committedValue);
-  const ok = await confirmWrite(
+  let backupSnap: SafetySnapshot | null;
+  try {
+    backupSnap = await confirmWrite(
     `Change key ${index}${blockNameFor(blocks, index) ? ` (${blockNameFor(blocks, index)})` : ''}?`,
     [
       `Pending overall: ${diffSummary(diff)}.`,
       describeChange(c, blocks),
     ],
     'Save to keyboard',
-  );
-  if (ok) await writeChanges(new Map([[index, newValue]]));
+    );
+  } catch (e) {
+    setStatus(`Could not save the key changes: ${e instanceof Error ? e.message : String(e)}`, true);
+    return;
+  }
+  if (backupSnap) await writeChanges(new Map([[index, newValue]]), backupSnap);
 }
 
 // ── Picker pool ────────────────────────────────────────────────────────

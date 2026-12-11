@@ -25,6 +25,8 @@ import {
 } from './transaction.ts';
 import {
   SnapshotStore,
+  snapshotIdentityMismatch,
+  type SnapshotIdentity,
   type DeviceSnapshot,
   type SnapshotRgb,
   type SnapshotSectionName,
@@ -51,6 +53,10 @@ export interface RestoreWriter {
 export interface RestoreOptions extends TransactionOptions {
   /** The connected session's write methods. */
   writer: RestoreWriter;
+  /** Connected device identity — a snapshot from a different model is refused. */
+  identity?: SnapshotIdentity;
+  /** Explicit override for a different-model restore (user warned). */
+  allowDifferentModel?: boolean;
   /**
    * Sections to restore; default = every section present in the
    * snapshot. Order is fixed: keymap → lighting → macro → profile.
@@ -70,6 +76,7 @@ export interface RestoreResult {
   sections: SectionResult[];
   /** Explicit skip report (system keymap args 4–7, invalid stored data). */
   skipped: string[];
+  warnings?: string[];
   tx: TransactionResult;
 }
 
@@ -291,7 +298,19 @@ export async function restoreSnapshot(
 ): Promise<RestoreResult> {
   const snap = store.get(snapshotId);
   if (!snap) {
-    throw new Error(`no snapshot '${snapshotId}' — it may have been pruned`);
+    throw new Error(`no snapshot '${snapshotId}' — it may have been pruned or quarantined as corrupt`);
+  }
+  const mismatch = snapshotIdentityMismatch(snap, opts.identity);
+  if (mismatch && 'refuse' in mismatch && !opts.allowDifferentModel) {
+    throw new Error(`refusing to restore: ${mismatch.refuse} — restore to a different model needs an explicit override`);
+  }
+  const warnings: string[] = [];
+  if (mismatch && 'warn' in mismatch) warnings.push(mismatch.warn);
+  if (mismatch && 'refuse' in mismatch && opts.allowDifferentModel) {
+    warnings.push(`different-model restore explicitly overridden: ${mismatch.refuse}`);
+  }
+  if (!snap.identity && opts.identity) {
+    warnings.push('snapshot has no recorded device identity (legacy) — model match could not be verified');
   }
   const wanted = opts.sections ?? SECTION_ORDER;
   const ops = planRestore(snap, opts.writer, wanted);
@@ -315,7 +334,7 @@ export async function restoreSnapshot(
     return aggregateSection(name, tx.journal, !tx.completed);
   });
 
-  return { snapshotId: snap.id, label: snap.label, sections, skipped: restoreSkipped(snap, wanted), tx };
+  return { snapshotId: snap.id, label: snap.label, sections, skipped: restoreSkipped(snap, wanted), ...(warnings.length ? { warnings } : {}), tx };
 }
 
 /**
@@ -375,6 +394,9 @@ export async function rollbackSections(
   sections: readonly SnapshotSectionName[],
   opts: TransactionOptions = {},
 ): Promise<RollbackOutcome> {
+  // Per-section validation happens in planRestore: a corrupt section
+  // fails honestly with zero writes for that section, without blocking
+  // rollback of the sections that are intact.
   const wanted = SECTION_ORDER.filter((s) => sections.includes(s));
   const present = new Set(
     (Object.keys(snapshot.sections) as SnapshotSectionName[]).filter(

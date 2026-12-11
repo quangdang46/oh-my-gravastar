@@ -58,6 +58,9 @@ import {
   type BehaviorOption,
 } from './behavior-core.ts';
 import { confirmDialog } from './modal.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { snapshotIsComplete, type DeviceSnapshot } from './safety/snapshots.ts';
+import { rollbackSections } from './safety/rollback.ts';
 
 // ── Context supplied by remap.ts ───────────────────────────────────────
 
@@ -123,6 +126,7 @@ export class BehaviorEditor {
   private busy = false;
   private adv: AdvCache | null = null;
   private advPromise: Promise<AdvCache | null> | null = null;
+  private advPromiseConn: unknown = null;
   private advError = '';
 
   // ── small DOM helpers (same style as advkeys.ts) ────────────────────
@@ -174,12 +178,23 @@ export class BehaviorEditor {
 
   // ── Adv-key data (blob + arg-0 keymap), cached per connection ───────
 
+  /** Drop the adv cache — call after any external keymap write (remap
+   *  save) or reconnect so a stale base is never planned on. */
+  invalidateAdvCache(): void {
+    this.adv = null;
+    this.advPromise = null;
+    this.advPromiseConn = null;
+    this.advError = '';
+  }
+
   private ensureAdv(force = false): Promise<AdvCache | null> {
     const conn = app.connected;
     if (!conn || !app.snapshot) return Promise.resolve(null);
     if (!force && this.adv && this.adv.conn === conn) return Promise.resolve(this.adv);
-    if (this.advPromise) return this.advPromise;
+    if (this.adv && this.adv.conn !== conn) this.adv = null; // reconnect
+    if (this.advPromise && this.advPromiseConn === conn) return this.advPromise;
     this.advError = '';
+    this.advPromiseConn = conn;
     this.advPromise = (async () => {
       try {
         const s = conn.session;
@@ -191,18 +206,24 @@ export class BehaviorEditor {
         const prevLen = this.adv && this.adv.conn === conn ? this.adv.keymap.length : undefined;
         app.snapshot?.keymaps.delete(0);
         const km = guardKeymapBase(await keymapBase(0), { arg: 0, expectedLen: prevLen });
-        this.adv = {
-          conn,
-          blob: normalizeBlob(rawBlob),
-          keymap: km,
-        };
+        // Discard a completion that raced a reconnect/remap invalidation.
+        if (app.connected === conn && this.advPromiseConn === conn) {
+          this.adv = {
+            conn,
+            blob: normalizeBlob(rawBlob),
+            keymap: km,
+          };
+        }
       } catch (e) {
         this.advError = e instanceof Error ? e.message : String(e);
         this.adv = null;
       } finally {
-        this.advPromise = null;
+        if (this.advPromiseConn === conn) {
+          this.advPromise = null;
+          this.advPromiseConn = null;
+        }
       }
-      return this.adv;
+      return this.adv && this.adv.conn === conn ? this.adv : null;
     })();
     return this.advPromise;
   }
@@ -859,6 +880,14 @@ export class BehaviorEditor {
     );
     const caveat = opt.caveat;
     const stagedN = ctx.stagedCount();
+    const session = app.connected.session;
+    let backupSnap: DeviceSnapshot;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Behavior apply', ['keymap'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not save the advanced-key change: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: `${desc}?`,
       bodyText:
@@ -877,16 +906,18 @@ export class BehaviorEditor {
       impact: {
         affected: [`Advanced function on key ${ctx.index}`],
         persistent: true,
-        backupCaptured: true,
-        // Adv settings blobs are not a restorable profile-history
-        // section — only the keymap slot itself rolls back.
+        backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
+        // Adv settings blob is not a snapshot section — only the
+        // keymap slot itself rolls back.
         rollback: 'partial',
         restartRisk: false,
       },
       confirmLabel: 'Save to keyboard now',
     });
     if (!ok || this.busy) return;
-    await this.commitAdv(ctx, draft, adv, desc);
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
+    await this.commitAdv(ctx, draft, adv, desc, backupSnap);
   }
 
   /**
@@ -900,6 +931,7 @@ export class BehaviorEditor {
     draft: AdvDraft,
     adv: AdvCache,
     desc: string,
+    backupSnap?: DeviceSnapshot,
   ): Promise<void> {
     if (!app.connected || !app.snapshot) return;
     let plan: AdvPlan;
@@ -927,6 +959,7 @@ export class BehaviorEditor {
 
     this.busy = true;
     const s = app.connected.session;
+    let entered = false;
     try {
       // §Safety 6 — `plan.keymap` is a whole-table write; refuse to send
       // one that is empty/short/corrupt or that does not match the
@@ -958,6 +991,7 @@ export class BehaviorEditor {
       }
       // Vendor order: keymap binding first (cmd 3, 0/2 channel), then the
       // history blob (cmd 18) — same as advkeys.ts / `omg kb916 adv set`.
+      entered = true;
       await s.writeKeyConfiguration(km);
       const ho = await s.writeAdvKeyConfig(plan.blob);
 
@@ -987,6 +1021,10 @@ export class BehaviorEditor {
       setStatus(`${desc} — key binding saved; ${hist}.`);
       emit();
     } catch (e) {
+      if (entered && backupSnap) {
+        await rollbackSections(backupSnap, s, ['keymap'], { approve: () => true }).catch(() => null);
+      }
+      this.invalidateAdvCache();
       setStatus(
         `Could not save the advanced-key change: ${e instanceof Error ? e.message : String(e)}`,
         true,
@@ -1009,6 +1047,14 @@ export class BehaviorEditor {
       return;
     }
     const summary = currentBehaviorSummary(ctx.committed) ?? 'an advanced function';
+    const session = app.connected.session;
+    let backupSnap: DeviceSnapshot;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Behavior remove', ['keymap'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not remove that function: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: `Remove ${summary} from key ${ctx.index}?`,
       bodyText:
@@ -1017,15 +1063,17 @@ export class BehaviorEditor {
       impact: {
         affected: [`Advanced function on key ${ctx.index}`],
         persistent: true,
-        backupCaptured: true,
-        rollback: 'partial',
+        backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
+        rollback: 'full',
         restartRisk: false,
       },
       confirmLabel: 'Remove function',
       danger: true,
     });
     if (!ok) return;
-    await this.commitRemoveAdv(ctx);
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
+    await this.commitRemoveAdv(ctx, backupSnap);
   }
 
   /**
@@ -1036,9 +1084,10 @@ export class BehaviorEditor {
    * Kept free of the confirm dialog so the guard paths are
    * unit-testable with a mocked session.
    */
-  private async commitRemoveAdv(ctx: ConfigureContext): Promise<void> {
+  private async commitRemoveAdv(ctx: ConfigureContext, backupSnap?: DeviceSnapshot): Promise<void> {
     if (!app.connected || !app.snapshot || ctx.arg !== 0) return;
     this.busy = true;
+    let entered = false;
     try {
       app.snapshot.keymaps.delete(0);
       const base = guardKeymapBase(await keymapBase(0), {
@@ -1058,6 +1107,7 @@ export class BehaviorEditor {
       }
       const values = base.slice();
       values[ctx.index] = 0;
+      entered = true;
       await app.connected.session.writeKeymap(0, 0, values);
       app.snapshot?.keymaps.delete(0);
       void ensureKeymap(0).catch(() => {});
@@ -1068,6 +1118,10 @@ export class BehaviorEditor {
       setStatus(`Removed the advanced function from key ${ctx.index} — checked on the keyboard.`);
       emit();
     } catch (e) {
+      if (entered && backupSnap && app.connected) {
+        await rollbackSections(backupSnap, app.connected.session, ['keymap'], { approve: () => true }).catch(() => null);
+      }
+      this.invalidateAdvCache();
       setStatus(
         `Could not remove that function: ${e instanceof Error ? e.message : String(e)}`,
         true,

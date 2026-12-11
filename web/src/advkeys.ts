@@ -45,6 +45,9 @@ import {
 import { decodeKeyValue, keyValueLabel, KEYMAP_ENTRIES } from './proto/khub916.ts';
 import { KEY_POOL, POOL_UNASSIGN, type PoolEntry } from './keypool.ts';
 import { confirmDialog } from './modal.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { snapshotIsComplete } from './safety/snapshots.ts';
+import { rollbackSections } from './safety/rollback.ts';
 
 // ── DOM helpers (same style as macro.ts) ───────────────────────────────
 
@@ -514,6 +517,14 @@ export class AdvPage {
    */
   private async applyPlan(plan: AdvPlan, desc: string): Promise<void> {
     if (this.busy || !app.connected || !app.snapshot) return;
+    const session = app.connected.session;
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Advanced key apply', ['keymap'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not save the advanced-key change: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: desc,
       bodyText:
@@ -524,18 +535,21 @@ export class AdvPage {
       impact: {
         affected: ['Advanced key function'],
         persistent: true,
-        // Auto-captured profile baseline exists, but advanced-key
-        // settings blobs are not a restorable profile section.
-        backupCaptured: true,
+        // Proven above: keymap section captured complete. The adv
+        // settings blob is not a snapshot section, hence partial.
+        backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
         rollback: 'partial',
         restartRisk: false,
       },
       confirmLabel: 'Save to keyboard',
     });
     if (!ok) return;
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
     this.busy = true;
     this.render();
-    const s = app.connected.session;
+    const s = session;
+    let entered = false;
     try {
       // §Safety 6 — `plan.keymap` is a whole-table write; refuse to send
       // one built on an empty/short/corrupt base.
@@ -554,6 +568,7 @@ export class AdvPage {
           }
         }
       }
+      entered = true;
       await s.writeKeyConfiguration(km);
       const ho = await s.writeAdvKeyConfig(plan.blob);
 
@@ -588,8 +603,12 @@ export class AdvPage {
       setStatus(`${desc} — key binding saved; ${hist}.`);
       emit();
     } catch (e) {
-      setStatus(`Could not save the advanced-key change: ${e instanceof Error ? e.message : String(e)}`, true);
-      // The keymap half may have landed; refresh both reads.
+      let note = '';
+      if (entered) {
+        const rb = await rollbackSections(backupSnap, s, ['keymap'], { approve: () => true }).catch(() => null);
+        note = rb && rb.rolledBack > 0 ? ' Keymap rolled back to the pre-write backup.' : ' Keymap rollback did not confirm — check the key before retrying.';
+      }
+      setStatus(`Could not save the advanced-key change: ${e instanceof Error ? e.message : String(e)}.${note}`, true);
       void this.refresh();
     } finally {
       this.busy = false;
@@ -666,6 +685,14 @@ export class AdvPage {
   private async unbind(b: AdvBinding): Promise<void> {
     if (this.busy || !app.connected || !app.snapshot || !this.keymap) return;
     const oldLabel = keyValueLabel(decodeKeyValue(b.value)) || hex8(b.value);
+    const session = app.connected.session;
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Advanced key remove', ['keymap'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not remove that function: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: `Remove the ${KIND_LABEL[b.kind]} function from key ${b.index}?`,
       bodyText:
@@ -675,16 +702,19 @@ export class AdvPage {
       impact: {
         affected: [`Advanced function on key ${b.index}`],
         persistent: true,
-        backupCaptured: true,
-        rollback: 'partial',
+        backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
+        rollback: 'full',
         restartRisk: false,
       },
       confirmLabel: 'Remove function',
       danger: true,
     });
     if (!ok) return;
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
     this.busy = true;
     this.render();
+    let entered = false;
     try {
       // §Safety 6 — rebuild from a FRESH guarded read, never from the
       // displayed table padded with zeros. A short/empty/corrupt read
@@ -701,7 +731,8 @@ export class AdvPage {
       }
       const values = base.slice();
       values[b.index] = 0;
-      await app.connected.session.writeKeymap(0, 0, values);
+      entered = true;
+      await session.writeKeymap(0, 0, values);
       // Keep the displayed table at the device's real length (not the
       // 128-slot padded wire form) so the next refresh's length check
       // compares like with like.
@@ -713,6 +744,7 @@ export class AdvPage {
       setStatus(`Removed the ${KIND_LABEL[b.kind]} function from key ${b.index} — checked on the keyboard.`);
       emit();
     } catch (e) {
+      if (entered) await rollbackSections(backupSnap, session, ['keymap'], { approve: () => true }).catch(() => null);
       setStatus(`Could not remove that function: ${e instanceof Error ? e.message : String(e)}`, true);
       void this.refresh();
     } finally {

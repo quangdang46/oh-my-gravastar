@@ -33,16 +33,16 @@ import { initProfileHistory, renderProfileHistory } from './profiles.ts';
 import { renderProfileSwitcher } from './profile-switcher.ts';
 import { renderCustomConfig } from './custom-config.ts';
 import {
-  SnapshotStore,
   rollbackSections,
   runTransaction,
-  snapshotBeforeWrite,
+  snapshotIsComplete,
   validateProfileJson,
   type DeviceSnapshot as SafetySnapshot,
   type PlannedOp,
   type SnapshotSectionName,
 } from './safety/index.ts';
 import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent, touchedSectionsFromJournal } from './safety/backup.ts';
 import {
   planProfileImport,
   type ParsedImport,
@@ -287,11 +287,41 @@ export function parseProfileImport(text: string, fileName: string): ParsedImport
  * Returns human-readable result lines for the caller to display; never
  * throws for ordinary write failures (they land in the journal).
  */
-export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
+/** Snapshot sections an import's writes touch (rollback coverage). */
+export function requiredImportSections(p: ParsedImport): SnapshotSectionName[] {
+  return [...new Set(p.sections.map((s) => s.snapSection).filter((x): x is SnapshotSectionName => x !== undefined))];
+}
+
+/** Capture+gate the pre-import backup BEFORE any confirm claims it. */
+export async function captureImportBackup(p: ParsedImport): Promise<SafetySnapshot> {
+  const c = app.connected;
+  if (!c) throw new Error('Connect a keyboard first.');
+  return captureRequiredBackup(
+    c.session, `profile-import ${p.fileName}`, requiredImportSections(p),
+    identityOf(c.device, app.snapshot?.info),
+  );
+}
+
+export async function applyParsedImport(
+  p: ParsedImport,
+  opts: { preSnap?: SafetySnapshot } = {},
+): Promise<string[]> {
   const c = app.connected;
   const sections = p.sections;
   if (!c) return ['The keyboard disconnected — nothing was written.'];
   const results: string[] = p.skipped.map((note) => `Skipped — ${note}`);
+  const required = requiredImportSections(p);
+  // Capture + completeness gate BEFORE the compat confirm claims a
+  // backup. A partial snapshot refuses the import (no silent proceed).
+  let preSnap: SafetySnapshot;
+  try {
+    preSnap = opts.preSnap ?? (await captureImportBackup(p));
+    if (!snapshotIsComplete(preSnap, required)) {
+      return [...results, 'ABORTED before any write — pre-write backup is incomplete for the sections this import touches. Nothing was sent.'];
+    }
+  } catch (e) {
+    return [...results, `ABORTED before any write — could not save a complete backup: ${msg(e)}. Nothing was sent to the keyboard.`];
+  }
 
   // Model-mismatch override: the backup targets a different keyboard
   // model — require an explicit, informed confirm.
@@ -305,8 +335,8 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
       impact: {
         affected: p.sections.map((s) => s.name),
         persistent: true,
-        backupCaptured: true,
-        rollback: 'partial',
+        backupCaptured: snapshotIsComplete(preSnap, required),
+        rollback: sections.every((s) => s.snapSection) ? 'full' : 'partial',
         restartRisk: false,
       },
       confirmLabel: 'Apply anyway',
@@ -314,33 +344,12 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
       danger: true,
     });
     if (!ok) return ['Import cancelled — the keyboard was not changed.'];
+    try { assertSessionStillCurrent(c.session, app.connected, app.reconnectedSilently); }
+    catch (e) { return [`Import aborted — ${msg(e)}`]; }
   }
 
-  // SAFETY-SPEC §5 / vision §4 layer 4: snapshot every writable section
-  // BEFORE the first write so the previous state can be restored — and
-  // so a partial failure can be rolled back (R2). A snapshot failure
-  // aborts the import — never write without a restore point.
-  let backupNote = '';
-  let preSnap: SafetySnapshot | null = null;
-  try {
-    preSnap = await snapshotBeforeWrite(
-      new SnapshotStore(),
-      c.session,
-      `profile-import ${p.fileName}`,
-    );
-    const missing = preSnap.errors ? Object.keys(preSnap.errors) : [];
-    backupNote = missing.length
-      ? ` Pre-write backup ${preSnap.id} is partial (no ${missing.join(', ')} captured).`
-      : ` Pre-write backup ${preSnap.id} saved.`;
-    if (preSnap.skipped?.length) {
-      backupNote += ` Backup skipped: ${preSnap.skipped.join('; ')}.`;
-    }
-  } catch (e) {
-    results.push(
-      `ABORTED before any write — could not save a backup: ${msg(e)}. ` +
-        'Nothing was sent to the keyboard.',
-    );
-  }
+  const backupNote = ` Pre-write backup ${preSnap.id} saved.` +
+    (preSnap.skipped?.length ? ` Backup skipped: ${preSnap.skipped.join('; ')}.` : '');
 
   if (backupNote) {
     try {
@@ -393,13 +402,16 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
         // sections with no captured data are listed, never silently
         // skipped, and nothing here claims a full restore it did not do.
         if (preSnap) {
-          const touched = new Set<SnapshotSectionName>();
+          // Touched = every section ENTERED, including one whose
+          // write failed mid-send (it may have partially landed).
+          const touched = new Set<SnapshotSectionName>(
+            touchedSectionsFromJournal(tx.journal, (_e, i) => sections[i]?.snapSection),
+          );
           const untouchable: string[] = [];
           tx.journal.forEach((entry, i) => {
-            if (entry.result !== 'success' && entry.result !== 'unverified') return;
+            if (!entry.entered) return;
             const s = sections[i];
-            if (s?.snapSection) touched.add(s.snapSection);
-            else untouchable.push(s?.name ?? entry.section ?? entry.op);
+            if (!s?.snapSection) untouchable.push(s?.name ?? entry.section ?? entry.op);
           });
           if (untouchable.length) {
             results.push(
@@ -705,10 +717,18 @@ function renderConfig(root: HTMLElement): void {
           renderConfig(root);
           return;
         }
-        // §7: the armed second click opens the shared write-confirmation
-        // surface — the section list above is the preview; this dialog
-        // states persistence / backup / rollback coverage explicitly.
-        void confirmDialog({
+        void (async () => {
+        let preSnap: SafetySnapshot;
+        try {
+          preSnap = await captureImportBackup(p);
+        } catch (e) {
+          importLog = [`ABORTED before any write — ${msg(e)}`];
+          importConfirm = false;
+          renderConfig(root);
+          return;
+        }
+        const session = app.connected?.session;
+        const ok = await confirmDialog({
           title: `Write ${p.sections.length} part(s) from "${p.fileName}" to the keyboard?`,
           bodyText:
             'Only the parts listed above change. A backup of the current ' +
@@ -717,17 +737,17 @@ function renderConfig(root: HTMLElement): void {
           impact: {
             affected: p.sections.map((s) => `${s.name}: ${s.summary}`),
             persistent: true,
-            backupCaptured: true,
-            // rollbackSections covers the snapshot-mapped sections;
-            // parts without a captured section are reported, not hidden.
-            rollback: 'partial',
+            backupCaptured: snapshotIsComplete(preSnap, requiredImportSections(p)),
+            rollback: p.sections.every((s) => s.snapSection) ? 'full' : 'partial',
             restartRisk: false,
           },
           confirmLabel: 'Write to keyboard',
           danger: true,
-        }).then((ok) => {
+        });
           if (!ok) return;
-          void (async () => {
+          try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+          catch (e) { importLog = [`Import aborted — ${msg(e)}`]; renderConfig(root); return; }
+          await (async () => {
             importBusy = true;
             importConfirm = false;
             importLog = [];
@@ -735,7 +755,7 @@ function renderConfig(root: HTMLElement): void {
             try {
               // Shared hardened apply path (applyParsedImport) — also used
               // by profile-history restore in profiles.ts.
-              importLog = await applyParsedImport(p);
+              importLog = await applyParsedImport(p, { preSnap });
             } catch (e) {
               importLog = [`FAILED: ${msg(e)}`];
             } finally {
@@ -744,7 +764,7 @@ function renderConfig(root: HTMLElement): void {
               renderConfig(root);
             }
           })();
-        });
+        })();
       });
       im.body.append(applyBtn);
       im.body.append(
@@ -868,9 +888,19 @@ function renderSetting(root: HTMLElement): void {
       renderSetting(root);
       return;
     }
-    // §7: the armed second click opens the shared write-confirmation
-    // surface before any byte is sent.
-    void confirmDialog({
+    void (async () => {
+    const session0 = app.connected?.session;
+    if (!session0 || !app.snapshot) { sleepLog = ['Connect a keyboard first.']; renderSetting(root); return; }
+    let backupSnap: SafetySnapshot;
+    try {
+      backupSnap = await captureRequiredBackup(session0, 'Sleep timer', ['profile'], identityOf(app.connected!.device, app.snapshot.info));
+    } catch (e) {
+      sleepLog = [`Could not save the sleep time: ${msg(e)}`];
+      sleepConfirm = false;
+      renderSetting(root);
+      return;
+    }
+    const ok = await confirmDialog({
       title: `Set the sleep timer to ${seconds} seconds?`,
       bodyText:
         'Only the sleep time changes — lighting and key assignments stay ' +
@@ -878,23 +908,25 @@ function renderSetting(root: HTMLElement): void {
       impact: {
         affected: ['Sleep timer'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, ['profile']),
         rollback: 'full',
         restartRisk: false,
       },
       confirmLabel: 'Save to keyboard',
       danger: true,
-    }).then((ok) => {
+    });
       if (!ok) {
         sleepConfirm = false;
         renderSetting(root);
         return;
       }
+      try { assertSessionStillCurrent(session0, app.connected, app.reconnectedSilently); }
+      catch (e) { sleepLog = [msg(e)]; sleepConfirm = false; renderSetting(root); return; }
       sleepBusy = true;
       sleepConfirm = false;
       sleepLog = [];
       renderSetting(root);
-      void (async () => {
+      await (async () => {
       const session = app.connected?.session;
       const writeProfile = session ? sessionWrites(session).writeProfile : undefined;
       if (!session || !writeProfile) {
@@ -903,21 +935,24 @@ function renderSetting(root: HTMLElement): void {
         renderSetting(root);
         return;
       }
+      let entered = false;
       try {
         const prof = await session.profile();
         const blob = profileWithSleepSeconds(prof.raw, seconds);
+        entered = true;
         const out = await writeProfile.call(session, blob);
         sleepInput = '';
         await refresh();
         sleepLog = [`Sleep time set to ${seconds} seconds${out.verified ? ' — checked on the keyboard' : ' — sent but not confirmed'}.`];
       } catch (e) {
+        if (entered) await rollbackSections(backupSnap, session, ['profile'], { approve: () => true }).catch(() => null);
         sleepLog = [`Could not save the sleep time: ${e instanceof Error ? e.message : String(e)}`];
       } finally {
         sleepBusy = false;
         renderSetting(root);
       }
       })();
-    });
+    })();
   });
   row.append(applyBtn);
   c.body.append(row);

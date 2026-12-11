@@ -160,6 +160,17 @@ const WRITE_SETTLE_MS = 150;
  * transport or framing error poisons the session (close and reopen).
  */
 export class Khub916Session {
+  /** Promise tail serializing EVERY transact/write (one at a time). */
+  private tail: Promise<unknown> = Promise.resolve();
+  /**
+   * Single outstanding receiveFeatureReport promise, kept across
+   * timeout aborts (like HeSession.rx): a timed-out wait is reused by
+   * the next attempt instead of leaking a consumer that would eat the
+   * next response.
+   */
+  private rx: Promise<DataView> | null = null;
+  private readonly timeoutMs: number;
+  private readonly writeSettleMs: number;
   private poisoned = false;
   private poisonReason = '';
   /**
@@ -175,9 +186,29 @@ export class Khub916Session {
   private readonly device: HIDDevice;
   private readonly reportId: number;
 
-  constructor(device: HIDDevice, reportId: number) {
+  constructor(
+    device: HIDDevice,
+    reportId: number,
+    opts?: { timeoutMs?: number; writeSettleMs?: number },
+  ) {
     this.device = device;
     this.reportId = reportId;
+    this.timeoutMs = opts?.timeoutMs ?? TRANSPORT_TIMEOUT_MS;
+    this.writeSettleMs = opts?.writeSettleMs ?? WRITE_SETTLE_MS;
+  }
+
+  /** Identity for snapshot records — vid/pid only, never a serial. */
+  snapshotIdentity(): { vid: number; pid: number } {
+    return { vid: this.device.vendorId, pid: this.device.productId };
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn);
+    this.tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   get isPoisoned(): boolean {
@@ -194,7 +225,7 @@ export class Khub916Session {
    * (bytes after the echoed 7-byte header). Retries on no-answer / echo
    * mismatch; transport errors poison the session.
    */
-  private async transact(pkt: Uint8Array): Promise<Uint8Array> {
+  private async transactRaw(pkt: Uint8Array): Promise<Uint8Array> {
     if (this.poisoned) {
       throw new Error(`the keyboard connection was interrupted (${this.poisonReason || 'transfer error'}) — reconnect and try again`);
     }
@@ -231,20 +262,40 @@ export class Khub916Session {
     throw new Error(`the keyboard connection was interrupted (${this.poisonReason})`);
   }
 
-  /** receiveFeatureReport raced against our own timeout (spec support varies). */
+  /** Next feature report, creating the receive call lazily and reusing
+   *  an abandoned (timed-out) wait so ordering is preserved. */
+  private pull(): Promise<DataView> {
+    let p = this.rx;
+    if (p === null) {
+      p = this.device.receiveFeatureReport(this.reportId).finally(() => {
+        this.rx = null;
+      });
+      p.catch(() => {}); // abandoned waits must not reject unhandled
+      this.rx = p;
+    }
+    return p;
+  }
+
+  /** receiveFeatureReport raced against our own timeout. On timeout the
+   *  underlying receive stays outstanding in `rx` for the next attempt —
+   *  it is NOT abandoned to eat the next response. */
   private async receiveWithTimeout(): Promise<Uint8Array> {
     const dv = await Promise.race([
-      this.device.receiveFeatureReport(this.reportId),
+      this.pull(),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('khub916: no answer (timeout)')), TRANSPORT_TIMEOUT_MS),
+        setTimeout(() => reject(new Error('khub916: no answer (timeout)')), this.timeoutMs),
       ),
     ]);
     return new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
   }
 
   /** Header-only query helper. */
-  private async query(cmd: number, arg: number, tagA: number, tagB: number): Promise<Uint8Array> {
-    return this.transact(queryPacket(cmd, arg, tagA, tagB));
+  private query(cmd: number, arg: number, tagA: number, tagB: number): Promise<Uint8Array> {
+    return this.enqueue(() => this.queryRaw(cmd, arg, tagA, tagB));
+  }
+
+  private queryRaw(cmd: number, arg: number, tagA: number, tagB: number): Promise<Uint8Array> {
+    return this.transactRaw(queryPacket(cmd, arg, tagA, tagB));
   }
 
   // ── Reads (all live-verified query commands, spec §5/§6) ─────────────
@@ -300,7 +351,7 @@ export class Khub916Session {
    * write commands — only `sendFeatureReport` — so this bypasses the
    * echo-checked `transact`. A transport error poisons the session.
    */
-  private async configWrite(pkt: Uint8Array): Promise<void> {
+  private async configWriteRaw(pkt: Uint8Array): Promise<void> {
     if (this.writesBlocked) {
       throw new Error(
         'changes are paused after an automatic reconnect — press Disconnect, then Connect, to re-approve this device',
@@ -316,7 +367,7 @@ export class Khub916Session {
       await this.device.sendFeatureReport(this.reportId, pkt);
       // Let the firmware commit before the verify read (vendor spacing is
       // ~30 ms/command, debounce 100 ms; Rust uses 150 ms).
-      await new Promise((r) => setTimeout(r, WRITE_SETTLE_MS));
+      await new Promise((r) => setTimeout(r, this.writeSettleMs));
     } catch (e) {
       this.poisoned = true;
       this.poisonReason = `config write failed: ${e instanceof Error ? e.message : String(e)}`;
@@ -330,7 +381,11 @@ export class Khub916Session {
    * and short tables are refused before any byte is sent. Verify:
    * cmd-131 read-back must match exactly (same length, same values).
    */
-  async writeKeymap(layer: number, system: number, values: readonly number[]): Promise<WriteOutcome> {
+  writeKeymap(layer: number, system: number, values: readonly number[]): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeKeymapInner(layer, system, values));
+  }
+
+  private async writeKeymapInner(layer: number, system: number, values: readonly number[]): Promise<WriteOutcome> {
     const arg = (layer & 3) | ((system & 1) << 2);
     if ((system & 1) !== 0) {
       // Args 4–7 read back garbled (byte-rotated) — never write them.
@@ -339,8 +394,8 @@ export class Khub916Session {
     // Whole-table write: only a complete 126..128-slot table may be sent;
     // a short list would zero-pad the tail on the wire (§Safety 6).
     const table = guardKeymapBase(values, { arg });
-    await this.configWrite(keymapWritePacket(layer, system, table));
-    const back = await this.keyValues(arg);
+    await this.configWriteRaw(keymapWritePacket(layer, system, table));
+    const back = parseKeyValues(await this.queryRaw(CMD.keymapRead, arg, 0xf8, 0x01));
     // Exact verify — no zero-padding either side before comparing: a
     // short read-back is a failed verify, not a match.
     if (back.length !== table.length || back.some((v, i) => v !== table[i])) {
@@ -355,7 +410,11 @@ export class Khub916Session {
    * zero-padded to the vendor's fixed 512-byte wire payload. Verify:
    * cmd-133 read-back must equal the sent 512-byte payload exactly.
    */
-  async writeMacroRegion(data: Uint8Array): Promise<WriteOutcome> {
+  writeMacroRegion(data: Uint8Array): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeMacroRegionInner(data));
+  }
+
+  private async writeMacroRegionInner(data: Uint8Array): Promise<WriteOutcome> {
     if (data.length === 0 || data.length > 512) {
       throw new Error(`the macro data has an invalid size (${data.length} bytes)`);
     }
@@ -363,8 +422,8 @@ export class Khub916Session {
     parseMacroEntries(data);
     const payload = new Uint8Array(512);
     payload.set(data);
-    await this.configWrite(macroWritePacket(data));
-    const back = await this.macroRegion();
+    await this.configWriteRaw(macroWritePacket(data));
+    const back = parseMacroRegion(await this.queryRaw(CMD.macroRead, 0x00, 0x00, 0x02));
     // Exact verify against the full 512-byte wire payload — the read-back
     // is never zero-padded/truncated into a match (macroRegion() itself
     // pins the read to exactly 512 bytes).
@@ -381,14 +440,18 @@ export class Khub916Session {
    * (proto/khub916.ts). Verify: cmd-132 read-back must
    * equal the sent bytes.
    */
-  async writeProfile(profile: Uint8Array): Promise<WriteOutcome> {
+  writeProfile(profile: Uint8Array): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeProfileInner(profile));
+  }
+
+  private async writeProfileInner(profile: Uint8Array): Promise<WriteOutcome> {
     if (profile.length !== PROFILE_BYTES) {
       throw new Error(
         `the saved settings have an invalid size (${profile.length} bytes, expected ${PROFILE_BYTES})`,
       );
     }
-    await this.configWrite(buildPacket(CMD.profileWrite, 0x00, 0x80, 0x00, profile));
-    const back = await this.profile();
+    await this.configWriteRaw(buildPacket(CMD.profileWrite, 0x00, 0x80, 0x00, profile));
+    const back = parseProfile(await this.queryRaw(CMD.profileRead, 0x00, 0x80, 0x00));
     if (!bytesEqual(back.raw, profile)) {
       throw new Error('the settings were not saved — the keyboard did not confirm it');
     }
@@ -400,7 +463,11 @@ export class Khub916Session {
    * exactly 126 entries; the 378-byte payload is `[R×126][G×126][B×126]`.
    * Verify: cmd-134 read-back planes must reproduce the same colours.
    */
-  async writeCustomLightColors(colors: readonly Rgb[]): Promise<WriteOutcome> {
+  writeCustomLightColors(colors: readonly Rgb[]): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeCustomLightColorsInner(colors));
+  }
+
+  private async writeCustomLightColorsInner(colors: readonly Rgb[]): Promise<WriteOutcome> {
     if (colors.length !== CUSTOM_LIGHT_SLOTS) {
       throw new Error(
         `per-key colours need exactly ${CUSTOM_LIGHT_SLOTS} entries, got ${colors.length}`,
@@ -412,8 +479,8 @@ export class Khub916Session {
       payload[CUSTOM_LIGHT_SLOTS + i] = c.g & 0xff;
       payload[2 * CUSTOM_LIGHT_SLOTS + i] = c.b & 0xff;
     });
-    await this.configWrite(buildPacket(CMD.customLightWrite, 0x00, 0x7a, 0x01, payload));
-    const back = await this.customLightColors();
+    await this.configWriteRaw(buildPacket(CMD.customLightWrite, 0x00, 0x7a, 0x01, payload));
+    const back = parseCustomLightColors(await this.queryRaw(CMD.customLightRead, 0x00, 0x7a, 0x01));
     const matches =
       back.length === colors.length &&
       back.every((b, i) => b.r === colors[i]?.r && b.g === colors[i]?.g && b.b === colors[i]?.b);
@@ -428,14 +495,18 @@ export class Khub916Session {
    * be the full 483-byte blob from `lightColorData()`. Verify: cmd-138
    * read-back must equal `data` exactly (no prefix/pad tolerance).
    */
-  async writeLightData(data: Uint8Array): Promise<WriteOutcome> {
+  writeLightData(data: Uint8Array): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeLightDataInner(data));
+  }
+
+  private async writeLightDataInner(data: Uint8Array): Promise<WriteOutcome> {
     if (data.length !== LIGHT_DATA_BYTES) {
       throw new Error(
         `the lighting data has an invalid size (${data.length} bytes, expected ${LIGHT_DATA_BYTES})`,
       );
     }
-    await this.configWrite(buildLightDataPacket(data));
-    const back = await this.lightColorData();
+    await this.configWriteRaw(buildLightDataPacket(data));
+    const back = parseLightColorData(await this.queryRaw(CMD.lightDataRead, 0x00, 0xe3, 0x01));
     if (!bytesEqual(back, data)) {
       throw new Error('the lighting settings were not saved — the keyboard did not confirm it');
     }
@@ -453,7 +524,11 @@ export class Khub916Session {
    * (port of `Khub916::write_gif_frame`). A transport error poisons the
    * session just like `configWrite`.
    */
-  async writeGifFrame(frame: Uint8Array): Promise<void> {
+  writeGifFrame(frame: Uint8Array): Promise<void> {
+    return this.enqueue(() => this.writeGifFrameInner(frame));
+  }
+
+  private async writeGifFrameInner(frame: Uint8Array): Promise<void> {
     if (frame.length > GIF_FRAME_BYTES) {
       throw new Error(`gif frame needs ≤ ${GIF_FRAME_BYTES} bytes, got ${frame.length}`);
     }
@@ -511,12 +586,16 @@ export class Khub916Session {
    * Treat cmd 18 as code-verified, persistence unconfirmed (see
    * docs/advkeys-schema.md).
    */
-  async writeAdvKeyConfig(blob: Uint8Array): Promise<WriteOutcome> {
+  writeAdvKeyConfig(blob: Uint8Array): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeAdvKeyConfigInner(blob));
+  }
+
+  private async writeAdvKeyConfigInner(blob: Uint8Array): Promise<WriteOutcome> {
     if (blob.length !== ADV_BLOB_BYTES) {
       throw new Error(`the advanced-key data has an invalid size (${blob.length} bytes)`);
     }
-    await this.configWrite(advKeyWritePacket(blob));
-    let back = await this.advKeyConfig();
+    await this.configWriteRaw(advKeyWritePacket(blob));
+    let back = await this.queryRaw(CMD.advKeyRead, 0x00, 0x00, 0x02);
     for (let attempt = 0; attempt <= 10; attempt++) {
       // Full-blob compare only: a short read-back is unverified, never
       // zero-padded into a match.
@@ -525,7 +604,7 @@ export class Khub916Session {
       }
       if (attempt === 10) break;
       await sleep(200);
-      back = await this.advKeyConfig();
+      back = await this.queryRaw(CMD.advKeyRead, 0x00, 0x00, 0x02);
     }
     // Best-effort only: the write was sent vendor-identically.
     return { command: CMD.advKeyWrite, verified: false };
@@ -539,10 +618,14 @@ export class Khub916Session {
    * exactly (same length; no zero-pad compare), polling briefly for
    * the async commit. A mismatch throws without poisoning.
    */
-  async writeKeyConfiguration(values: readonly number[]): Promise<WriteOutcome> {
+  writeKeyConfiguration(values: readonly number[]): Promise<WriteOutcome> {
+    return this.enqueue(() => this.writeKeyConfigurationInner(values));
+  }
+
+  private async writeKeyConfigurationInner(values: readonly number[]): Promise<WriteOutcome> {
     // Whole-table write on the arg-0 channel: complete table only.
     const table = guardKeymapBase(values, { arg: 0 });
-    await this.configWrite(keyConfigurationWritePacket(table));
+    await this.configWriteRaw(keyConfigurationWritePacket(table));
     // Expected read-back = `table` exactly, except when it fills all 128
     // slots the wire `5A A5` marker overwrites slot 127's low half.
     const want = table.slice();
@@ -551,7 +634,7 @@ export class Khub916Session {
         (((want[KEYMAP_ENTRIES - 1] ?? 0) & 0xffff_0000) | 0x5aa5) >>> 0;
     }
     for (let attempt = 0; attempt <= 10; attempt++) {
-      const back = await this.keyConfiguration();
+      const back = parseKeyValues(await this.queryRaw(CMD.keymapRead, 0x00, 0x00, 0x02));
       if (back.length === want.length && want.every((w, i) => w === back[i])) {
         return { command: CMD.keymapWrite, verified: true };
       }
