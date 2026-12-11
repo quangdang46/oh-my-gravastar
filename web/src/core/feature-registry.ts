@@ -37,6 +37,9 @@ export const FEATURE_REGISTRY = {
   polling: { capability: 'polling', label: 'Polling rate' },
   wireless: { capability: 'wireless', label: 'Wireless' },
   screen: { capability: 'screen', label: 'Device screen' },
+  'mouse-settings': { capability: 'mouse_settings', label: 'Mouse settings (DPI / report rate)' },
+  'mouse-lighting': { capability: 'mouse_lighting', label: 'Mouse lighting' },
+  'mouse-buttons': { capability: 'mouse_buttons', label: 'Mouse buttons' },
 } as const satisfies Record<string, FeatureDef>;
 
 export type FeatureId = keyof typeof FEATURE_REGISTRY;
@@ -94,9 +97,9 @@ export function describeFeature(capMap: CapabilityMap, featureId: string): strin
   const verified = cap.verified ? ` (${VERIFIED_PHRASE[cap.verified]})` : '';
   switch (cap.state) {
     case 'supported':
-      return `${label}: supported${verified}.`;
+      return `${label}: supported${verified}${cap.reason ? ` — ${cap.reason}` : ''}.`;
     case 'experimental':
-      return `${label}: experimental — use with care${verified}.`;
+      return `${label}: experimental — use with care${verified}${cap.reason ? ` — ${cap.reason}` : ''}.`;
     case 'unverified':
       return `${label}: available, but not fully verified${cap.reason ? ` — ${cap.reason}` : ''}.`;
     case 'unsupported-hardware':

@@ -19,14 +19,16 @@ Normative reference for `web/src/agent/*` (beads `ak2`, `agent-validator`,
 MCP tool manifest, or test harness — uses to build, validate and execute
 plans against a connected GravaStar device.
 
-**Status:** library-only. `web/src/agent/index.ts` exports the module; no
-page or CLI command is wired to it yet. Everything below is implemented
+**Status:** shipped and wired to the Web Assistant page
+(`web/src/assistant.ts` → `web/src/agent/*`: intent → planner →
+validator/simulator/dry-run → confirm → executor). Synthetic/smoke-tested;
+no separate live-hardware verification. Everything below is implemented
 in TypeScript; nothing here is aspirational except where marked.
 
 **Source of truth:** the op vocabulary is *generated from*
 `web/src/agent/action-schema.ts` (schema_version 1). This document is kept
 in sync manually — when the schema changes, update this file in the same
-commit. Other normative refs: `docs/AGENT-ARCHITECTURE.md` (pipeline),
+commit. Other normative refs: `docs/archive/AGENT-ARCHITECTURE.md` (pipeline),
 `docs/SAFETY-SPEC.md` (policy classes, blacklist),
 `docs/protocol-khub916.md` (wire), `docs/lighting-schema.md`,
 `docs/macro-schema.md`, `docs/advkeys-schema.md`.

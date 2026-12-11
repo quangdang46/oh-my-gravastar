@@ -1,7 +1,7 @@
 /**
  * Configure-key behavior model — bead vzx (per-key Easy/Advanced flow in
  * Keymap Studio, `docs/UIUX-SPEC.md` §3 "Behaviors" row and
- * `docs/vision-full-custom.md` §C).
+ * `docs/archive/vision-full-custom.md` §C).
  *
  * DOM-free and device-free so it runs under plain Node
  * (`scripts/test-behavior.ts`). This module owns ONLY the model:

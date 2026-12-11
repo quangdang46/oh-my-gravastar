@@ -1,7 +1,7 @@
 # Advanced key behaviors — what each protocol can actually express
 
 Research note for bead `oh-my-gravastar-0is`. Maps the vision inventory
-(`docs/vision-full-custom.md` §C/D, `docs/FEATURE-INVENTORY.md`) onto
+(`docs/archive/vision-full-custom.md` §C/D, `docs/FEATURE-INVENTORY.md`) onto
 protocol-level evidence. Verdicts:
 
 - **supported** — a wire-level mechanism exists (opcode/tag/mode cited).

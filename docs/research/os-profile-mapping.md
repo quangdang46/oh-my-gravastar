@@ -4,7 +4,7 @@ Research note for the design-review gap "semantic key remapping like macOS
 `Cmd+C` needs OS-profile semantics". Date: 2026-11 (branch
 `agent-config-platform-r2`). Companion: `docs/protocol-behaviors.md`
 (combo/behavior verdicts), `docs/specs/schema-coverage-and-reset-decision.md`
-§2.1/§5, `docs/specs/rust-cli-config-migration-spec.md` §7.
+§2.1/§5, `docs/archive/rust-cli-config-migration-spec.md` §7.
 
 Verification levels: **live-verified** (K1 Pro on hardware) /
 **code-verified** (vendor JS or traces) / **code-tested** (synthetic only) /
@@ -195,7 +195,7 @@ keyboard driver / input-method layer. This project has:
   config, not host input),
 - the web PWA is a WebHID *device* client, not an input interceptor.
 
-Per `docs/specs/rust-cli-config-migration-spec.md` §3.2, runtime/streaming
+Per `docs/archive/rust-cli-config-migration-spec.md` §3.2, runtime/streaming
 surfaces are deliberately kept separate from config apply; a host-remap
 daemon would be a new product surface, not a config-schema field. **Out of
 scope; do not design schema fields that imply it.**

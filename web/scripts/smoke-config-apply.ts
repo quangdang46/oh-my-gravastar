@@ -58,7 +58,7 @@ function check(name: string, cond: boolean, extra = ''): void {
   });
   check(
     'compx patch web not_applied (CLI read-merge)',
-    p[0]!.status === 'not_applied' && /no Compx mouse session/.test(p[0]!.detail) && /omg config apply/.test(p[0]!.detail),
+    p[0]!.status === 'not_applied' && /live WebHID session is gated off/.test(p[0]!.detail) && /omg config apply/.test(p[0]!.detail),
   );
 }
 {

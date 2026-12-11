@@ -1,6 +1,6 @@
 /**
  * Layout model — the physical / visual / mapping separation
- * (docs/vision-full-custom.md §I, bead oh-my-gravastar-aur).
+ * (docs/archive/vision-full-custom.md §I, bead oh-my-gravastar-aur).
  *
  *   PHYSICAL layout  — real hardware geometry (key positions/sizes) for a
  *                      device model. Read-only metadata, ported from the

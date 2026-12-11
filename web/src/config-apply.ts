@@ -19,7 +19,8 @@
  * advanced_keys). Compx mouse and he-v2 sections are applied by the
  * Rust CLI but have no session in Custom config here, so they report
  * `not_applied` with that explicit web-specific reason — never a
- * silent skip.
+ * silent skip. (The Compx mouse codec exists in proto/mouse.ts and is
+ * mock-tested, but its live WebHID session is gated off — issue #20.)
  */
 
 import type { PlannedOp, WriteOutcomeLike } from './safety/transaction.ts';
@@ -126,7 +127,7 @@ export function planConfigSections(doc: Record<string, unknown>): ConfigSectionP
         why = 'no apply path for this section/protocol';
       }
     } else if (protocol === 'compx') {
-      why = 'web app has no Compx mouse session/write path in Custom config; use `omg config apply` (patch is read-merge there)';
+      why = 'Compx mouse codec is mock-tested in web but the live WebHID session is gated off (not enabled in Custom config); use `omg config apply` (patch is read-merge there)';
     } else if (protocol === 'he-v2') {
       why =
         key === 'settings' || key === 'lighting'

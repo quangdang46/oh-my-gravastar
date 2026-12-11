@@ -908,7 +908,7 @@ both exist before a field is advertised as writable.
 
 Primary evidence: - `docs/FEATURE-INVENTORY.md` -
 `docs/CAPABILITY-MATRIX.md` - `docs/SAFETY-SPEC.md` -
-`docs/AGENT-ARCHITECTURE.md` - `docs/protocol-khub916.md` -
+`docs/archive/AGENT-ARCHITECTURE.md` - `docs/protocol-khub916.md` -
 `docs/protocol-he-v2.md` - `docs/protocol-compx-mouse.md` -
 `docs/protocol-sparkplayjoy.md` - `docs/protocol-khub916-screen.md` -
 `docs/lighting-schema.md` - `docs/macro-schema.md` -

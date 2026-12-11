@@ -2,7 +2,7 @@
  * Capability registry — the "what can THIS device actually do" layer.
  *
  * Implements the capability-matrix direction from
- * `docs/vision-full-custom.md` §5: one `CapabilityMap` per detected
+ * `docs/archive/vision-full-custom.md` §5: one `CapabilityMap` per detected
  * protocol, consumed by the feature registry (`feature-registry.ts`)
  * and profile compatibility checks (`compatibility.ts`).
  *
@@ -46,7 +46,10 @@ export type CapabilityKey =
   | 'calibration'
   | 'polling'
   | 'wireless'
-  | 'screen';
+  | 'screen'
+  | 'mouse_settings'
+  | 'mouse_lighting'
+  | 'mouse_buttons';
 
 export const CAPABILITY_KEYS: readonly CapabilityKey[] = [
   'keymap',
@@ -65,6 +68,9 @@ export const CAPABILITY_KEYS: readonly CapabilityKey[] = [
   'polling',
   'wireless',
   'screen',
+  'mouse_settings',
+  'mouse_lighting',
+  'mouse_buttons',
 ];
 
 export interface Capability {
@@ -85,6 +91,14 @@ export type CapabilityMap = Partial<Record<CapabilityKey, Capability>>;
 
 function cap(state: CapabilityState, opts: Partial<Capability> = {}): Capability {
   return { state, ...opts };
+}
+
+const MOUSE_ON_KEYBOARD_REASON = 'keyboard — no Compx mouse settings';
+
+/** Mouse caps on a keyboard protocol: hardware simply has none. */
+function noMouseCaps(): CapabilityMap {
+  const c = cap('unsupported-hardware', { reason: MOUSE_ON_KEYBOARD_REASON, verified: 'none' });
+  return { mouse_settings: c, mouse_lighting: c, mouse_buttons: c };
 }
 
 const MECHANICAL_REASON = 'mechanical-switch keyboard — no per-key analog travel sensing';
@@ -138,6 +152,7 @@ function khub916Capabilities(info: DeviceLike): CapabilityMap {
       verified: 'none',
     }),
     screen,
+    ...noMouseCaps(),
   };
 }
 
@@ -178,17 +193,31 @@ function heV2Capabilities(): CapabilityMap {
       reason: 'screen support varies by HE model',
       verified: 'none',
     }),
+    ...noMouseCaps(),
   };
 }
 
-/** Compx mouse — a pointing device, not a keyboard. */
+export const COMPX_MOUSE_WEB_REASON =
+  'codec+mock-tested in web; live WebHID session not enabled — use omg mouse/config CLI';
+
+/**
+ * Compx mouse — a pointing device, not a keyboard. Keyboard caps stay
+ * unsupported-hardware; the mouse caps are unverified: the TS codec
+ * (proto/mouse.ts, port of crates/proto-mouse) and its mock-transport
+ * session are unit-tested, but no live WebHID session is wired into
+ * the UI write path and nothing is hardware-verified in the browser.
+ */
 function compxCapabilities(): CapabilityMap {
-  const c = cap('unsupported-hardware', {
+  const keyboard = cap('unsupported-hardware', {
     reason: 'Compx mouse — not a keyboard',
     verified: 'none',
   });
+  const mouse = cap('unverified', { reason: COMPX_MOUSE_WEB_REASON, verified: 'synthetic' });
   const map: CapabilityMap = {};
-  for (const key of CAPABILITY_KEYS) map[key] = c;
+  for (const key of CAPABILITY_KEYS) map[key] = keyboard;
+  map.mouse_settings = mouse;
+  map.mouse_lighting = mouse;
+  map.mouse_buttons = mouse;
   return map;
 }
 

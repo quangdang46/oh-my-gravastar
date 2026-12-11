@@ -63,6 +63,7 @@ cargo test --workspace
 npm --prefix web run build   # if you touched web/
 npm --prefix web test
 npm --prefix web run smoke
+python3 scripts/docs-check.py   # if you touched docs/
 ```
 
 Conventions that CI or tests will enforce:
