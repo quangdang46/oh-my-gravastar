@@ -13,4 +13,7 @@ pub use diagnose::{
     assess_collection, assess_collections, diagnose_exit_code, list_all_collections,
     DiagnoseStatus, DiagnosedCollection, HidCollection,
 };
-pub use link::{transfer, transfer_exact, HidLink, Link, NoAnswer};
+pub use link::{
+    flush_stale_input, transfer, transfer_exact, HidLink, Link, NoAnswer, MAX_STALE_FLUSH_REPORTS,
+    STALE_FLUSH_BUDGET,
+};

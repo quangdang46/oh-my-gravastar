@@ -48,7 +48,7 @@ pub fn parse_hex_color(s: &str) -> Result<Rgb> {
 
 /// `#rrggbb` for a colour, channels clamped to 0..=1 and rounded.
 pub fn rgb_to_hex(c: Rgb) -> String {
-    let ch = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let ch = |x: f32| crate::render::chan_byte(x);
     format!("#{:02x}{:02x}{:02x}", ch(c.r), ch(c.g), ch(c.b))
 }
 
@@ -1322,7 +1322,7 @@ mod tests {
         );
         assert_eq!(
             pack_frame_with_gain(&frame, 1, false, ChannelGain::new(0, 100, 100).unwrap()),
-            vec![0, 63, 255]
+            vec![0, 64, 255] // pack rounds (0.25*255=63.75 -> 64), like rgb_to_hex
         );
     }
 

@@ -1235,10 +1235,11 @@ impl ModeRenderer {
 pub fn pack_frame(colors: &[Rgb], slots: usize, planar: bool) -> Vec<u8> {
     let mut frame = vec![0u8; slots * 3];
     for (i, c) in colors.iter().take(slots).enumerate() {
+        // Non-finite channels pack as 0, never full brightness.
         let (r, g, b) = (
-            (c.r * 255.0) as u8,
-            (c.g * 255.0) as u8,
-            (c.b * 255.0) as u8,
+            crate::render::chan_byte(c.r),
+            crate::render::chan_byte(c.g),
+            crate::render::chan_byte(c.b),
         );
         if planar {
             frame[i] = r;

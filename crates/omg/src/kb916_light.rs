@@ -1038,37 +1038,45 @@ pub(crate) fn run_stream(
     let mut source = source;
     let mut sent: u64 = 0;
 
-    let stream_result: Result<()> = (|| {
-        let mut next_tick = Instant::now();
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
+    // Panic-safe: a frame-source panic must not skip the restore.
+    let stream_result: Result<()> =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let mut next_tick = Instant::now();
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if max_frames.is_some_and(|m| sent >= m) {
+                    break;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                let frame = match source.next_frame(started.elapsed())? {
+                    Some(f) => f,
+                    None => break, // EOF
+                };
+                kb.write_gif_frame(&frame)?;
+                sent += 1;
+                // Pace to the frame rate (sleep only the remainder).
+                let now = Instant::now();
+                if now < next_tick {
+                    std::thread::sleep(next_tick - now);
+                }
+                next_tick += period;
+                // If we fell behind by more than one period, resync.
+                if Instant::now() >= next_tick + period {
+                    next_tick = Instant::now() + period;
+                }
             }
-            if max_frames.is_some_and(|m| sent >= m) {
-                break;
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                break;
-            }
-            let frame = match source.next_frame(started.elapsed())? {
-                Some(f) => f,
-                None => break, // EOF
-            };
-            kb.write_gif_frame(&frame)?;
-            sent += 1;
-            // Pace to the frame rate (sleep only the remainder).
-            let now = Instant::now();
-            if now < next_tick {
-                std::thread::sleep(next_tick - now);
-            }
-            next_tick += period;
-            // If we fell behind by more than one period, resync.
-            if Instant::now() >= next_tick + period {
-                next_tick = Instant::now() + period;
-            }
-        }
-        Ok(())
-    })();
+            Ok(())
+        })) {
+            Ok(r) => r,
+            Err(payload) => Err(anyhow!(
+                "frame source panicked: {}",
+                crate::kb916_music::panic_message(&*payload)
+            )),
+        };
 
     // ── Restore pre-stream lighting (verified writes) ─────────────────
     // Ok(verified: false) counts as restore failure (#34).

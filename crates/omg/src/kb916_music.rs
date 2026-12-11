@@ -352,11 +352,46 @@ pub(crate) fn restore_step_text(s: &Value) -> Option<String> {
     }
 }
 
+/// A token-bound stop request: the file must contain exactly this
+/// session's ownership token, so a stale stop file from a previous
+/// session can never stop a later one.
+#[derive(Clone, Copy)]
+pub(crate) struct StopRequest<'a> {
+    pub path: &'a Path,
+    pub token: &'a str,
+}
+
+impl StopRequest<'_> {
+    pub(crate) fn requested(&self) -> bool {
+        std::fs::read_to_string(self.path)
+            .map(|t| t.trim() == self.token)
+            .unwrap_or(false)
+    }
+}
+
+/// Human message from a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Run `f`, converting a panic into an error string. Frame generation
+/// (DSP/render) must never unwind past the lighting restore.
+pub(crate) fn catch_panic<T>(what: &str, f: impl FnOnce() -> T) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|payload| format!("{what} panicked: {}", panic_message(&*payload)))
+}
+
 /// What ended a [`FrameStream::pump`] run and how the restore went.
 pub(crate) struct PumpOutcome {
     pub sent: u64,
     pub elapsed_s: f64,
-    /// `"ctrl-c"`, `"stop-request"` (a `stop_path` file appeared) or
+    /// `"ctrl-c"`, `"stop-request"` (a token-bound stop file appeared) or
     /// `"limit"` (duration exhausted, EOF, or a write error ended it).
     pub stopped_by: &'static str,
     pub stream_error: Option<String>,
@@ -403,7 +438,7 @@ impl FrameStream {
         self.kb.keymap(0).ok()
     }
 
-    /// Pump `frame(t, dt)` at `fps` until Ctrl-C, a `stop_path` file
+    /// Pump `frame(t, dt)` at `fps` until Ctrl-C, a token-bound stop file
     /// appearing, `duration` elapsing, or a write error; then restore
     /// the pre-stream lighting (verified writes, reported per step).
     /// `frame` returns the 378-byte cmd-8 payload; `t` is seconds since
@@ -412,7 +447,7 @@ impl FrameStream {
         &mut self,
         fps: f64,
         duration: Option<f64>,
-        stop_path: Option<&Path>,
+        stop: Option<StopRequest>,
         mut frame: F,
     ) -> PumpOutcome
     where
@@ -430,7 +465,7 @@ impl FrameStream {
                 stopped_by = "ctrl-c";
                 break;
             }
-            if stop_path.is_some_and(|p| p.exists()) {
+            if stop.is_some_and(|r| r.requested()) {
                 stopped_by = "stop-request";
                 break;
             }
@@ -438,10 +473,22 @@ impl FrameStream {
                 break;
             }
             let t = self.started.elapsed().as_secs_f32();
-            let f = frame(t, period.as_secs_f32());
-            if let Err(e) = self.kb.write_gif_frame(&f) {
-                stream_error = Some(format!("{e:#}"));
-                break;
+            // Panic-safe: a DSP/render panic (or a write panic) is
+            // caught here so the restore below always runs.
+            let written = catch_panic("frame generation/write", || {
+                let f = frame(t, period.as_secs_f32());
+                self.kb.write_gif_frame(&f).map_err(|e| format!("{e:#}"))
+            });
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    stream_error = Some(e);
+                    break;
+                }
+                Err(e) => {
+                    stream_error = Some(e);
+                    break;
+                }
             }
             sent += 1;
             let now = Instant::now();
@@ -496,7 +543,7 @@ pub(crate) fn run_music(
     cli: &Cli,
     args: &MusicArgs,
     yes: &Yes,
-    stop_path: Option<&Path>,
+    stop: Option<StopRequest>,
 ) -> Result<MusicRun> {
     if !yes.yes {
         bail!("refusing to write without --yes (docs/plan.md §2: writes are opt-in)");
@@ -760,7 +807,7 @@ pub(crate) fn run_music(
     let mut bands = Bands::default();
     let mut stats = MusicStats::default();
     let interleaved = pixel_order == "interleaved";
-    let outcome = stream.pump(fps, duration, stop_path, |t, dt| {
+    let outcome = stream.pump(fps, duration, stop, |t, dt| {
         // Drain whatever the callback queued; analyse every completed
         // hop (analysis runs ahead of the LED frame rate). Events from
         // all hops in this drain merge into the latest Bands so no
@@ -930,5 +977,30 @@ mod tests {
         let pos = key_positions(&[KeyValue::Empty, KeyValue::Fn { layer: 0 }]);
         assert_eq!(pos[0], (0.0, 0.5));
         assert_eq!(pos[1], (1.0, 0.5));
+    }
+
+    #[test]
+    fn catch_panic_converts_and_restore_would_run() {
+        // Code after the guard (the restore) always executes.
+        let r: std::result::Result<(), String> = catch_panic("frame", || panic!("dsp boom"));
+        assert!(r.unwrap_err().contains("dsp boom"));
+        assert_eq!(catch_panic("frame", || 42).unwrap(), 42);
+    }
+
+    #[test]
+    fn stop_request_requires_matching_token() {
+        let dir = std::env::temp_dir().join(crate::state::unique_id("omg-stop-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active.stop");
+        let req = StopRequest {
+            path: &path,
+            token: "tok-a",
+        };
+        assert!(!req.requested());
+        std::fs::write(&path, "tok-b").unwrap();
+        assert!(!req.requested(), "stale token must not stop this session");
+        std::fs::write(&path, "tok-a").unwrap();
+        assert!(req.requested());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

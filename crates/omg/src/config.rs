@@ -306,8 +306,14 @@ fn semantic_errors(doc: &Value) -> Result<Vec<String>> {
         }
     };
     if let Some(km) = doc.get("keymap") {
-        let layer = km["layer"].as_u64().unwrap_or(0) as u8;
-        let system = km["system"].as_u64().unwrap_or(0) as u8;
+        let layer = km["layer"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
+        let system = km["system"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         let arg = (layer & 3) | ((system & 1) << 2);
         let mode = km["mode"].as_str().unwrap_or("");
         if let Some(entries) = km.get("entries").and_then(Value::as_array) {
@@ -342,8 +348,17 @@ fn semantic_errors(doc: &Value) -> Result<Vec<String>> {
                 }
             }
             if let Some(b) = m.get("bind") {
-                let arg = ((b["layer"].as_u64().unwrap_or(0) as u8) & 3)
-                    | (((b["system"].as_u64().unwrap_or(0) as u8) & 1) << 2);
+                let arg = ((b["layer"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or(u8::MAX))
+                    & 3)
+                    | (((b["system"]
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .unwrap_or(u8::MAX))
+                        & 1)
+                        << 2);
                 let slot = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
                 claim(arg, slot, format!("macros[{i}].bind"), &mut errs);
             }
@@ -451,10 +466,22 @@ fn mouse_lighting_to_light(l: &Value) -> Result<omg_proto_mouse::Light> {
         .unwrap_or_default();
     Ok(omg_proto_mouse::Light {
         on: l.get("on").and_then(Value::as_bool).unwrap_or(false),
-        mode: l.get("mode_id").and_then(Value::as_u64).unwrap_or(0) as u8,
+        mode: l
+            .get("mode_id")
+            .and_then(Value::as_u64)
+            .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
+            .unwrap_or(0),
         color,
-        speed: l.get("speed").and_then(Value::as_u64).unwrap_or(1) as u8,
-        brightness: l.get("brightness").and_then(Value::as_u64).unwrap_or(1) as u8,
+        speed: l
+            .get("speed")
+            .and_then(Value::as_u64)
+            .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
+            .unwrap_or(1),
+        brightness: l
+            .get("brightness")
+            .and_then(Value::as_u64)
+            .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
+            .unwrap_or(1),
     })
 }
 
@@ -504,8 +531,14 @@ fn apply_khub_lighting(
 }
 
 fn apply_khub_keymap(kb: &mut omg_proto_khub916::Khub916, km: &Value) -> Result<Vec<String>> {
-    let layer = km["layer"].as_u64().unwrap_or(0) as u8;
-    let system = km["system"].as_u64().unwrap_or(0) as u8;
+    let layer = km["layer"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(u8::MAX);
+    let system = km["system"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(u8::MAX);
     kb916_macro::check_keymap_args(layer, system)?;
     let mode = km["mode"].as_str().unwrap_or("");
     let arg_desc = format!("keymap layer {layer} system {system}");
@@ -663,10 +696,19 @@ fn apply_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> R
         if slot > u8::MAX as usize {
             bail!("macros[{i}]: index {slot} does not fit the tag-3 u8 field");
         }
-        let layer = b["layer"].as_u64().unwrap_or(0) as u8;
-        let system = b["system"].as_u64().unwrap_or(0) as u8;
+        let layer = b["layer"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
+        let system = b["system"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
-        let loops = b["loop_count"].as_u64().unwrap_or(0) as u8;
+        let loops = b["loop_count"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         kb916_macro::check_keymap_args(layer, system)?;
         if loops == 0 {
             bail!("macros[{i}].bind: loop_count must be >= 1");
@@ -701,11 +743,23 @@ fn apply_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> R
     for (i, m) in macros.iter().enumerate() {
         let Some(b) = m.get("bind") else { continue };
         let slot = resolved[i].1;
-        let layer = b["layer"].as_u64().unwrap_or(0) as u8;
-        let system = b["system"].as_u64().unwrap_or(0) as u8;
+        let layer = b["layer"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
+        let system = b["system"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
-        let mtype = b["macro_type"].as_u64().unwrap_or(0) as u8;
-        let loops = b["loop_count"].as_u64().unwrap_or(0) as u8;
+        let mtype = b["macro_type"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
+        let loops = b["loop_count"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         let value = macro916::macro_key_value(mtype, loops, slot as u8);
         let outcome2 = kb.write_keymap_rmw(layer, system, |values| {
             if key >= values.len() {
@@ -736,25 +790,12 @@ fn apply_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> R
 //   <id>.journal.json    — rewritten after every section + final status
 
 fn new_apply_id() -> String {
-    let stamp = crate::profile::utc_stamp()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() % 0xFFFF)
-        .unwrap_or(0);
-    format!("config-{stamp}-{nanos:04x}")
+    crate::state::unique_id("config")
 }
 
 fn store_path(id: &str, kind: &str) -> Result<PathBuf> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        bail!("invalid config id '{id}' (want [A-Za-z0-9._-])");
-    }
+    crate::state::validate_id(id)?;
+    crate::state::validate_id(kind)?;
     Ok(crate::plan::plans_dir().join(format!("{id}.{kind}")))
 }
 
@@ -797,7 +838,7 @@ fn light_from_snapshot(v: &Value) -> Result<omg_proto_mouse::Light> {
             .map(|n| n as u8)
             .ok_or_else(|| anyhow::anyhow!("light snapshot: '{k}' missing or out of range"))
     };
-    Ok(omg_proto_mouse::Light {
+    let light = omg_proto_mouse::Light {
         on: v["on"]
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("light snapshot: 'on' missing or not a bool"))?,
@@ -809,7 +850,20 @@ fn light_from_snapshot(v: &Value) -> Result<omg_proto_mouse::Light> {
         )?,
         speed: u8_field("speed")?,
         brightness: u8_field("brightness")?,
-    })
+    };
+    // Semantic range, not just u8: brightness 200 fits a byte but is not
+    // a value the mouse light record accepts.
+    if light.mode > 6 {
+        bail!("light snapshot: mode {} out of range 0..=6", light.mode);
+    }
+    if light.speed > 9 || light.brightness > 9 {
+        bail!(
+            "light snapshot: speed/brightness {}/{} out of range 0..=9",
+            light.speed,
+            light.brightness
+        );
+    }
+    Ok(light)
 }
 
 // ── Pre-write snapshots ────────────────────────────────────────────────
@@ -824,8 +878,14 @@ fn light_from_snapshot(v: &Value) -> Result<omg_proto_mouse::Light> {
 /// Snapshot one khub916 `keymap` section: the full live value table for
 /// its (layer, system) arg.
 fn snap_khub_keymap(kb: &mut omg_proto_khub916::Khub916, km: &Value) -> Result<Value> {
-    let layer = km["layer"].as_u64().unwrap_or(0) as u8;
-    let system = km["system"].as_u64().unwrap_or(0) as u8;
+    let layer = km["layer"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(u8::MAX);
+    let system = km["system"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(u8::MAX);
     kb916_macro::check_keymap_args(layer, system)?;
     let values = kb.key_values(kb916_macro::keymap_arg(layer, system))?;
     Ok(json!({"kind":"khub916-keymap","args":[{
@@ -848,8 +908,14 @@ fn snap_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> Re
     let mut cache: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
     for m in macros {
         let Some(b) = m.get("bind") else { continue };
-        let layer = b["layer"].as_u64().unwrap_or(0) as u8;
-        let system = b["system"].as_u64().unwrap_or(0) as u8;
+        let layer = b["layer"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
+        let system = b["system"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(u8::MAX);
         let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
         kb916_macro::check_keymap_args(layer, system)?;
         let arg = kb916_macro::keymap_arg(layer, system);
@@ -1719,8 +1785,33 @@ fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
                 }
             }
             ("compx", "settings") => {
-                if let Err(e) = crate::profile::mouse_config_from_json(&sec["state"]) {
-                    errs.push(format!("settings.state: {e:#}"));
+                match crate::profile::mouse_config_from_json(&sec["state"]) {
+                    Ok(want) => {
+                        // Identity-independent semantic subset; the full
+                        // identity-aware mouse_validate runs in rollback
+                        // before mouse_apply.
+                        if !omg_proto_mouse::REPORT_RATES.contains(&want.report_rate) {
+                            errs.push(format!(
+                                "settings.state: report_rate {} is not a valid rate",
+                                want.report_rate
+                            ));
+                        }
+                        if !(1..=omg_proto_mouse::MAX_STAGES).contains(&want.stage_count)
+                            || want.current_stage >= omg_proto_mouse::MAX_STAGES
+                            || want.debounce > 15
+                            || !omg_proto_mouse::SLEEP_TIMES.contains(&want.sleep)
+                            || want.sensor_mode > 1
+                            || want.light.mode > 6
+                            || want.light.speed > 9
+                            || want.light.brightness > 9
+                        {
+                            errs.push(
+                                "settings.state: field out of semantic range (stage/debounce/sleep/sensor/light)"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(e) => errs.push(format!("settings.state: {e:#}")),
                 }
             }
             ("compx", "lighting") => {
@@ -1842,8 +1933,14 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
             // errors are collected; later sections still attempt.
             if let Some(k) = sections.get("keymap") {
                 for a in k["args"].as_array().cloned().unwrap_or_default() {
-                    let layer = a["layer"].as_u64().unwrap_or(0) as u8;
-                    let system = a["system"].as_u64().unwrap_or(0) as u8;
+                    let layer = a["layer"]
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .unwrap_or(u8::MAX);
+                    let system = a["system"]
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .unwrap_or(u8::MAX);
                     let values: Vec<u32> = a["values"]
                         .as_array()
                         .map(|v| {
@@ -1879,8 +1976,8 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     Ok(o) if o.verified => {
                         let binds = m["binds"].as_array().cloned().unwrap_or_default();
                         for b in &binds {
-                            let layer = b["layer"].as_u64().unwrap_or(0) as u8;
-                            let system = b["system"].as_u64().unwrap_or(0) as u8;
+                            let layer = b["layer"].as_u64().and_then(|n| u8::try_from(n).ok()).unwrap_or(u8::MAX);
+                            let system = b["system"].as_u64().and_then(|n| u8::try_from(n).ok()).unwrap_or(u8::MAX);
                             let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
                             let old = b["value"].as_u64().unwrap_or(0) as u32;
                             let r = kb.write_keymap_rmw(layer, system, |cur| {
@@ -1925,9 +2022,18 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                         .map(|a| {
                             a.iter()
                                 .map(|c| omg_proto_khub916::Rgb {
-                                    r: c["r"].as_u64().unwrap_or(0) as u8,
-                                    g: c["g"].as_u64().unwrap_or(0) as u8,
-                                    b: c["b"].as_u64().unwrap_or(0) as u8,
+                                    r: c["r"]
+                                        .as_u64()
+                                        .and_then(|n| u8::try_from(n).ok())
+                                        .unwrap_or(u8::MAX),
+                                    g: c["g"]
+                                        .as_u64()
+                                        .and_then(|n| u8::try_from(n).ok())
+                                        .unwrap_or(u8::MAX),
+                                    b: c["b"]
+                                        .as_u64()
+                                        .and_then(|n| u8::try_from(n).ok())
+                                        .unwrap_or(u8::MAX),
                                 })
                                 .collect()
                         })
@@ -1976,6 +2082,16 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
             if let Some(s) = sections.get("settings") {
                 let state = &s["state"];
                 match crate::profile::mouse_config_from_json(state).and_then(|want| {
+                    // Full identity-aware validation BEFORE the first
+                    // write (profile import does this; rollback must too,
+                    // or an invalid snapshot lands partially then bails).
+                    let id = m
+                        .identity
+                        .ok_or_else(|| anyhow::anyhow!("mouse identity unknown"))?;
+                    let problems = crate::profile::mouse_validate(&want, &id);
+                    if !problems.is_empty() {
+                        bail!("snapshot config invalid: {}", problems.join("; "));
+                    }
                     crate::profile::mouse_apply(&mut m, &want)?;
                     crate::profile::mouse_verify(&mut m, &want)
                 }) {
@@ -2893,5 +3009,16 @@ mod tests {
         assert_eq!(validate_rollback_snapshot(&snaps), Vec::<String>::new());
         // Strict light snapshot: missing fields are errors, not defaults.
         assert!(light_from_snapshot(&json!({"on": true})).is_err());
+    }
+
+    #[test]
+    fn rollback_snapshot_truncation_rejected() {
+        // compx lighting brightness 200 fits u8 but is semantically bad.
+        let light = json!({"on": true, "mode_id": 1, "color": "#010203",
+                           "speed": 1, "brightness": 200});
+        assert!(light_from_snapshot(&light).is_err());
+        let light = json!({"on": true, "mode_id": 7, "color": "#010203",
+                           "speed": 1, "brightness": 1});
+        assert!(light_from_snapshot(&light).is_err());
     }
 }

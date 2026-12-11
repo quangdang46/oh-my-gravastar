@@ -34,6 +34,7 @@ mod plan;
 mod profile;
 mod runtime;
 mod schema;
+mod state;
 mod watch;
 
 #[derive(Parser)]
@@ -822,7 +823,7 @@ fn cmd_diagnose(cli: &Cli, output: Option<&str>) -> Result<ExitCode> {
                 } else {
                     format!("omg diagnose — enumeration failed: {e:#}\n")
                 };
-                std::fs::write(path, text)
+                crate::state::atomic_write(std::path::Path::new(path), text.as_bytes())
                     .map_err(|w| anyhow!("writing diagnose report to {path}: {w}"))?;
             }
             return Err(e);
@@ -839,7 +840,7 @@ fn cmd_diagnose(cli: &Cli, output: Option<&str>) -> Result<ExitCode> {
         } else {
             human.clone()
         };
-        std::fs::write(path, text)
+        crate::state::atomic_write(std::path::Path::new(path), text.as_bytes())
             .map_err(|e| anyhow!("writing diagnose report to {path}: {e}"))?;
     }
     if cli.json {
@@ -1467,6 +1468,40 @@ enum MouseAction {
 
 /// Validate ranges, compute the expected read-back value and a human
 /// description. Runs before anything is sent.
+/// Seconds -> stored sleep byte (units of 10 s), validated BEFORE
+/// narrowing: `(2620 / 10) as u8` wraps to 6, which is a valid stored
+/// value, so the old cast-then-check accepted 2620 s and wrote 60 s.
+fn sleep_stored(seconds: u16) -> Result<u8> {
+    if seconds % 10 != 0 {
+        bail!(
+            "invalid sleep timeout {seconds}s (valid: {:?} s)",
+            pm::SLEEP_TIMES
+                .iter()
+                .map(|t| *t as u16 * 10)
+                .collect::<Vec<_>>()
+        );
+    }
+    let stored = u8::try_from(seconds / 10).map_err(|_| {
+        anyhow!(
+            "invalid sleep timeout {seconds}s (valid: {:?} s)",
+            pm::SLEEP_TIMES
+                .iter()
+                .map(|t| *t as u16 * 10)
+                .collect::<Vec<_>>()
+        )
+    })?;
+    if !pm::SLEEP_TIMES.contains(&stored) {
+        bail!(
+            "invalid sleep timeout {seconds}s (valid: {:?} s)",
+            pm::SLEEP_TIMES
+                .iter()
+                .map(|t| *t as u16 * 10)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(stored)
+}
+
 fn plan_action(
     m: &mut pm::CompxMouse,
     id: &pm::Identity,
@@ -1564,16 +1599,7 @@ fn plan_action(
         }
         MouseAction::Flag(name, on, _) => (format!("{name} -> {}", yn(*on)), json!(on)),
         MouseAction::Sleep(seconds) => {
-            let stored = (*seconds / 10) as u8;
-            if !pm::SLEEP_TIMES.contains(&stored) || *seconds % 10 != 0 {
-                bail!(
-                    "invalid sleep timeout {seconds}s (valid: {:?} s)",
-                    pm::SLEEP_TIMES
-                        .iter()
-                        .map(|t| *t as u16 * 10)
-                        .collect::<Vec<_>>()
-                );
-            }
+            let stored = sleep_stored(*seconds)?;
             (format!("sleep timeout -> {seconds} s"), json!(stored))
         }
         MouseAction::SensorMode(mode) => {
@@ -1703,7 +1729,7 @@ fn apply_action(m: &mut pm::CompxMouse, a: &MouseAction) -> Result<()> {
         }
         MouseAction::Debounce(ms) => m.set_debounce(*ms),
         MouseAction::Flag(_, on, addr) => m.set_flag(*addr, *on),
-        MouseAction::Sleep(seconds) => m.set_sleep((*seconds / 10) as u8),
+        MouseAction::Sleep(seconds) => m.set_sleep(sleep_stored(*seconds)?),
         MouseAction::SensorMode(mode) => {
             m.set_sensor_mode(if mode.as_str() == "lp" { 0 } else { 1 })
         }
@@ -5773,10 +5799,19 @@ fn cmd_profile_watch(
         None
     };
 
+    // SIGINT + SIGTERM (ctrlc termination feature) exit cleanly; the
+    // held HE handle drops normally. Nothing to restore: a profile
+    // switch is persistent device state, not a stream.
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let flag = stop.clone();
+        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+            .map_err(|e| anyhow!("failed to install Ctrl-C/SIGTERM handler: {e}"))?;
+    }
     // Dedup key: what we last reported/applied.
     let mut last: Option<(String, Option<String>, Option<u8>)> = None;
     let period = watch::interval(interval_ms.max(50));
-    loop {
+    while !stop.load(Ordering::SeqCst) {
         let app = watch::foreground_app()?;
         let profile = rules.as_ref().and_then(|r| r.profile_for(&app));
         let key = (app.name.clone(), app.bundle_id.clone(), profile);
@@ -5784,8 +5819,15 @@ fn cmd_profile_watch(
             last = Some(key);
             emit_watch_event(cli, &app, profile, apply, kb_ctx.as_mut());
         }
-        std::thread::sleep(period);
+        // Sleep in slices so SIGINT/SIGTERM is noticed promptly.
+        let mut slept = Duration::ZERO;
+        while slept < period && !stop.load(Ordering::SeqCst) {
+            let slice = Duration::from_millis(25).min(period - slept);
+            std::thread::sleep(slice);
+            slept += slice;
+        }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Print one watch event; with `--apply` also perform + verify the
@@ -5940,12 +5982,10 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
         "devices": entries,
     });
     let path = std::path::Path::new(file);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(path, serde_json::to_string_pretty(&doc)? + "\n")?;
+    crate::state::atomic_write(
+        path,
+        (serde_json::to_string_pretty(&doc)? + "\n").as_bytes(),
+    )?;
 
     if cli.json {
         let summary: Vec<serde_json::Value> = entries
@@ -6799,5 +6839,15 @@ mod tests {
         assert_eq!(r["status"], "error", "{r}");
         assert!(r["error"].as_str().unwrap().contains("--device"), "{r}");
         assert_eq!(candidates.len(), 2, "ambiguous match consumes nothing");
+    }
+
+    #[test]
+    fn mouse_sleep_stored_no_truncation() {
+        assert_eq!(sleep_stored(900).unwrap(), 90);
+        assert_eq!(sleep_stored(10).unwrap(), 1);
+        // 2620s -> stored 6 (60s) under the old `as u8` cast.
+        for bad in [2620u16, 2570, 901, 0, 5, 65530] {
+            assert!(sleep_stored(bad).is_err(), "{bad}");
+        }
     }
 }

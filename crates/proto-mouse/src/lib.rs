@@ -262,6 +262,16 @@ fn record(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Does `r` answer request `pkt`? Exact 16-byte report, command echo,
+/// flash address echo for read/write, and the wire checksum invariant
+/// `(8 + sum of all 16 bytes) & 0xFF == 0x55` (same as requests).
+fn reply_matches(pkt: &[u8; 16], r: &[u8]) -> bool {
+    r.len() == 16
+        && r[0] == pkt[0]
+        && (pkt[0] != CMD_READ && pkt[0] != CMD_WRITE || (r[2] == pkt[2] && r[3] == pkt[3]))
+        && (RID as u16 + r.iter().map(|&b| b as u16).sum::<u16>()) & 0xFF == 0x55
+}
+
 pub struct CompxMouse {
     link: Box<dyn Link>,
     pub identity: Option<Identity>,
@@ -286,16 +296,21 @@ impl CompxMouse {
                 RID,
                 &pkt,
                 Duration::from_millis(250),
-                |r| {
-                    r.len() >= 16
-                        && r[0] == pkt[0]
-                        && (pkt[0] != CMD_READ && pkt[0] != CMD_WRITE
-                            || (r[2] == pkt[2] && r[3] == pkt[3]))
-                },
+                // Exact length + command/address echo + wire checksum:
+                // a stale, truncated or corrupt report must never be
+                // parsed as this command's answer (its status/data bytes
+                // would be fiction). Non-matching reports are discarded
+                // by `transfer` and the wait continues.
+                |r| reply_matches(&pkt, r),
             )?;
             if let Some(r) = answer {
-                if r[1] == 1 {
-                    bail!("command 0x{:02x} rejected by the mouse", pkt[0]);
+                match r[1] {
+                    0 => {}
+                    1 => bail!("command 0x{:02x} rejected by the mouse", pkt[0]),
+                    other => bail!(
+                        "command 0x{:02x}: unknown mouse status byte {other}",
+                        pkt[0]
+                    ),
                 }
                 let mut out = [0u8; 16];
                 out.copy_from_slice(&r[..16]);
@@ -507,6 +522,9 @@ impl CompxMouse {
     // ── Setters ────────────────────────────────────────────────────────
 
     pub fn set_report_rate(&mut self, hz: u32) -> Result<()> {
+        if !REPORT_RATES.contains(&hz) {
+            bail!("invalid report rate {hz} Hz (valid: {REPORT_RATES:?})");
+        }
         let v = if hz <= 1000 {
             1000 / hz
         } else {
@@ -534,7 +552,10 @@ impl CompxMouse {
     }
 
     pub fn set_stage_count(&mut self, n: usize) -> Result<()> {
-        self.write_value(addr::STAGE_COUNT, n.clamp(1, MAX_STAGES) as u8)
+        if !(1..=MAX_STAGES).contains(&n) {
+            bail!("invalid stage count {n} (1..={MAX_STAGES})");
+        }
+        self.write_value(addr::STAGE_COUNT, n as u8)
     }
 
     pub fn set_current_stage(&mut self, i: usize) -> Result<()> {
@@ -548,11 +569,21 @@ impl CompxMouse {
         self.write_value(addr::LOD, v)
     }
 
-    /// Write the whole lighting record. `on == false` or `mode == 0` only
-    /// clears the on/off byte.
+    /// Write the whole lighting record, including when turning off:
+    /// writing only the on/off byte would silently drop the requested
+    /// mode/colour/speed/brightness, so a later "light on" (or a profile
+    /// import that restores an off state) would resurrect stale values
+    /// instead of the ones that were asked for.
     pub fn set_light(&mut self, l: &Light) -> Result<()> {
-        if !l.on || l.mode == 0 {
-            return self.write_value(addr::LIGHT_STATE, 0);
+        if l.mode > 6 {
+            bail!("invalid light mode {} (0..=6)", l.mode);
+        }
+        if l.speed > 9 || l.brightness > 9 {
+            bail!(
+                "light speed/brightness {}/{} out of range 0..=9",
+                l.speed,
+                l.brightness
+            );
         }
         let mut bytes = record(&[
             l.mode,
@@ -562,12 +593,15 @@ impl CompxMouse {
             l.speed,
             l.brightness,
         ]);
-        bytes.extend_from_slice(&pair(1));
+        bytes.extend_from_slice(&pair(u8::from(l.on && l.mode != 0)));
         self.write_flash(addr::LIGHT, &bytes)
     }
 
     pub fn set_debounce(&mut self, ms: u8) -> Result<()> {
-        self.write_value(addr::DEBOUNCE, ms.min(15))
+        if ms > 15 {
+            bail!("debounce {ms} ms out of range 0..=15");
+        }
+        self.write_value(addr::DEBOUNCE, ms)
     }
 
     /// Write a `[v, 0x55-v]` pair flag (motion sync, angle snap, ripple,
@@ -698,6 +732,111 @@ mod tests {
         assert_eq!(voltage_to_percent(4110, false), 100);
     }
 
+    fn reply(pkt: &[u8; 16], status: u8) -> Vec<u8> {
+        let mut r = [0u8; 16];
+        r[0] = pkt[0];
+        r[1] = status;
+        r[2] = pkt[2];
+        r[3] = pkt[3];
+        r[4] = pkt[4];
+        let sum = r[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        r[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
+        r.to_vec()
+    }
+
+    #[test]
+    fn reply_validation_length_checksum_address() {
+        let pkt = packet(CMD_READ, 160, 9, &[]);
+        let good = reply(&pkt, 0);
+        assert!(reply_matches(&pkt, &good));
+        // Truncated / padded reports are not answers.
+        assert!(!reply_matches(&pkt, &good[..15]));
+        let mut padded = good.clone();
+        padded.push(0);
+        assert!(!reply_matches(&pkt, &padded));
+        // Corrupt checksum.
+        let mut bad = good.clone();
+        bad[5] ^= 0xFF;
+        assert!(!reply_matches(&pkt, &bad));
+        // Wrong flash address echo (stale answer to another read).
+        let other = packet(CMD_READ, 161, 9, &[]);
+        assert!(!reply_matches(&pkt, &reply(&other, 0)));
+        // Wrong command echo.
+        let other = packet(CMD_BATTERY, 0, 0, &[]);
+        assert!(!reply_matches(&pkt, &reply(&other, 0)));
+    }
+
+    #[test]
+    fn light_off_writes_full_record() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Shared {
+            sent: Vec<Vec<u8>>,
+            replies: std::collections::VecDeque<Vec<u8>>,
+        }
+        struct SharedLink(Arc<Mutex<Shared>>);
+        impl Link for SharedLink {
+            fn write(&mut self, _: u8, data: &[u8]) -> Result<()> {
+                self.0.lock().unwrap().sent.push(data.to_vec());
+                Ok(())
+            }
+            fn read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+                if timeout.is_zero() {
+                    return Ok(None);
+                }
+                Ok(self.0.lock().unwrap().replies.pop_front())
+            }
+        }
+        let online_pkt = packet(CMD_ONLINE, 0, 0, &[]);
+        let mut online = reply(&online_pkt, 0);
+        online[5] = 1;
+        let sum = online[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        online[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
+        let write_pkt = packet(CMD_WRITE, addr::LIGHT, 9, &[0; 9]);
+        let state = Arc::new(Mutex::new(Shared {
+            sent: Vec::new(),
+            replies: [online, reply(&write_pkt, 0)].into(),
+        }));
+        let mut m = CompxMouse {
+            link: Box::new(SharedLink(state.clone())),
+            identity: None,
+        };
+        let light = Light {
+            on: false,
+            mode: 3,
+            color: Rgb { r: 1, g: 2, b: 3 },
+            speed: 4,
+            brightness: 5,
+        };
+        m.set_light(&light).unwrap();
+        let st = state.lock().unwrap();
+        // online query + ONE full-record write at LIGHT (not a lone
+        // LIGHT_STATE byte): mode/colour/speed/brightness preserved,
+        // on/off pair cleared.
+        assert_eq!(st.sent.len(), 2);
+        let w = &st.sent[1];
+        assert_eq!(w[0], CMD_WRITE);
+        assert_eq!(u16::from_be_bytes([w[2], w[3]]), addr::LIGHT);
+        assert_eq!(w[4], 9);
+        assert_eq!(&w[5..11], &[3, 1, 2, 3, 4, 5]);
+        assert_eq!(&w[12..14], &[0, 0x55]); // pair(0)
+                                            // Out-of-range values refused before any packet.
+        drop(st);
+        let mut m2 = CompxMouse {
+            link: Box::new(NullLink),
+            identity: None,
+        };
+        assert!(m2
+            .set_light(&Light {
+                brightness: 200,
+                ..light
+            })
+            .is_err());
+        assert!(m2.set_report_rate(0).is_err());
+        assert!(m2.set_stage_count(0).is_err());
+        assert!(m2.set_debounce(16).is_err());
+    }
+
     #[test]
     fn writes_outside_writable_ranges_are_refused() {
         // SAFETY blacklist at the flash-address level: addresses outside the
@@ -782,6 +921,8 @@ mod prop_tests {
             for i in 0..n {
                 r[5 + i] = self.flash.get(addr + i).copied().unwrap_or(0);
             }
+            let sum = r[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            r[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
             Ok(Some(r.to_vec()))
         }
     }

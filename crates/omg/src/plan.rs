@@ -33,6 +33,7 @@ use std::process::ExitCode;
 use crate::device;
 use crate::profile;
 use crate::schema;
+use crate::state;
 use crate::{device_matches, export_device_entry, print_json, run, Cli, Yes};
 
 // ── command surface ────────────────────────────────────────────────────
@@ -108,42 +109,26 @@ pub(crate) fn plans_dir() -> PathBuf {
 }
 
 fn plan_file(id: &str) -> Result<PathBuf> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        bail!("invalid plan id '{id}' (want [A-Za-z0-9._-])");
-    }
+    state::validate_id(id)?;
     Ok(plans_dir().join(format!("{id}.json")))
 }
 
 fn journal_file(id: &str) -> Result<PathBuf> {
+    state::validate_id(id)?;
     Ok(plans_dir().join(format!("{id}.journal.json")))
 }
 
 fn snapshots_file(id: &str) -> Result<PathBuf> {
+    state::validate_id(id)?;
     Ok(plans_dir().join(format!("{id}.snapshots.json")))
 }
 
 fn new_plan_id() -> String {
-    let stamp = profile::utc_stamp()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() % 0xFFFF)
-        .unwrap_or(0);
-    format!("plan-{stamp}-{nanos:04x}")
+    state::unique_id("plan")
 }
 
 fn new_generation() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{nanos}", std::process::id())
+    state::unique_id("gen")
 }
 
 fn load_plan_doc(id: &str) -> Result<Value> {
@@ -158,36 +143,7 @@ fn load_plan_doc(id: &str) -> Result<Value> {
 /// directory (unix). A crash mid-write can never leave a torn
 /// journal/snapshot behind — readers see the old file or the new one.
 pub(crate) fn save_json(path: &Path, v: &Value) -> Result<()> {
-    use std::io::Write;
-    let dir = path.parent().expect("plan path has parent");
-    std::fs::create_dir_all(dir)?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{nanos}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let write = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all((serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write
+    state::atomic_write_json(path, v)
 }
 
 /// Filesystem-safe rendering of an arbitrary key (snapshot keys embed
@@ -195,22 +151,7 @@ pub(crate) fn save_json(path: &Path, v: &Value) -> Result<()> {
 /// filename escapes the tmp dir / fails). A short FNV-1a suffix keeps
 /// distinct keys that sanitise alike from colliding.
 fn sanitize_filename(key: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let base: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{base}-{hash:08x}")
+    state::sanitize_component(key)
 }
 
 // ── plan document model ────────────────────────────────────────────────
@@ -513,8 +454,8 @@ fn materialize_args(step: &PlanStep, for_exec: bool, tmp_dir: &Path) -> Result<M
             return Ok(format!("<materialized:{name}>"));
         }
         std::fs::create_dir_all(tmp_dir)?;
-        let p = tmp_dir.join(format!("{}-{}", step.index, name));
-        std::fs::write(&p, text)?;
+        let p = state::safe_join(tmp_dir, &format!("{}-{}", step.index, name))?;
+        state::atomic_write(&p, text.as_bytes())?;
         Ok(p.to_string_lossy().into_owned())
     };
     match path.as_slice() {
@@ -1389,8 +1330,18 @@ fn khub916_needs(steps: &[PlanStep]) -> Khub916Needs {
     let mut n = Khub916Needs::default();
     for s in steps {
         let p: Vec<&str> = s.path.iter().map(String::as_str).collect();
-        let layer = s.args.get("layer").and_then(Value::as_u64).unwrap_or(0) as u8;
-        let system = s.args.get("system").and_then(Value::as_u64).unwrap_or(0) as u8;
+        let layer = s
+            .args
+            .get("layer")
+            .and_then(Value::as_u64)
+            .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
+            .unwrap_or(0);
+        let system = s
+            .args
+            .get("system")
+            .and_then(Value::as_u64)
+            .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
+            .unwrap_or(0);
         match p.as_slice() {
             ["kb916", "set", "key"] | ["kb916", "set", "keymap"] => {
                 n.keymaps
@@ -2190,8 +2141,13 @@ fn restore_plan_for_device(
                 });
                 let _ = std::fs::create_dir_all(tmp_dir);
                 let f = tmp_dir.join(format!("restore-{}.json", sanitize_filename(snap_key)));
-                if std::fs::write(&f, serde_json::to_string_pretty(&doc).unwrap_or_default())
-                    .is_ok()
+                if state::atomic_write(
+                    &f,
+                    serde_json::to_string_pretty(&doc)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                )
+                .is_ok()
                 {
                     restores.push((
                         format!("{kind}: restore whole-profile snapshot via profile import"),
@@ -2237,11 +2193,28 @@ fn restore_plan_for_device(
             let parts: Vec<&str> = sec.split('|').collect();
             if parts.len() == 3 {
                 let k = format!("keymap|{}|{}", parts[1], parts[2]);
-                if let Some(values) = keymap_values(reads, &k) {
+                // Snapshot keys are user-editable: layer/system must be
+                // plain in-range numbers before they reach a filename or
+                // argv (traversal like `keymap|../../x|0` included).
+                let layer_ok = parts[1]
+                    .parse::<u8>()
+                    .is_ok_and(|l| l <= 3 && parts[1] == l.to_string());
+                let system_ok = parts[2]
+                    .parse::<u8>()
+                    .is_ok_and(|y| y <= 1 && parts[2] == y.to_string());
+                if !layer_ok || !system_ok {
+                    skipped.push((
+                        sec.clone(),
+                        "keymap snapshot layer/system not in range".into(),
+                    ));
+                } else if let Some(values) = keymap_values(reads, &k) {
                     let text = values.join(" ");
                     let _ = std::fs::create_dir_all(tmp_dir);
-                    let f = tmp_dir.join(format!("keymap-{}-{}.txt", parts[1], parts[2]));
-                    if std::fs::write(&f, &text).is_ok() {
+                    let f = tmp_dir.join(format!(
+                        "keymap-{}.txt",
+                        sanitize_filename(&format!("{}-{}", parts[1], parts[2]))
+                    ));
+                    if state::atomic_write(&f, text.as_bytes()).is_ok() {
                         restores.push((
                             format!(
                                 "khub916: restore keymap layer {} system {}",
@@ -2501,8 +2474,9 @@ fn colors_table(reads: &Value) -> Option<Vec<String>> {
 
 fn write_restore_file(tmp_dir: &Path, name: &str, v: &Value) -> Option<String> {
     std::fs::create_dir_all(tmp_dir).ok()?;
-    let f = tmp_dir.join(name);
-    std::fs::write(&f, serde_json::to_string(v).ok()?).ok()?;
+    // Name is caller-fixed today, but never let it escape tmp_dir.
+    let f = state::safe_join(tmp_dir, name).ok()?;
+    state::atomic_write(&f, serde_json::to_string(v).ok()?.as_bytes()).ok()?;
     Some(f.to_string_lossy().into_owned())
 }
 
@@ -2525,10 +2499,13 @@ fn khub_colors_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>> {
 fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>> {
     let light = &reads["light"];
     let state = &light["light"];
-    let mode = state["mode"].as_u64()? as u16;
-    let speed = state["speed"].as_u64()? as u8;
-    let brightness = state["brightness"].as_u64()? as u8;
-    let color_model = state["color_model"].as_u64()? as u8;
+    // try_from, never `as`: a snapshot is user-editable, and a wrapped
+    // value (brightness 276 -> 20) would pass the restore file's own
+    // range checks and be written as if it were the snapshot.
+    let mode = u16::try_from(state["mode"].as_u64()?).ok()?;
+    let speed = u8::try_from(state["speed"].as_u64()?).ok()?;
+    let brightness = u8::try_from(state["brightness"].as_u64()?).ok()?;
+    let color_model = u8::try_from(state["color_model"].as_u64()?).ok()?;
     let mut cfg = json!({
         "schema": 1,
         "mode": mode,
@@ -3324,5 +3301,38 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn khub_light_restore_truncation_rejected() {
+        let tmp = std::env::temp_dir().join(crate::state::unique_id("omg-plan-trunc"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let reads = |mode: u64, brightness: u64, color_model: u64| {
+            json!({"light": {"light": {"mode": mode, "speed": 1,
+                "brightness": brightness, "color_model": color_model}}})
+        };
+        assert!(khub_light_apply_restore(&reads(1, 20, 0), &tmp).is_some());
+        // 276 -> 20, 65537 -> 1, 257 -> 1 under `as` casts.
+        assert!(khub_light_apply_restore(&reads(1, 276, 0), &tmp).is_none());
+        assert!(khub_light_apply_restore(&reads(65537, 20, 0), &tmp).is_none());
+        assert!(khub_light_apply_restore(&reads(1, 20, 257), &tmp).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_keymap_section_traversal_skipped() {
+        // Snapshot-derived layer/system must never reach a filename.
+        let tmp = std::env::temp_dir().join(crate::state::unique_id("omg-plan-trav"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let snap = json!({"kind": "khub916_wired", "reads": {
+            "keymap|../../evil|0": {"values": [1, 2, 3]},
+        }});
+        let touched = json!({"dev": {"keymap|../../evil|0": 0}});
+        let (restores, skipped) =
+            restore_plan_for_device("dev", &snap, touched.as_object().unwrap(), &json!({}), &tmp);
+        assert!(restores.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(!tmp.join("../../evil").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -8,7 +8,7 @@
  *   getUserMedia({audio}) → AudioContext → AnalyserNode(fftSize 2048)
  *   → getByteFrequencyData → MusicAnalyzer (log bands + beat)
  *   → SpectrumViz → 378-byte interleaved frame → session.writeGifFrame
- *   at ~30 ms pacing (GIF_FRAME_PERIOD_MS).
+ *   at >=34 ms pacing (GIF_FRAME_PERIOD_MS, <=30 fps).
  *
  * The same page also hosts **pixel art** (proto/pixelart.ts, port of
  * crates/music/src/pixelart.rs): text/bitmap → per-slot RGB → the same
@@ -54,6 +54,11 @@ import {
 } from './proto/gifmap.ts';
 import { LIGHT_DATA_BYTES, PROFILE_BYTES } from './proto/khub916.ts';
 import { decodeLightState } from './proto/light.ts';
+import {
+  clearRestorePoint,
+  loadRestorePoint,
+  saveRestorePoint,
+} from './restore-point.ts';
 
 /**
  * Cmd-8 snapshot sanity gate (AGENTS.md): the saved profile/light-data
@@ -610,6 +615,106 @@ export class MusicPage {
     this.el.remove();
   }
 
+  /** Persist the pre-stream snapshot so a crash/disconnect can offer
+   *  an explicit restore on reconnect (never automatic). */
+  private persistRestorePoint(saved: SavedLighting): void {
+    const c = app.connected;
+    if (!c) return;
+    const { vid, pid } = c.session.snapshotIdentity();
+    saveRestorePoint({
+      vid,
+      pid,
+      savedAt: Date.now(),
+      profile: saved.profile,
+      lightData: saved.lightData,
+    });
+  }
+
+  /** Clear the persisted point only after a successful restore. */
+  private clearPersistedIfRestored(failed: boolean): void {
+    if (!failed) clearRestorePoint();
+  }
+
+  private anyStreamActive(): boolean {
+    return (
+      this.running || this.starting || this.pixelRunning || this.pixelStarting ||
+      this.gifRunning || this.gifStarting
+    );
+  }
+
+  /** Reconnect prompt card when a persisted restore point matches the
+   *  connected device and no stream is running. */
+  private renderRestorePointCard(): HTMLElement | null {
+    const c = app.connected;
+    if (!c || this.anyStreamActive()) return null;
+    const point = loadRestorePoint();
+    if (!point) return null;
+    const { vid, pid } = c.session.snapshotIdentity();
+    const card = el('section', 'card');
+    card.append(el('h2', '', 'Lighting restore point'));
+    const body = el('div', 'card-body');
+    if (point.vid !== vid || point.pid !== pid) {
+      body.append(el('p', 'hint warn',
+        `A saved lighting restore point from ${new Date(point.savedAt).toLocaleString()} ` +
+        'belongs to a different keyboard model, so it cannot be applied here.'));
+      const row = el('div', 'sec-actions');
+      const discard = el('button', 'sec-btn', 'Discard restore point');
+      discard.type = 'button';
+      discard.addEventListener('click', () => { clearRestorePoint(); this.render(); });
+      row.append(discard);
+      body.append(row);
+      card.append(body);
+      return card;
+    }
+    body.append(el('p', 'hint',
+      `A music/pixel/GIF stream saved your lighting at ${new Date(point.savedAt).toLocaleString()} ` +
+      'but never restored it (disconnect, closed tab, or a failed restore). ' +
+      'Restore writes that saved profile + effect colours back with verified writes.'));
+    if (c.session.writesBlocked) {
+      body.append(el('p', 'hint warn',
+        'Changes are paused after an automatic reconnect — press Disconnect, then Connect, ' +
+        'to re-approve this device before restoring.'));
+    }
+    const row = el('div', 'sec-actions');
+    const restoreBtn = el('button', 'sec-btn', 'Restore saved lighting');
+    restoreBtn.type = 'button';
+    restoreBtn.disabled = c.session.writesBlocked;
+    restoreBtn.addEventListener('click', () => void this.restorePersistedPoint());
+    const discard = el('button', 'sec-btn', 'Discard');
+    discard.type = 'button';
+    discard.addEventListener('click', () => { clearRestorePoint(); this.render(); });
+    row.append(restoreBtn, discard);
+    body.append(row);
+    card.append(body);
+    return card;
+  }
+
+  private async restorePersistedPoint(): Promise<void> {
+    const c = app.connected;
+    const point = loadRestorePoint();
+    if (!c || !point || this.anyStreamActive()) return;
+    const { vid, pid } = c.session.snapshotIdentity();
+    if (point.vid !== vid || point.pid !== pid) {
+      setStatus('That restore point belongs to a different keyboard model.', true);
+      return;
+    }
+    try {
+      assertSavedLighting(point.profile, point.lightData);
+      await c.session.writeProfile(point.profile);
+      await c.session.writeLightData(point.lightData);
+      clearRestorePoint();
+      setStatus('Saved lighting restored.');
+      this.log('Persisted restore point applied.');
+    } catch (e) {
+      // Keep the point so the user can retry after reconnecting.
+      setStatus(
+        `Could not restore saved lighting: ${e instanceof Error ? e.message : String(e)}`,
+        true,
+      );
+    }
+    if (this.el.isConnected) this.render();
+  }
+
   // ── Rendering ───────────────────────────────────────────────────────
 
   private render(): void {
@@ -654,6 +759,8 @@ export class MusicPage {
       return;
     }
 
+    const restoreCard = this.renderRestorePointCard();
+    if (restoreCard) this.el.append(restoreCard);
     this.runCard = this.renderControls();
     this.el.append(this.runCard);
     this.el.append(this.renderPixelCard());
@@ -890,6 +997,7 @@ export class MusicPage {
       const lightData = await c.session.lightColorData();
       assertSavedLighting(profile.raw, lightData);
       this.pixelSaved = { profile: profile.raw, lightData };
+      this.persistRestorePoint(this.pixelSaved);
     } catch (e) {
       this.setPixelStatus(
         `Could not read the keyboard's lighting settings: ${e instanceof Error ? e.message : String(e)}`,
@@ -901,6 +1009,7 @@ export class MusicPage {
     }
     if (this.pixelStopRequested) {
       this.pixelSaved = null;
+      clearRestorePoint();
       this.pixelStarting = false;
       this.syncPixelButtons();
       return;
@@ -1010,6 +1119,7 @@ export class MusicPage {
       );
     }
     const failed = results.some((r) => r.startsWith('could not'));
+    this.clearPersistedIfRestored(failed);
     if (!this.running && !this.gifRunning) {
       setStatus(
         failed
@@ -1438,6 +1548,7 @@ export class MusicPage {
       const lightData = await c.session.lightColorData();
       assertSavedLighting(profile.raw, lightData);
       this.gifSaved = { profile: profile.raw, lightData };
+      this.persistRestorePoint(this.gifSaved);
     } catch (e) {
       this.setGifStatus(
         `Could not read the keyboard's lighting settings: ${e instanceof Error ? e.message : String(e)}`,
@@ -1449,6 +1560,7 @@ export class MusicPage {
     }
     if (this.gifStopRequested) {
       this.gifSaved = null;
+      clearRestorePoint();
       this.gifStarting = false;
       this.syncGifButtons();
       return;
@@ -1564,6 +1676,7 @@ export class MusicPage {
       );
     }
     const failed = results.some((r) => r.startsWith('could not'));
+    this.clearPersistedIfRestored(failed);
     if (!this.running && !this.pixelRunning) {
       setStatus(
         failed
@@ -1754,6 +1867,7 @@ export class MusicPage {
       const lightData = await c.session.lightColorData();
       assertSavedLighting(profile.raw, lightData);
       this.saved = { profile: profile.raw, lightData };
+      this.persistRestorePoint(this.saved);
     } catch (e) {
       this.teardownAudio();
       this.setPageStatus(
@@ -1769,6 +1883,7 @@ export class MusicPage {
     if (this.stopRequested) {
       this.teardownAudio();
       this.saved = null;
+      clearRestorePoint();
       this.starting = false;
       this.syncButtons();
       return;
@@ -1790,7 +1905,7 @@ export class MusicPage {
     this.starting = false;
 
     // Frame loop: analyse → render → fire-and-forget write, paced at
-    // ~30 ms like the vendor command queue (GIF_FRAME_PERIOD_MS).
+    // >=34 ms start-to-start (<=30 fps ceiling; HID layer enforces it too).
     this.pumpDone = this.pump();
   }
 
@@ -1885,6 +2000,7 @@ export class MusicPage {
       );
     }
     const failed = results.some((r) => r.startsWith('could not'));
+    this.clearPersistedIfRestored(failed);
     if (!this.pixelRunning && !this.gifRunning) {
       setStatus(
         failed
