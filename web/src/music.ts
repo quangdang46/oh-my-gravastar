@@ -975,6 +975,7 @@ export class MusicPage {
       this.pixelRunning ||
       this.pixelStarting ||
       this.running ||
+      this.starting ||
       this.gifRunning ||
       this.gifStarting ||
       app.busy
@@ -1522,7 +1523,9 @@ export class MusicPage {
       this.gifRunning ||
       this.gifStarting ||
       this.running ||
+      this.starting ||
       this.pixelRunning ||
+      this.pixelStarting ||
       app.busy
     )
       return;
@@ -1798,6 +1801,7 @@ export class MusicPage {
       this.running ||
       this.starting ||
       this.pixelRunning ||
+      this.pixelStarting ||
       this.gifRunning ||
       this.gifStarting ||
       app.busy

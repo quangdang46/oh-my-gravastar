@@ -367,7 +367,16 @@ impl Analyzer {
     /// (roughly every `hop/sample_rate` seconds). Windows overlap by
     /// `fft_size - hop` so transients are not skipped between analyses.
     pub fn process(&mut self, samples: &[f32]) -> Vec<Bands> {
-        self.buf.extend_from_slice(samples);
+        // Sanitize at entry: one NaN/inf (or huge finite) sample would
+        // poison every EMA state permanently — bands would stay NaN
+        // after clean audio resumes.
+        self.buf.extend(samples.iter().map(|&x| {
+            if x.is_finite() {
+                x.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }));
         let mut out = Vec::new();
         while self.buf.len() >= self.fft_size {
             let win: Vec<f32> = self.buf[..self.fft_size]
@@ -553,7 +562,7 @@ impl Analyzer {
 }
 
 fn db_norm(linear: f32) -> f32 {
-    if linear <= 0.0 {
+    if !linear.is_finite() || linear <= 0.0 {
         return 0.0;
     }
     let db = 20.0 * linear.log10();
@@ -709,5 +718,22 @@ mod tests {
     fn fft_size_validated() {
         assert!(Analyzer::new(48_000, 1000).is_err());
         assert!(Analyzer::new(48_000, 256).is_ok());
+    }
+
+    #[test]
+    fn nan_input_does_not_poison_analyzer() {
+        let mut a = Analyzer::new(48_000, 2048).unwrap();
+        let bad: Vec<f32> = (0..8192)
+            .map(|i| [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e38][i % 4])
+            .collect();
+        for b in a.process(&bad) {
+            assert!(b.level.is_finite() && b.bass.is_finite());
+            assert!(b.spectrum.iter().all(|x| x.is_finite()));
+        }
+        // Clean loud sine afterwards: level recovers above zero.
+        let sine: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.9).collect();
+        let out = a.process(&sine);
+        assert!(out.iter().all(|b| b.level.is_finite()));
+        assert!(out.last().unwrap().level > 0.0);
     }
 }

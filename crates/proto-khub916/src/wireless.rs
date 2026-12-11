@@ -515,8 +515,8 @@ impl Khub916Wireless {
     /// Keymap u32 values for one layer/system (cmd 65). Query header:
     /// `[65, 0, system<<7, layer<<4, 0,0,0]`. Response = big-endian u32s.
     pub fn key_values(&mut self, layer: u8, system: u8) -> Result<Vec<u32>> {
-        if layer > 3 || system > 1 {
-            bail!("916_wireLess keymap: layer must be 0..=3, system 0..=1 (got {layer}/{system})");
+        if layer > 15 || system > 1 {
+            bail!("916_wireLess keymap: layer must be 0..=15, system 0..=1 (got {layer}/{system})");
         }
         let header = [
             WL_CMD_KEYMAP_READ,
@@ -666,8 +666,8 @@ impl Khub916Wireless {
     ///
     /// Verify: cmd 65 read-back must equal `values` exactly.
     pub fn write_keymap(&mut self, layer: u8, system: u8, values: &[u32]) -> Result<WriteOutcome> {
-        if layer > 3 || system > 1 {
-            bail!("916_wireLess keymap: layer must be 0..=3, system 0..=1 (got {layer}/{system})");
+        if layer > 15 || system > 1 {
+            bail!("916_wireLess keymap: layer must be 0..=15, system 0..=1 (got {layer}/{system})");
         }
         if values.len() > KEYMAP_ENTRIES {
             bail!(
@@ -923,9 +923,23 @@ impl Khub916Wireless {
 /// Matches iff the prefix equals and every trailing slot is zero (the
 /// zero padding that was written).
 fn keymap_readback_matches(values: &[u32], back: &[u32]) -> bool {
-    back.len() == KEYMAP_ENTRIES
-        && back[..values.len()] == *values
-        && back[values.len()..].iter().all(|&v| v == 0)
+    if back.len() != KEYMAP_ENTRIES || values.len() > KEYMAP_ENTRIES {
+        return false;
+    }
+    // The 5A A5 marker lands at payload bytes 504/505 = slot 126's low
+    // half on read-back; mask it rather than demanding an exact match
+    // the transport cannot provide.
+    let norm = |i: usize, v: u32| {
+        if i == 126 {
+            v & 0xFFFF_0000
+        } else {
+            v
+        }
+    };
+    (0..KEYMAP_ENTRIES).all(|i| {
+        let want = values.get(i).copied().unwrap_or(0);
+        norm(i, back[i]) == norm(i, want)
+    })
 }
 
 /// Probe the output-report id. The JS takes `outputReports[0].reportId`
@@ -1467,9 +1481,9 @@ mod tests {
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         assert!(kb.write_key_configuration(1, 0, &[0x29]).is_err());
         assert!(kb.write_key_configuration(0, 1, &[0x29]).is_err());
-        assert!(kb.key_values(4, 0).is_err());
+        assert!(kb.key_values(16, 0).is_err());
         assert!(kb.key_values(0, 2).is_err());
-        assert!(kb.write_keymap(4, 0, &[0x29]).is_err());
+        assert!(kb.write_keymap(16, 0, &[0x29]).is_err());
         assert!(
             state.lock().unwrap().sent.is_empty(),
             "rejected before any packet"
@@ -1487,5 +1501,15 @@ mod tests {
         let j = serde_json::to_value(st).unwrap();
         assert_eq!(j["online"], true);
         assert_eq!(j["battery_remaining"], 1);
+    }
+
+    #[test]
+    fn keymap_readback_marker_masked() {
+        let mut back = vec![0u32; KEYMAP_ENTRIES];
+        back[0] = 0x29;
+        back[126] = 0x0000_5AA5; // marker in slot 126 low half
+        assert!(keymap_readback_matches(&[0x29], &back));
+        back[1] = 1;
+        assert!(!keymap_readback_matches(&[0x29], &back));
     }
 }

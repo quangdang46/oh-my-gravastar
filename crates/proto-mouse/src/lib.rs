@@ -266,10 +266,23 @@ fn record(bytes: &[u8]) -> Vec<u8> {
 /// flash address echo for read/write, and the wire checksum invariant
 /// `(8 + sum of all 16 bytes) & 0xFF == 0x55` (same as requests).
 fn reply_matches(pkt: &[u8; 16], r: &[u8]) -> bool {
-    r.len() == 16
-        && r[0] == pkt[0]
-        && (pkt[0] != CMD_READ && pkt[0] != CMD_WRITE || (r[2] == pkt[2] && r[3] == pkt[3]))
-        && (RID as u16 + r.iter().map(|&b| b as u16).sum::<u16>()) & 0xFF == 0x55
+    if r.len() != 16 || r[0] != pkt[0] {
+        return false;
+    }
+    if (RID as u16 + r.iter().map(|&b| b as u16).sum::<u16>()) & 0xFF != 0x55 {
+        return false;
+    }
+    if pkt[0] == CMD_READ || pkt[0] == CMD_WRITE {
+        // Address + length echo; write replies also echo the data.
+        if r[2] != pkt[2] || r[3] != pkt[3] || r[4] != pkt[4] {
+            return false;
+        }
+        let len = pkt[4] as usize;
+        if pkt[0] == CMD_WRITE && r[1] == 0 && (len > 10 || r[5..5 + len] != pkt[5..5 + len]) {
+            return false;
+        }
+    }
+    true
 }
 
 pub struct CompxMouse {
@@ -739,6 +752,7 @@ mod tests {
         r[2] = pkt[2];
         r[3] = pkt[3];
         r[4] = pkt[4];
+        r[5..15].copy_from_slice(&pkt[5..15]); // write replies echo data
         let sum = r[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         r[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
         r.to_vec()
@@ -792,7 +806,15 @@ mod tests {
         online[5] = 1;
         let sum = online[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         online[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
-        let write_pkt = packet(CMD_WRITE, addr::LIGHT, 9, &[0; 9]);
+        // Reply must echo the written record (reply_matches enforces it).
+        let rec = [3u8, 1, 2, 3, 4, 5];
+        let chk = 0x55u8.wrapping_sub(rec.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        let write_pkt = packet(
+            CMD_WRITE,
+            addr::LIGHT,
+            9,
+            &[rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], chk, 0, 0x55],
+        );
         let state = Arc::new(Mutex::new(Shared {
             sent: Vec::new(),
             replies: [online, reply(&write_pkt, 0)].into(),
