@@ -1897,8 +1897,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
- "objc2",
- "objc2-foundation",
  "rustfft",
  "screencapturekit",
  "serde",

@@ -20,3 +20,6 @@ omg-proto-mouse = { path = "../proto-mouse" }
 omg-proto-sparkplayjoy = { path = "../proto-sparkplayjoy" }
 ratatui = "0.30"
 crossterm = "0.29"
+
+[lints]
+workspace = true

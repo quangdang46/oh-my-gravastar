@@ -10,3 +10,6 @@ description = "Key labels, layouts and lighting mode tables for GravaStar HE key
 
 [dev-dependencies]
 proptest.workspace = true
+
+[lints]
+workspace = true

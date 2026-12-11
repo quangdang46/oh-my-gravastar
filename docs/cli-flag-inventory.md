@@ -1,5 +1,11 @@
 # `omg` CLI flag inventory
 
+> **Historical snapshot (2026-11-26, commit `e0539d0`).** Flags added since
+> (e.g. `diagnose`, `kb916 light effect`, cmd-8 fps cap) are not listed;
+> `omg cli-schema` is the current machine-readable contract. The
+> `omg config`/`omg runtime` trees and later flags are not inventoried —
+> re-sweep `crates/omg/src/*.rs` before citing counts or line numbers.
+
 Exhaustive inventory of every CLI flag/arg across every `omg` subcommand, built
 to support the planned migration from scattered per-command flags to a unified
 desired-state JSON config (`omg config validate`/`omg config apply` —
@@ -293,7 +299,7 @@ either, intentionally.
 
 - **158** distinct flags/args inventoried.
 - **KEEP ~45** · **MIGRATE ~70** · **CONTEXT ~35** · **REVIEW ~15**.
-- **Three existing precedents already have the shape a future `omg config`
+- **Three existing precedents already have the shape the shipped `omg config`
   command needs** and should be generalized rather than redesigned from
   scratch:
   - `omg profile export/import` — whole-device JSON snapshot/restore.

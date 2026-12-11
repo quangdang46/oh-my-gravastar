@@ -4,7 +4,8 @@ Agent-first, offline, open-source configurator for the whole GravaStar ecosystem
 (keyboards + mice). Primary interface: a Rust CLI (`omg`) with `--json` on every
 command so AI agents can drive it. Human-friendly TUI/web UI are later phases.
 
-Upstream research lives in `../oh-my-gravastar-upstream/` (cloned 2026-11-24):
+Upstream research lives in `../oh-my-gravastar-upstream/` (external tree, not
+in this repo; cloned 2026-11-24):
 `orbit-gravastar` (Rust configurator, HE keyboard + Compx mouse protocols),
 `mouse-protocol` (TS/WebHID codecs incl. GravaStar mouse), `OmaGravastar`
 (Quickshell plugin + hidraw helper + protocol research dumps),
@@ -37,10 +38,12 @@ The vendor web app JS bundles are mirrored read-only in
 - Wireless (2.4G dongle) identities: `916_wireLess` table — VID `0x3554`
   PID `0xFA09` (64009), VID `0x258A` PID `0x0150` (336), VID `0x379A`
   (14234) PIDs 40962/40969, etc.
-- **Status: protocol not yet reversed.** The full driver JS is saved in
-  `docs/research/khub-webapp/`; the HID engine lives in the obfuscated
-  `index-M8-m9qFR.js` chunk (`sendFeatureReport` queue, string-table
-  obfuscation `s(488)`-style). Reversing it is the main research task.
+- **Status: protocol reversed and implemented.** The full driver JS is saved
+  in `docs/research/khub-webapp/`; the reversed spec is
+  `docs/protocol-khub916.md` and the implementation is
+  `crates/proto-khub916/` (wired reads/writes live-verified on a K1 Pro;
+  wireless code-verified only). This section is kept as the original
+  research record.
 - K1 Pro capabilities per manual: 13 backlight effects, 5 ambient modes,
   key remapping, macros, profiles; hardware knobs for brightness.
 
@@ -51,7 +54,7 @@ Two **parallel** HID interfaces (both must be supported eventually):
 - **v2 config protocol** — usage page `0xFFB0`, 64-byte reports
   `[category, command, args…]`, VIDs `0x1CA6`/`0x31E3`, 23 PIDs.
   Fully documented + implemented in `orbit-gravastar/src/protocol/keyboard.rs`
-  and `docs/protocol-keyboard.md`. Categories: device(1), global(2),
+  and `docs/protocol-he-v2.md`. Categories: device(1), global(2),
   layout&keymap(3), performance(4), lighting(5), advanced keys(6),
   macros(7), fw update(8), custom(10), tri-mode(13).
   - `04 03` = live per-row travel readout (mm + actuated flag).
@@ -88,6 +91,10 @@ Two **parallel** HID interfaces (both must be supported eventually):
 ---
 
 ## 2. Chosen product shape
+
+> Historical plan (2026-11): the layout/CLI sketch below is superseded by
+> the shipped `crates/` workspace — see README and `omg --help` /
+> `omg cli-schema` for the current surface.
 
 ```
 oh-my-gravastar/                  # this repo
@@ -135,7 +142,8 @@ omg probe                            # raw diagnostic dump (like orbit --probe)
    categories `0x0C/0x0E/0x0F`.
    Mouse: `05/06` pairing, `09` factory reset, `31` RF channel,
    `B0–B7` bootloader range.
-   khub916: anything not proven read-only until the reverse is documented.
+   khub916: only commands documented in `docs/protocol-khub916.md` with
+   read-back verify; screen writes and undocumented commands stay refused.
 3. **Write → read-back verify** on every mutation; report `verified: true/false`.
 4. **Range validation** before send (actuation ≤ switch max travel, deadzone
    ≤ 1 mm, palette indices, etc.).
@@ -154,7 +162,7 @@ omg probe                            # raw diagnostic dump (like orbit --probe)
 | F2 | HE v2 keyboard protocol (read+write) | P0 | port orbit `keyboard.rs`; verified on V60 Pro |
 | F3 | HE keyboard CLI (info/layout/perf/light/polling/profiles) | P0 | covers V60/V75 series |
 | F4 | Compx mouse protocol + CLI | P1 | port orbit `mouse.rs`; covers M/X series |
-| F5 | khub916 protocol reverse + K1/K98 support | P0 | **main differentiator**; JS reference saved |
+| F5 | khub916 protocol reverse + K1/K98 support | P0 | **main differentiator**; JS reference saved — **done** (wired; wireless code-verified only) |
 | F6 | SparkPlayJoy 6x21 analog reader | P1 | travel matrix → JSON stream; basis for future TUI/gamepad |
 | F7 | Profile export/import (JSON schema v1) | P1 | kb+mouse unified; mouse `.bin` compat optional later |
 | F8 | `omg probe` raw diagnostic | P1 | needed for adding new models safely |
@@ -173,7 +181,7 @@ web driver emulation, mouse macros/shortcuts editing (P2), K98 Pro screen
 
 - **M0 — skeleton**: cargo project builds, `omg devices` lists the connected
   K1 Pro (VID 0x258A PID 0x010C) and any HE/mouse devices; `--json` works.
-- **M1 — khub916 reverse**: deobfuscate `index-M8-m9qFR.js` HID engine enough to
+- **M1 — khub916 reverse (done)**: deobfuscate `index-M8-m9qFR.js` HID engine enough to
   enumerate commands; implement auth handshake (password `0x0300000001b4`
   for K1) + read-only info/layout/lighting; verify against the live K1 Pro.
 - **M2 — HE keyboard CLI**: port + unit tests; user-verifiable on any HE board.
@@ -189,10 +197,9 @@ today. HE keyboard + mouse verification pending user hardware.
 
 ## 5. Open questions / risks
 
-- khub916 protocol is obfuscated JS; reversing effort uncertain. Mitigation:
-  the app is a generic SDK used by many brands — community may have notes;
-  also `password` + `protocolKey` structure suggests a documented-ish
-  request/response envelope worth extracting first.
+- khub916 wireless (`916_wireLess`) and screen writes remain
+  hardware-unverified; both stay refused for normal use until live
+  verification exists (see `docs/protocol-khub916.md`).
 - K1 Pro over **2.4G dongle** uses different PIDs — support wired first.
 - WebHID feature-report semantics vs hidapi: `sendFeatureReport` maps to
   hidapi `write` on the feature report ID (or `send_feature_report`); needs
