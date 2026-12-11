@@ -1,5 +1,9 @@
 # `omg` CLI flag inventory
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): `omg cli-schema` / `omg mcp-manifest` — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 > **Historical snapshot (2026-11-26, commit `e0539d0`).** Flags added since
 > (e.g. `diagnose`, `kb916 light effect`, cmd-8 fps cap) are not listed;
 > `omg cli-schema` is the current machine-readable contract. The

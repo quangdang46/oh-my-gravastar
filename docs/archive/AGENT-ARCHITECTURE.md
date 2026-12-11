@@ -1,5 +1,9 @@
 # Agent Architecture
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): ../agent-api.md — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 > **Normative contract:** `docs/agent-api.md` documents the shipped
 > schema v1 (op names, arg shapes, lifecycle, policy). This file is the
 > design rationale; where they disagree, `agent-api.md` wins.

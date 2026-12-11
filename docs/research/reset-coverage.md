@@ -2,7 +2,7 @@
 
 Research note for the design-review gap "`omg reset` semantics unresolved".
 Companion: `docs/specs/schema-coverage-and-reset-decision.md` §1.2/§2.1/§2.5,
-`docs/specs/rust-cli-config-migration-spec.md` §7, `docs/plan.md` §2,
+`docs/archive/rust-cli-config-migration-spec.md` §7, `docs/plan.md` §2,
 `AGENTS.md` incident log (cmd-8 wedge, 2026-11).
 
 Headline: **`reset_verified` is NOT claimable today.** cmd 17 is

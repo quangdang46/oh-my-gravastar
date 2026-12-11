@@ -1,5 +1,9 @@
 # oh-my-gravastar → Full Custom + Agent-first + Safety-first
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): ../FEATURE-INVENTORY.md + IMPLEMENTATION-ROADMAP.md + README.md — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 Audit & product vision (user-provided, 2026-11-24). This is the strategic
 direction document. Implementation is tracked as beads; protocol facts live
 in `docs/protocol-*.md`, current shipped state in `README.md` checklist.

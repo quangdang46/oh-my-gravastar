@@ -1,9 +1,13 @@
 # Web UI clone plan — GravaStar 1khub configurator
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): ../specs/web-uiux-improvement-spec.md — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 > **Status: historical.** This plan describes the original read-only
 > scaffold phase; the app now performs verified WebHID writes. The
 > current UI direction is
-> [specs/web-uiux-improvement-spec.md](specs/web-uiux-improvement-spec.md)
+> [../specs/web-uiux-improvement-spec.md](../specs/web-uiux-improvement-spec.md)
 > (W0 landed on `agent-config-platform`: goal-based nav, connection
 > state machine, shared confirm surface, EN/VI i18n). Kept for the
 > vendor-JS analysis and style research below.

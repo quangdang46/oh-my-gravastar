@@ -174,8 +174,8 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | `omg kb` | Read and configure Mercury HE keyboards |
 | `omg kb916` | Read and configure supported wired K1/K98 devices |
 | `omg mouse` | Read and configure supported Compx mice |
-| `omg profile` | Export or import supported settings as schema-v1 JSON |
-| `omg config` | Get, validate, diff, verify, plan, and apply desired-state JSON |
+| `omg profile` | Backup/restore snapshot export/import as schema-v1 JSON (not the config language) |
+| `omg config` | Primary config surface: get, validate, diff, verify, plan, and apply desired-state JSON |
 | `omg plan` | Create, validate, apply, and roll back multi-step plans |
 | `omg cli-schema` | Print the JSON schema for a command's arguments and output |
 | `omg device` | Inspect device catalogs, capabilities, and connection status |
@@ -183,10 +183,11 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | `omg man [--output DIR]` | Print or write man pages generated from the CLI, offline |
 | `omg mcp-manifest` | Print the MCP-style tool manifest generated from `cli-schema`, offline |
 
+| `omg runtime` | Start/stop live lighting sessions; `runtime foreground` per-app lighting profiles |
+
 Global stream safety flags: `--flash-limit <units/s>` caps
 whole-board mean-luminance slew on cmd-8 streams (photosensitivity
 guard), and `--reduced-motion` is the conservative preset.
-| `omg runtime` | Start or stop supported live lighting sessions |
 
 ### Device selection
 
@@ -199,6 +200,12 @@ omg probe --device "Gaming Keyboard" --json
 ```
 
 ### Desired-state configuration
+
+`omg config` is the primary configuration surface (decision recorded in
+[docs/README.md](docs/README.md)): declarative desired state with offline
+validation, diff/verify, and plan-hash-approved apply. `omg profile`
+below is the backup/restore snapshot surface, not a second config
+language.
 
 The `config` workflow uses [the shared device-config schema](docs/device-config-schema.md) and `schemas/device-config.schema.json`. It keeps validation separate from hardware access:
 
@@ -242,7 +249,20 @@ omg kb916 light gif anim.gif --yes
 omg kb916 light music --yes
 omg kb916 light effect validate examples/effect-composition.json --json  # offline
 omg kb916 light effect play examples/effect-composition.json --yes
+omg kb916 light script validate examples/effect-script.rhai --json  # offline, sandboxed Rhai
+omg kb916 light script play examples/effect-script.rhai --yes       # hot reload on edit
+omg runtime foreground --config examples/foreground-profiles.json          # plan only
+omg runtime foreground --config examples/foreground-profiles.json --yes    # per-app lighting
 ```
+
+Scriptable effects ([docs/effect-scripts.md](docs/effect-scripts.md)) run in a
+sandboxed Rhai engine — no filesystem/network/process/import/eval/print access,
+hard operation limits, exactly-126-RGB output validated fail-closed; a runtime
+error stops the stream and restores lighting. Foreground profiles
+([docs/foreground-profiles.md](docs/foreground-profiles.md)) match the frontmost
+app's executable exactly (Windows/X11/macOS; Wayland unsupported) with debounced
+switching between compositions/scripts. Both are synthetic-tested only, not
+live-verified on hardware.
 
 Compx mouse examples:
 
@@ -255,7 +275,10 @@ omg mouse set polling 1000 --yes --json
 
 Use each command's `--help` for complete arguments. Image and music lighting streams are long-lived writes. They require `--yes`, restore the previous lighting state on normal exit or Ctrl-C, and must not be force-killed. See the incident guidance in [AGENTS.md](AGENTS.md) before using these paths.
 
-### Profiles
+### Profiles (backup / restore snapshots)
+
+Profiles capture raw readable state for backup and section-wise restore;
+for editing settings declaratively use `omg config` above.
 
 ```sh
 omg profile export backup.json
@@ -402,9 +425,10 @@ npm --prefix web ci
 npm --prefix web run build
 npm --prefix web test
 npm --prefix web run smoke
+python3 scripts/docs-check.py
 ```
 
-The CI workflow is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Protocol behavior should be tested with captured or synthetic packets through mock links, not a live device. Read [docs/plan.md](docs/plan.md) and [AGENTS.md](AGENTS.md) before changing device behavior.
+The CI workflow is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Protocol behavior should be tested with captured or synthetic packets through mock links, not a live device. Read [docs/README.md](docs/README.md) (which doc wins per topic), [docs/plan.md](docs/plan.md) and [AGENTS.md](AGENTS.md) before changing device behavior. Docs edits must pass `python3 scripts/docs-check.py`.
 
 ## Project notes
 

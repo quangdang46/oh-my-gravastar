@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{kb916_session, print_json, Cli, Kb916Light, Kb916LightEffect};
+use crate::{kb916_session, print_json, Cli, Kb916Light, Kb916LightEffect, Kb916LightScript};
 
 // ── JSON schema (docs/lighting-schema.md) ──────────────────────────────
 
@@ -1326,6 +1326,250 @@ fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
     }
 }
 
+// ── Rhai effect scripts (docs/effect-scripts.md) ─────────────────────
+//
+// Offline validate/render never touch a device. `play` reuses the
+// FrameStream snapshot/restore pump in its fallible form: a script
+// runtime error stops the stream (restore still runs) instead of
+// streaming a guessed frame. Synthetic-tested only.
+
+fn read_script_source(file: &str) -> Result<String> {
+    if file == "-" {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| anyhow!("cannot read script from stdin: {e}"))
+    } else {
+        std::fs::read_to_string(file).map_err(|e| anyhow!("cannot read script '{file}': {e}"))
+    }
+}
+
+fn script_kind_name(script: &omg_music::EffectScript) -> &'static str {
+    match script.kind() {
+        omg_music::ScriptKind::Frame => "frame",
+        omg_music::ScriptKind::Key => "key",
+    }
+}
+
+/// Hot-reload state for `light script play`: polls the script file's
+/// (mtime, len) stamp each frame; a changed file is compiled and
+/// sample-validated, and only then swapped in. A broken edit keeps
+/// the last good script, records the error once per edit, and never
+/// interrupts the stream.
+pub(crate) struct ScriptReloader {
+    path: Option<String>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    script: omg_music::EffectScript,
+    pub reloads: u64,
+    pub reload_errors: u64,
+    pub last_reload_error: Option<String>,
+}
+
+impl ScriptReloader {
+    pub(crate) fn new(path: Option<String>, script: omg_music::EffectScript) -> Self {
+        let stamp = path.as_deref().and_then(script_stamp);
+        Self {
+            path,
+            stamp,
+            script,
+            reloads: 0,
+            reload_errors: 0,
+            last_reload_error: None,
+        }
+    }
+
+    /// Check for an edited script file and swap it in if it compiles
+    /// and samples cleanly. Returns true when a swap happened.
+    pub(crate) fn poll(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let Some(stamp) = script_stamp(&path) else {
+            return false; // transient stat failure: keep last good
+        };
+        if Some(stamp) == self.stamp {
+            return false;
+        }
+        // Record the stamp even on failure so one broken edit is
+        // reported once, not once per frame.
+        self.stamp = Some(stamp);
+        let attempt = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow!("cannot read script '{path}': {e}"))
+            .and_then(|src| omg_music::EffectScript::compile(&src));
+        match attempt {
+            Ok(script) => {
+                self.script = script;
+                self.reloads += 1;
+                self.last_reload_error = None;
+                true
+            }
+            Err(e) => {
+                self.reload_errors += 1;
+                self.last_reload_error = Some(format!("{e:#}"));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        t: f64,
+        geometry: &[omg_music::KeyPoint],
+    ) -> Result<Vec<omg_music::Rgb>> {
+        self.poll();
+        self.script.sample(t, geometry)
+    }
+}
+
+fn script_stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+fn cmd_script(cli: &Cli, command: &Kb916LightScript) -> Result<ExitCode> {
+    match command {
+        Kb916LightScript::Validate { file } => {
+            let script = omg_music::EffectScript::compile(&read_script_source(file)?)?;
+            if cli.json {
+                print_json(&json!({
+                    "valid": true,
+                    "kind": script_kind_name(&script),
+                    "leds": khub_light::GIF_FRAME_BYTES / 3,
+                }))?;
+            } else {
+                println!(
+                    "valid: {} script ({} leds)",
+                    script_kind_name(&script),
+                    khub_light::GIF_FRAME_BYTES / 3
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Kb916LightScript::Render { file, at } => {
+            if !at.is_finite() || *at < 0.0 {
+                bail!("--at must be finite and >= 0, got {at}");
+            }
+            let script = omg_music::EffectScript::compile(&read_script_source(file)?)?;
+            let leds = khub_light::GIF_FRAME_BYTES / 3;
+            let geometry = omg_music::grid_geometry(leds);
+            let frame = script.sample(*at, &geometry)?;
+            let colors: Vec<String> = frame.iter().map(|&c| omg_music::rgb_to_hex(c)).collect();
+            if cli.json {
+                print_json(&json!({
+                    "kind": script_kind_name(&script),
+                    "leds": leds,
+                    "at": at,
+                    "colors": colors,
+                }))?;
+            } else {
+                println!(
+                    "{} script at {at}s ({leds} leds):",
+                    script_kind_name(&script)
+                );
+                for (i, c) in colors.iter().enumerate() {
+                    print!("{c}{}", if (i + 1) % 7 == 0 { "\n" } else { " " });
+                }
+                println!();
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Kb916LightScript::Play {
+            file,
+            fps,
+            duration,
+            no_hot_reload,
+            yes,
+        } => {
+            if !yes.yes {
+                bail!("refusing to write without --yes (docs/plan.md §2: writes are opt-in)");
+            }
+            validate_cmd8_fps(*fps)?;
+            validate_duration(*duration)?;
+            // Compile + sample-validate before opening the device, so
+            // a broken script never touches hardware.
+            let script = omg_music::EffectScript::compile(&read_script_source(file)?)?;
+            let kind = script_kind_name(&script);
+            let mut stream = match crate::kb916_music::open_stream(cli)? {
+                crate::kb916_music::StreamOpen::Ready(s) => s,
+                crate::kb916_music::StreamOpen::Exit(code) => return Ok(code),
+            };
+            let geometry = crate::kb916_music::mixer_geometry(stream.keymap().as_deref());
+            script.sample(0.0, &geometry)?;
+            if !cli.json {
+                println!(
+                    "playing {kind} script '{file}' at {fps} fps (Ctrl-C to stop and restore)…"
+                );
+            }
+            let hot_path = if *no_hot_reload || file == "-" {
+                None
+            } else {
+                Some(file.clone())
+            };
+            // Rc<RefCell>: the pump closure runs on this thread and
+            // the Rhai engine inside EffectScript is not Send/Sync.
+            let reloader = std::rc::Rc::new(std::cell::RefCell::new(ScriptReloader::new(
+                hot_path, script,
+            )));
+            let stats = reloader.clone();
+            let outcome = stream.pump_fallible(*fps, *duration, None, move |t, _dt| {
+                let frame = reloader
+                    .borrow_mut()
+                    .sample(t as f64, &geometry)
+                    .map_err(|e| format!("script runtime error: {e:#}"))?;
+                let packed = omg_music::pack_frame(&frame, frame.len(), false);
+                packed
+                    .try_into()
+                    .map_err(|_| "script frame has wrong byte length".to_string())
+            });
+            let (reloads, reload_errors, last_reload_error) = {
+                let g = stats.borrow();
+                (g.reloads, g.reload_errors, g.last_reload_error.clone())
+            };
+            if cli.json {
+                print_json(&json!({
+                    "device": stream.device,
+                    "event": "script_play_done",
+                    "kind": kind,
+                    "frames_sent": outcome.sent,
+                    "frames_suppressed": outcome.suppressed,
+                    "frames_flash_limited": outcome.flash_limited,
+                    "elapsed_s": outcome.elapsed_s,
+                    "stopped_by": outcome.stopped_by,
+                    "stream_error": outcome.stream_error,
+                    "hot_reloads": reloads,
+                    "hot_reload_errors": reload_errors,
+                    "last_hot_reload_error": last_reload_error,
+                    "restore": outcome.restore_steps,
+                    "restored": outcome.restored,
+                }))?;
+            } else {
+                println!(
+                    "played script: {} frames in {:.1}s ({})",
+                    outcome.sent, outcome.elapsed_s, outcome.stopped_by
+                );
+                if reloads > 0 || reload_errors > 0 {
+                    println!(
+                        "hot reloads: {reloads} ok, {reload_errors} rejected (kept last good)"
+                    );
+                }
+                if let Some(e) = &last_reload_error {
+                    println!("last rejected edit: {e}");
+                }
+                for s in &outcome.restore_steps {
+                    if let Some(line) = crate::kb916_music::restore_step_text(s) {
+                        println!("{line}");
+                    }
+                }
+            }
+            if let Some(e) = outcome.stream_error {
+                bail!("script play stream failed: {e}");
+            }
+            if !outcome.restored {
+                bail!("lighting restore failed — check `omg kb916 light get` and re-apply");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 /// Dispatch from `cmd_kb916`.
 pub fn cmd(cli: &Cli, command: &Kb916Light) -> Result<ExitCode> {
     match command {
@@ -1449,6 +1693,7 @@ pub fn cmd(cli: &Cli, command: &Kb916Light) -> Result<ExitCode> {
             yes,
         ),
         Kb916Light::Effect { command } => cmd_effect(cli, command),
+        Kb916Light::Script { command } => cmd_script(cli, command),
         Kb916Light::PixelArt {
             text,
             motion,
@@ -1721,6 +1966,42 @@ mod tests {
     fn committed_lighting_example_parses() {
         let cfg = parse_light_config(include_str!("../../../examples/lighting.json")).unwrap();
         assert_eq!(cfg.mode, Some(15));
+    }
+
+    #[test]
+    fn script_hot_reload_keeps_last_good_then_swaps() {
+        let dir =
+            std::env::temp_dir().join(format!("omg-script-reload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("effect.rhai");
+        let good_red =
+            "fn frame(t, leds) { let f = []; for i in 0..leds { f.push(color(255, 0, 0)); } f }";
+        std::fs::write(&path, good_red).unwrap();
+        let script = omg_music::EffectScript::compile(good_red).unwrap();
+        let mut reloader = ScriptReloader::new(Some(path.to_string_lossy().into_owned()), script);
+        let geom = omg_music::grid_geometry(126);
+        let frame = reloader.sample(0.0, &geom).unwrap();
+        assert_eq!(frame[0].r, 1.0);
+
+        // Broken edit (different length so the stamp changes even on
+        // coarse-mtime filesystems): last good keeps playing, error
+        // recorded exactly once.
+        std::fs::write(&path, "fn frame(t, leds) { this is not rhai at all !!! }").unwrap();
+        let frame = reloader.sample(0.0, &geom).unwrap();
+        assert_eq!(frame[0].r, 1.0, "broken edit must keep last good");
+        assert_eq!(reloader.reload_errors, 1);
+        assert!(reloader.last_reload_error.is_some());
+        reloader.sample(0.0, &geom).unwrap();
+        assert_eq!(reloader.reload_errors, 1, "same edit reported once");
+
+        // Good edit swaps atomically.
+        let good_blue = "fn key(t, i, x, y) { color(0, 0, 255) } // longer source than before, yes";
+        std::fs::write(&path, good_blue).unwrap();
+        let frame = reloader.sample(0.0, &geom).unwrap();
+        assert_eq!(frame[0].b, 1.0);
+        assert_eq!(reloader.reloads, 1);
+        assert!(reloader.last_reload_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

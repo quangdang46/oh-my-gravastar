@@ -257,3 +257,20 @@ export function hasScreen(info: DeviceLike): boolean {
   if ((info.screenSize ?? 0) > 0) return true;
   return info.vendorId === KHUB916_SCREEN_VID && info.productId === KHUB916_SCREEN_PID;
 }
+
+/**
+ * Identity tables duplicated in this module, exported for the shared
+ * Rust<->TS parity fixture test (`web/scripts/test-parity.ts`, issue
+ * #27). Not for app use — prefer {@link detectDevice}.
+ */
+export const DEVICE_MODEL_TABLES = {
+  khub916Wired: KHUB916_WIRED,
+  khub916Wireless: KHUB916_WIRELESS,
+  khub916UsagePageMin: KHUB916_USAGE_PAGE_MIN,
+  heVids: HE_VIDS,
+  hePids: HE_PIDS,
+  heUsagePage: HE_USAGE_PAGE,
+  mouseVid: MOUSE_VID,
+  mousePids: MOUSE_PIDS,
+  mouseUsagePage: MOUSE_USAGE_PAGE,
+} as const;

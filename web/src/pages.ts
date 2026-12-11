@@ -5,7 +5,7 @@
  *   dashboard · lighting · keys · macro · advanced · device
  * (vendor: lightingEffect, basicChangeKeyCode, macroConfiguration,
  *  advancedKey, basicFunctions, deviceOverview, … — see
- *  docs/web-ui-plan.md §2).
+ *  docs/archive/web-ui-plan.md §2).
  */
 
 import { app, subscribe, type KeyEntry } from './state.ts';
@@ -20,6 +20,7 @@ import { renderDiagnostics, destroyDiagnostics } from './diagnostics.ts';
 import { renderPerfPage, destroyPerfPage } from './perf.ts';
 import { renderAssistantPage, destroyAssistantPage } from './assistant.ts';
 import { formatVidPid } from './hid.ts';
+import { t } from './i18n/index.ts';
 import { getCapabilities } from './core/capabilities.ts';
 import { isFeatureAvailable } from './core/feature-registry.ts';
 import type { DeviceLike } from './core/device-model.ts';
@@ -184,7 +185,7 @@ function kv(dl: HTMLElement, key: string, value: string): void {
 
 function comingSoon(title: string, blurb: string, facts: string[] = []): HTMLElement {
   const { card: c, body } = card(title);
-  body.append(el('p', 'coming-soon', 'Coming soon — read-only preview.'));
+  body.append(el('p', 'coming-soon', t('page.comingSoon')));
   body.append(el('p', 'hint', blurb));
   if (facts.length) {
     const ul = el('ul', 'fact-list');
@@ -206,25 +207,21 @@ function renderDevice(root: HTMLElement): void {
   root.replaceChildren();
   if (!app.connected || !app.snapshot) {
     root.append(
-      comingSoon(
-        'Device',
-        'Press the Connect button at the top right to see your keyboard\'s ' +
-          'model, firmware version and battery level.',
-      ),
+      comingSoon(t('nav.device'), t('device.connectHint')),
     );
     return;
   }
   const snap = app.snapshot;
 
-  const infoCard = card('About your keyboard');
+  const infoCard = card(t('device.about'));
   const dl = el('dl', 'kv');
-  kv(dl, 'Model', snap.info.catalogName ?? 'Unknown model');
-  kv(dl, 'Firmware', snap.info.versionHex);
-  kv(dl, 'Battery', `${snap.power.percent}%`);
+  kv(dl, t('dash.model'), snap.info.catalogName ?? t('dash.unknownModel'));
+  kv(dl, t('dash.firmware'), snap.info.versionHex);
+  kv(dl, t('dash.battery'), `${snap.power.percent}%`);
   kv(
     dl,
-    'Screen',
-    snap.info.screen ? `${snap.info.screen[0]}×${snap.info.screen[1]}` : 'None',
+    t('device.screen'),
+    snap.info.screen ? `${snap.info.screen[0]}×${snap.info.screen[1]}` : t('device.none'),
   );
   infoCard.body.append(dl);
   root.append(infoCard.card);
@@ -243,17 +240,17 @@ function renderDevice(root: HTMLElement): void {
     catalogName: snap.info.catalogName,
     screenSize: snap.info.screenSize ?? 0,
   });
-  const more = card('More options');
+  const more = card(t('device.moreOptions'));
   const moreLinks = el('div', 'home-links');
   for (const [path, label, feature] of [
-    ['/config', 'Backup & restore', undefined],
-    ['/customconfig', 'Custom config (JSON)', undefined],
-    ['/basic', 'Keyboard layout info', undefined],
-    ['/diagnostics', 'Diagnostics', undefined],
-    ['/advanced', 'Advanced keys', 'adv-keys'],
-    ['/music', 'Music lighting', 'music-reactive'],
-    ['/assistant', 'AI assistant', undefined],
-    ['/setting', 'Sleep timer', undefined],
+    ['/config', t('device.backupRestore'), undefined],
+    ['/customconfig', t('device.customConfig'), undefined],
+    ['/basic', t('device.layoutInfo'), undefined],
+    ['/diagnostics', t('nav.diagnostics'), undefined],
+    ['/advanced', t('device.advancedKeys'), 'adv-keys'],
+    ['/music', t('device.musicLighting'), 'music-reactive'],
+    ['/assistant', t('device.aiAssistant'), undefined],
+    ['/setting', t('dash.sleepTimer'), undefined],
   ] as const) {
     if (feature && !isFeatureAvailable(caps, feature)) continue;
     const a = el('a', '', label);
@@ -265,41 +262,42 @@ function renderDevice(root: HTMLElement): void {
 
   // Everything below is diagnostic detail — collapsed by default.
   const adv = el('details', 'advanced');
-  adv.append(el('summary', '', 'Technical details'));
+  adv.append(el('summary', '', t('device.techDetails')));
   const body = el('div', 'advanced-body');
 
   const rawCard = el('section', 'card');
   rawCard.style.marginBottom = '0';
-  rawCard.append(el('h2', '', 'Connection details'));
+  rawCard.append(el('h2', '', t('device.connectionDetails')));
   const rawDl = el('dl', 'kv');
-  kv(rawDl, 'Model id', snap.info.catalogModel ?? '—');
+  kv(rawDl, t('device.modelId'), snap.info.catalogModel ?? '—');
   // AGENTS.md §Safety 5: UUID is serial-class — never displayed.
-  kv(rawDl, 'Device ID', '[redacted]');
-  kv(rawDl, 'Stored settings', `${snap.profile.raw.length} bytes`);
+  kv(rawDl, t('device.deviceId'), '[redacted]');
+  kv(rawDl, t('device.storedSettings'), t('device.bytes', { count: String(snap.profile.raw.length) }));
   kv(
     rawDl,
-    'Lighting mode',
+    t('device.lightingMode'),
     snap.profile.lightMode !== null ? `0x${snap.profile.lightMode.toString(16).padStart(4, '0')}` : '—',
   );
   kv(
     rawDl,
-    'Sleep time',
+    t('device.sleepTime'),
     snap.profile.sleepSeconds !== null ? `${snap.profile.sleepSeconds} s` : '—',
   );
-  kv(rawDl, 'Lighting data', `${snap.lightData.length} bytes`);
-  kv(rawDl, 'Macro data', `${snap.macro.length} bytes`);
-  kv(dl, 'Connection', `${formatVidPid(app.connected!.device)} · ${app.connected!.device.productName ?? app.connected!.device.manufacturerName ?? ''}`);
+  kv(rawDl, t('device.lightingData'), t('device.bytes', { count: String(snap.lightData.length) }));
+  kv(rawDl, t('device.macroData'), t('device.bytes', { count: String(snap.macro.length) }));
+  kv(dl, t('device.connection'), `${formatVidPid(app.connected!.device)} · ${app.connected!.device.productName ?? app.connected!.device.manufacturerName ?? ''}`);
   rawCard.append(rawDl);
   body.append(rawCard);
 
   const lightCard = el('section', 'card');
   lightCard.style.marginBottom = '0';
-  lightCard.append(el('h2', '', 'Per-key colours'));
+  lightCard.append(el('h2', '', t('device.perKeyColours')));
   const grid = el('div', 'lightgrid');
   for (const col of snap.colors) {
     const sw = el('div', 'swatch');
     sw.style.background = `rgb(${col.r},${col.g},${col.b})`;
-    sw.title = `Key ${col.index} — rgb(${col.r},${col.g},${col.b})`;
+    sw.title = `${t('device.keyTitle', { index: String(col.index), label: `rgb(${col.r},${col.g},${col.b})` })}`;
+    sw.setAttribute('aria-label', sw.title);
     grid.append(sw);
   }
   lightCard.append(grid);
@@ -307,13 +305,17 @@ function renderDevice(root: HTMLElement): void {
 
   const kmCard = el('section', 'card');
   kmCard.style.marginBottom = '0';
-  kmCard.append(el('h2', '', `Key assignments — key set ${app.layer + 1}`));
-  kmCard.append(el('p', 'hint', 'Every key position, in order.'));
+  kmCard.append(el('h2', '', t('device.keyAssignments', { set: String(app.layer + 1) })));
+  kmCard.append(el('p', 'hint', t('device.everyKey')));
   const kgrid = el('div', 'keygrid');
+  kgrid.setAttribute('role', 'list');
+  kgrid.setAttribute('aria-label', t('device.keyAssignments', { set: String(app.layer + 1) }));
   const entries = snap.keymaps.get(app.layer) ?? [];
   entries.forEach((k: KeyEntry, i: number) => {
     const cell = el('div', 'key');
-    cell.title = `Key ${i} — ${k.label || 'unnamed'}`;
+    cell.setAttribute('role', 'listitem');
+    cell.title = t('device.keyTitle', { index: String(i), label: k.label || t('device.unnamed') });
+    cell.setAttribute('aria-label', cell.title);
     cell.append(el('span', 'key-label', k.label || '·'), el('span', 'key-idx', String(i)));
     kgrid.append(cell);
   });
@@ -322,8 +324,8 @@ function renderDevice(root: HTMLElement): void {
 
   const jsonCard = el('section', 'card');
   jsonCard.style.marginBottom = '0';
-  jsonCard.append(el('h2', '', 'All data as JSON'));
-  jsonCard.append(el('p', 'hint', 'Everything the app can read from the keyboard, as one file — for backups and the omg CLI.'));
+  jsonCard.append(el('h2', '', t('device.allDataJson')));
+  jsonCard.append(el('p', 'hint', t('device.allDataHint')));
   const pre = el('pre', 'sec-log sec-json');
   pre.textContent = snapshotToJson(snap);
   jsonCard.append(pre);
@@ -434,7 +436,10 @@ function updateNav(): void {
   if (!navEl) return;
   const navPage = navIdFor(pageFromHash(location.hash));
   navEl.querySelectorAll<HTMLElement>('.nav-item').forEach((a) => {
-    a.classList.toggle('active', a.dataset.page === navPage);
+    const active = a.dataset.page === navPage;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
 }
 

@@ -6,8 +6,8 @@
 application\
 **Supersedes:** the UI direction in `docs/UIUX-SPEC.md` where it
 conflicts with this document\
-**Related references:** `docs/UIUX-SPEC.md`, `docs/web-ui-plan.md`,
-`docs/vision-full-custom.md`, `docs/SAFETY-SPEC.md`,
+**Related references:** `docs/UIUX-SPEC.md`, `docs/archive/web-ui-plan.md`,
+`docs/archive/vision-full-custom.md`, `docs/SAFETY-SPEC.md`,
 `docs/CAPABILITY-MATRIX.md`
 
 ------------------------------------------------------------------------
@@ -64,10 +64,10 @@ Observed gaps and inconsistencies:
     Simple-first mode system.
 -   `web/src/shell.ts` documents an English-only shell; Vietnamese
     localization is not complete.
--   `docs/web-ui-plan.md` still describes a read-only MVP, while the
+-   `docs/archive/web-ui-plan.md` still describes a read-only MVP, while the
     current README reports browser writes and read-back verification.
     The document is stale.
--   `docs/UIUX-SPEC.md` and `docs/vision-full-custom.md` contain "one
+-   `docs/UIUX-SPEC.md` and `docs/archive/vision-full-custom.md` contain "one
     shared core/one transaction engine" language. For this product
     decision, interpret this as a Web-local engine only; it must not
     imply a Rust backend or shared runtime with CLI.

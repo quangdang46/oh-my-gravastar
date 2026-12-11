@@ -171,6 +171,9 @@ function openDialog<T>(
   modal.setAttribute('aria-modal', 'true');
   overlay.append(modal);
   document.body.append(overlay);
+  // Return focus to the invoking control when the dialog closes.
+  const previouslyFocused =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   let settled = false;
   const handle: DialogHandle<T> = {
@@ -180,6 +183,7 @@ function openDialog<T>(
       settled = true;
       document.removeEventListener('keydown', onKey, true);
       overlay.remove();
+      previouslyFocused?.focus();
       onResult(result);
     },
     cancel: () => handle.close(cancelValue),
@@ -224,10 +228,15 @@ export function confirmDialog(opts: ConfirmDialogOptions): Promise<boolean> {
     openDialog<boolean>(
       false,
       (h) => {
-        h.modal.append(el('h3', 'modal-title', opts.title));
+        const titleEl = el('h3', 'modal-title', opts.title);
+        titleEl.id = 'modal-title';
+        h.modal.setAttribute('aria-labelledby', titleEl.id);
+        h.modal.append(titleEl);
         if (opts.bodyText) {
           const p = el('p', 'modal-body');
+          p.id = 'modal-body';
           p.textContent = opts.bodyText;
+          h.modal.setAttribute('aria-describedby', p.id);
           h.modal.append(p);
         }
         if (opts.details?.length) {
@@ -237,7 +246,7 @@ export function confirmDialog(opts: ConfirmDialogOptions): Promise<boolean> {
         }
         if (opts.impact) renderImpact(h.modal, opts.impact);
         if (opts.preText !== undefined) {
-          h.modal.append(el('p', 'hint', 'Exact settings that will be sent:'));
+          h.modal.append(el('p', 'hint', t('modal.exactSettings')));
           h.modal.append(el('pre', 'json-view mono', opts.preText));
         }
         if (opts.hint) h.modal.append(el('p', 'hint', opts.hint));
@@ -270,8 +279,15 @@ export function promptDialog(opts: PromptDialogOptions): Promise<string | null> 
     openDialog<string | null>(
       null,
       (h) => {
-        h.modal.append(el('h3', 'modal-title', opts.title));
-        if (opts.label) h.modal.append(el('p', 'hint', opts.label));
+        const titleEl = el('h3', 'modal-title', opts.title);
+        titleEl.id = 'modal-title';
+        h.modal.setAttribute('aria-labelledby', titleEl.id);
+        h.modal.append(titleEl);
+        if (opts.label) {
+          const labelEl = el('label', 'hint', opts.label);
+          labelEl.htmlFor = 'modal-input';
+          h.modal.append(labelEl);
+        }
 
         const input = opts.multiline
           ? el('textarea', 'modal-input mono')
@@ -281,11 +297,14 @@ export function promptDialog(opts: PromptDialogOptions): Promise<string | null> 
         } else {
           (input as HTMLInputElement).type = 'text';
         }
+        input.id = 'modal-input';
+        if (!opts.label) input.setAttribute('aria-label', opts.title);
         input.value = opts.defaultValue ?? '';
         if (opts.placeholder) input.placeholder = opts.placeholder;
         h.modal.append(input);
 
         const error = el('p', 'hint warn modal-error');
+        error.setAttribute('role', 'alert');
         error.hidden = true;
         h.modal.append(error);
 

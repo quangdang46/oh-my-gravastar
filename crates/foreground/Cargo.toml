@@ -1,0 +1,34 @@
+[package]
+name = "omg-foreground"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Foreground application detection (Windows, Linux X11, macOS) for per-app profiles"
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Minimal feature set: the pure-Rust connection (x11rb::connect) needs no
+# optional features; in particular we do not enable allow-unsafe-code.
+x11rb = { version = "0.13", default-features = false }
+
+# NOTE: this crate cannot use `lints.workspace = true` because the workspace
+# forbids unsafe code, while the Windows backend must call Win32 FFI
+# (GetForegroundWindow / OpenProcess / QueryFullProcessImageNameW), which is
+# inherently unsafe. Unsafe is therefore allowed here, confined to the
+# cfg(windows) backend in src/lib.rs, and clippy::all is kept at warn to
+# match the workspace policy.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"

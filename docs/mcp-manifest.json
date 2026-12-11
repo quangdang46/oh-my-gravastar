@@ -4311,6 +4311,218 @@
     },
     {
       "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "approval": "read-only: no approval required",
+      "command": "kb916 light script validate",
+      "description": "Compile + sample a Rhai effect script offline (sandbox limits and output shape enforced). No device access",
+      "device": "khub916",
+      "exit_codes": {
+        "0": "ok",
+        "1": "error",
+        "2": "no device",
+        "3": "unsupported"
+      },
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_unknown_model": {
+            "description": "Allow khub916 writes when the device UUID is not in the 16-entry GravaStar catalog mirror (incomplete vs the vendor's ~125 rows; the same VID:PID is shared with sibling-brand boards). Distinct from `--yes`, which approves the change itself. Reads/diagnostics never need this",
+            "type": "boolean"
+          },
+          "device": {
+            "description": "Device selector: HID path, `VID:PID` (hex with `0x` prefix, or bare hex like `f54b`; all-digit values are decimal), or a unique case-insensitive substring of the product/manufacturer string. Auto-picks when exactly one GravaStar device is connected",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "Preview the planned change without sending or writing anything. Applies to device writes (commands that take `--yes`) and local state writes (profile export, plan create/validate, runtime stop, diagnose --output); `profile import`, `plan apply/rollback` and `config apply` keep their own richer native dry-run",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "Rhai script file (`.rhai`), or `-` for stdin",
+            "type": "string"
+          },
+          "flash_limit": {
+            "description": "Photosensitivity guard for cmd-8 LED streams: cap whole-board mean-luminance slew to this many units/second (0.0 black to 1.0 white). Frames that would flash faster are interpolated toward the previous frame. Applies to light stream/gif/music/ effect play and runtime sessions",
+            "type": "number"
+          },
+          "help": {
+            "description": "Print help",
+            "type": "boolean"
+          },
+          "json": {
+            "description": "Emit machine-readable JSON instead of human text",
+            "type": "boolean"
+          },
+          "reduced_motion": {
+            "description": "Conservative flash-limit preset (0.35 mean-luminance units/second) for cmd-8 LED streams. An explicit `--flash-limit` overrides this preset",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "name": "omg_kb916_light_script_validate",
+      "output": {
+        "description": "{valid,kind:frame|key,leds:126} — offline sandboxed Rhai compile+sample, no device",
+        "json": true
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "approval": "read-only: no approval required",
+      "command": "kb916 light script render",
+      "description": "Render one frame offline at `--at` seconds and print the 126 LED colours (hex). Uses fallback grid geometry. No device",
+      "device": "khub916",
+      "exit_codes": {
+        "0": "ok",
+        "1": "error",
+        "2": "no device",
+        "3": "unsupported"
+      },
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_unknown_model": {
+            "description": "Allow khub916 writes when the device UUID is not in the 16-entry GravaStar catalog mirror (incomplete vs the vendor's ~125 rows; the same VID:PID is shared with sibling-brand boards). Distinct from `--yes`, which approves the change itself. Reads/diagnostics never need this",
+            "type": "boolean"
+          },
+          "at": {
+            "description": "Time in seconds (>= 0, finite) (seconds >= 0, finite)",
+            "type": "number"
+          },
+          "device": {
+            "description": "Device selector: HID path, `VID:PID` (hex with `0x` prefix, or bare hex like `f54b`; all-digit values are decimal), or a unique case-insensitive substring of the product/manufacturer string. Auto-picks when exactly one GravaStar device is connected",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "Preview the planned change without sending or writing anything. Applies to device writes (commands that take `--yes`) and local state writes (profile export, plan create/validate, runtime stop, diagnose --output); `profile import`, `plan apply/rollback` and `config apply` keep their own richer native dry-run",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "Rhai script file (`.rhai`), or `-` for stdin",
+            "type": "string"
+          },
+          "flash_limit": {
+            "description": "Photosensitivity guard for cmd-8 LED streams: cap whole-board mean-luminance slew to this many units/second (0.0 black to 1.0 white). Frames that would flash faster are interpolated toward the previous frame. Applies to light stream/gif/music/ effect play and runtime sessions",
+            "type": "number"
+          },
+          "help": {
+            "description": "Print help",
+            "type": "boolean"
+          },
+          "json": {
+            "description": "Emit machine-readable JSON instead of human text",
+            "type": "boolean"
+          },
+          "reduced_motion": {
+            "description": "Conservative flash-limit preset (0.35 mean-luminance units/second) for cmd-8 LED streams. An explicit `--flash-limit` overrides this preset",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "name": "omg_kb916_light_script_render",
+      "output": {
+        "description": "{kind:frame|key,leds:126,at,colors:[#rrggbb]} — offline grid geometry",
+        "json": true
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "approval": "device write: host must obtain explicit user approval, then pass --yes; config apply also requires --approve <plan_hash> from a dry run",
+      "command": "kb916 light script play",
+      "description": "Play a Rhai effect script on the keyboard via cmd-8 frames (snapshot/restore pump; fps hard-capped at 30; global --flash-limit/--reduced-motion and the unknown-model gate apply). The script file is hot-reloaded when it changes: a broken edit keeps the last good script and is reported, a good edit swaps in atomically. A runtime error stops the stream and restores lighting. Requires `--yes`. Synthetic-tested only — not hardware-verified",
+      "device": "khub916",
+      "exit_codes": {
+        "0": "ok",
+        "1": "error",
+        "2": "no device",
+        "3": "unsupported"
+      },
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_unknown_model": {
+            "description": "Allow khub916 writes when the device UUID is not in the 16-entry GravaStar catalog mirror (incomplete vs the vendor's ~125 rows; the same VID:PID is shared with sibling-brand boards). Distinct from `--yes`, which approves the change itself. Reads/diagnostics never need this",
+            "type": "boolean"
+          },
+          "device": {
+            "description": "Device selector: HID path, `VID:PID` (hex with `0x` prefix, or bare hex like `f54b`; all-digit values are decimal), or a unique case-insensitive substring of the product/manufacturer string. Auto-picks when exactly one GravaStar device is connected",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "Preview the planned change without sending or writing anything. Applies to device writes (commands that take `--yes`) and local state writes (profile export, plan create/validate, runtime stop, diagnose --output); `profile import`, `plan apply/rollback` and `config apply` keep their own richer native dry-run",
+            "type": "boolean"
+          },
+          "duration": {
+            "description": "Stop after this many seconds (default: until Ctrl-C)",
+            "type": "number"
+          },
+          "file": {
+            "description": "Rhai script file (`.rhai`); `-` reads stdin (no hot reload)",
+            "type": "string"
+          },
+          "flash_limit": {
+            "description": "Photosensitivity guard for cmd-8 LED streams: cap whole-board mean-luminance slew to this many units/second (0.0 black to 1.0 white). Frames that would flash faster are interpolated toward the previous frame. Applies to light stream/gif/music/ effect play and runtime sessions",
+            "type": "number"
+          },
+          "fps": {
+            "description": "Frames per second, 1-30 (default 10) (1..=30; 30 is the verified cmd-8 ceiling, higher refused)",
+            "type": "number"
+          },
+          "help": {
+            "description": "Print help",
+            "type": "boolean"
+          },
+          "json": {
+            "description": "Emit machine-readable JSON instead of human text",
+            "type": "boolean"
+          },
+          "no_hot_reload": {
+            "description": "Disable hot reload of the script file",
+            "type": "boolean"
+          },
+          "reduced_motion": {
+            "description": "Conservative flash-limit preset (0.35 mean-luminance units/second) for cmd-8 LED streams. An explicit `--flash-limit` overrides this preset",
+            "type": "boolean"
+          },
+          "yes": {
+            "description": "Confirm the write. Without it nothing is sent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "name": "omg_kb916_light_script_play",
+      "output": {
+        "description": "{device,event:script_play_done,kind,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,hot_reloads,hot_reload_errors,last_hot_reload_error,restore,restored} — cmd-8 via snapshot/restore pump, hot reload, requires --yes; script runtime error stops stream and restores",
+        "json": true
+      }
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true,
@@ -6985,7 +7197,7 @@
       },
       "approval": "local state write: no device mutation; host approval recommended",
       "command": "profile export",
-      "description": "Export readable device state to a JSON profile file. `--full` adds the large raw blobs (khub916 per-mode light data and macro region as hex)",
+      "description": "Export readable device state to a JSON backup snapshot file. `--full` adds the large raw blobs (khub916 per-mode light data and macro region as hex). For declarative editing use `omg config get`",
       "device": "all_supported",
       "exit_codes": {
         "0": "ok",
@@ -7053,7 +7265,7 @@
       },
       "approval": "device write: host must obtain explicit user approval, then pass --yes; config apply also requires --approve <plan_hash> from a dry run",
       "command": "profile import",
-      "description": "Import a profile file. `--dry-run` (global flag) prints the planned changes without writing; real writes require `--yes` (same contract as every other write command, docs/plan.md §2)",
+      "description": "Restore a profile snapshot file. `--dry-run` (global flag) prints the planned changes without writing; real writes require `--yes` (same contract as every other write command, docs/plan.md §2)",
       "device": "all_supported",
       "exit_codes": {
         "0": "ok",
@@ -8525,6 +8737,78 @@
       "name": "omg_runtime_stop",
       "output": {
         "description": "{kind:omg.runtime.stop,status:stopping|stopped,pid,session,note}",
+        "json": true
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "approval": "device write: host must obtain explicit user approval, then pass --yes; config apply also requires --approve <plan_hash> from a dry run",
+      "command": "runtime foreground",
+      "description": "Foreground-app lighting profiles (docs/foreground-profiles.md): poll the frontmost app (Windows GetForegroundWindow, Linux X11 _NET_ACTIVE_WINDOW, macOS System Events; Wayland unsupported), exact-exe match against the config, debounced switching between effect compositions / Rhai scripts as cmd-8 frames. Without `--yes` prints the validated plan and sends nothing",
+      "device": "khub916",
+      "exit_codes": {
+        "0": "ok",
+        "1": "error",
+        "2": "no device",
+        "3": "unsupported"
+      },
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_unknown_model": {
+            "description": "Allow khub916 writes when the device UUID is not in the 16-entry GravaStar catalog mirror (incomplete vs the vendor's ~125 rows; the same VID:PID is shared with sibling-brand boards). Distinct from `--yes`, which approves the change itself. Reads/diagnostics never need this",
+            "type": "boolean"
+          },
+          "config": {
+            "description": "Foreground profiles JSON config file (foreground profiles JSON (docs/foreground-profiles.md); composition/script refs resolve relative to the config file)",
+            "type": "string"
+          },
+          "device": {
+            "description": "Device selector: HID path, `VID:PID` (hex with `0x` prefix, or bare hex like `f54b`; all-digit values are decimal), or a unique case-insensitive substring of the product/manufacturer string. Auto-picks when exactly one GravaStar device is connected",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "Preview the planned change without sending or writing anything. Applies to device writes (commands that take `--yes`) and local state writes (profile export, plan create/validate, runtime stop, diagnose --output); `profile import`, `plan apply/rollback` and `config apply` keep their own richer native dry-run",
+            "type": "boolean"
+          },
+          "duration": {
+            "description": "Stop after this many seconds (optional upper bound)",
+            "type": "number"
+          },
+          "flash_limit": {
+            "description": "Photosensitivity guard for cmd-8 LED streams: cap whole-board mean-luminance slew to this many units/second (0.0 black to 1.0 white). Frames that would flash faster are interpolated toward the previous frame. Applies to light stream/gif/music/ effect play and runtime sessions",
+            "type": "number"
+          },
+          "help": {
+            "description": "Print help",
+            "type": "boolean"
+          },
+          "json": {
+            "description": "Emit machine-readable JSON instead of human text",
+            "type": "boolean"
+          },
+          "reduced_motion": {
+            "description": "Conservative flash-limit preset (0.35 mean-luminance units/second) for cmd-8 LED streams. An explicit `--flash-limit` overrides this preset",
+            "type": "boolean"
+          },
+          "yes": {
+            "description": "Confirm the write. Without it nothing is sent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "type": "object"
+      },
+      "name": "omg_runtime_foreground",
+      "output": {
+        "description": "without --yes: {kind:omg.runtime.foreground.plan,started:false,approval_required,platform,poll_ms,hold_ms,fps,default,profiles:[{name,exe,effect}]}; with --yes: {device,event:foreground_done,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,switches:[{profile,exe,at_s}],poll_errors,restore,restored} — exact exe match, debounced, Wayland unsupported exit 3, requires --yes to stream",
         "json": true
       }
     },
