@@ -116,6 +116,47 @@ impl Link for HidLink {
     }
 }
 
+/// Upper bound on stale reports discarded before a transfer. A device
+/// (or a misbehaving driver) that streams input reports forever must not
+/// wedge the caller in the flush loop: past the cap the transfer fails
+/// loudly instead of spinning.
+pub const MAX_STALE_FLUSH_REPORTS: usize = 256;
+/// Wall-clock budget for the stale-input flush, same reasoning.
+pub const STALE_FLUSH_BUDGET: Duration = Duration::from_millis(100);
+
+/// Discard pending input reports, capped by count AND time. Returns how
+/// many were discarded; errors when either cap is exceeded (the queue
+/// never drains — proceeding would mix stale reports into the answer).
+pub fn flush_stale_input(
+    link: &mut dyn Link,
+    max_reports: usize,
+    budget: Duration,
+) -> Result<usize> {
+    let deadline = Instant::now() + budget;
+    let mut flushed = 0usize;
+    loop {
+        if flushed >= max_reports {
+            // One more probe: only fail if the queue is still non-empty.
+            if link.read(Duration::ZERO)?.is_some() {
+                anyhow::bail!(
+                    "stale-input flush exceeded {max_reports} reports — device is flooding input"
+                );
+            }
+            return Ok(flushed);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "stale-input flush exceeded {}ms budget after {flushed} reports",
+                budget.as_millis()
+            );
+        }
+        match link.read(Duration::ZERO)? {
+            Some(_) => flushed += 1,
+            None => return Ok(flushed),
+        }
+    }
+}
+
 /// Sends one report and waits for an input report that `accept` recognises as
 /// the answer. Stale reports that arrived earlier are discarded first.
 pub fn transfer(
@@ -125,7 +166,7 @@ pub fn transfer(
     timeout: Duration,
     accept: impl Fn(&[u8]) -> bool,
 ) -> Result<Option<Vec<u8>>> {
-    while link.read(Duration::ZERO)?.is_some() {}
+    flush_stale_input(link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET)?;
     link.write(report_id, payload)?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -157,7 +198,7 @@ pub fn transfer_exact(
     count: usize,
     timeout: Duration,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    while link.read(Duration::ZERO)?.is_some() {}
+    flush_stale_input(link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET)?;
     link.write(report_id, payload)?;
     let deadline = Instant::now() + timeout;
     let mut reports = Vec::with_capacity(count);
@@ -186,3 +227,52 @@ impl std::fmt::Display for NoAnswer {
 }
 
 impl std::error::Error for NoAnswer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FloodLink {
+        remaining: usize,
+    }
+    impl Link for FloodLink {
+        fn write(&mut self, _: u8, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, _: Duration) -> Result<Option<Vec<u8>>> {
+            if self.remaining == 0 {
+                Ok(None)
+            } else {
+                self.remaining -= 1;
+                Ok(Some(vec![0xAA]))
+            }
+        }
+    }
+
+    #[test]
+    fn flush_drains_finite_queue() {
+        let mut link = FloodLink { remaining: 3 };
+        assert_eq!(
+            flush_stale_input(&mut link, 256, Duration::from_secs(1)).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn flush_caps_flooding_device_by_count() {
+        let mut link = FloodLink {
+            remaining: usize::MAX,
+        };
+        let err = flush_stale_input(&mut link, 16, Duration::from_secs(60)).unwrap_err();
+        assert!(err.to_string().contains("flooding"), "{err}");
+    }
+
+    #[test]
+    fn flush_caps_by_time_budget() {
+        let mut link = FloodLink {
+            remaining: usize::MAX,
+        };
+        let err = flush_stale_input(&mut link, usize::MAX, Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+    }
+}

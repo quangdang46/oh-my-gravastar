@@ -52,7 +52,7 @@ import { buildLightDataPacket, CUSTOM_LIGHT_SLOTS, type Rgb } from './proto/ligh
 import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
 import { parseMacroRegion as parseMacroEntries } from './proto/macro916.ts';
 import { LIGHT_DATA_BYTES, PROFILE_BYTES } from './proto/khub916.ts';
-import { GIF_FRAME_BYTES, gifFramePacket } from './proto/music.ts';
+import { GIF_FRAME_BYTES, GIF_FRAME_PERIOD_MS, gifFramePacket } from './proto/music.ts';
 
 // ── Device identity tables (spec §1, `Ts` table) ───────────────────────
 
@@ -182,6 +182,8 @@ export class Khub916Session {
    * unaffected.
    */
   writesBlocked = false;
+  /** performance.now() of the last cmd-8 frame send (pacing floor). */
+  private lastGifFrameAt = 0;
 
   private readonly device: HIDDevice;
   private readonly reportId: number;
@@ -520,7 +522,7 @@ export class Khub916Session {
    * (`proto/music.ts::gifFramePacket`, port of `gif_frame_packet`).
    *
    * Fire-and-forget like every write, but with **no settle delay** —
-   * streaming needs the vendor's ~30 ms cadence, which the caller paces
+   * streaming is paced to >=34 ms start-to-start (<=30 fps) in this layer
    * (port of `Khub916::write_gif_frame`). A transport error poisons the
    * session just like `configWrite`.
    */
@@ -540,7 +542,19 @@ export class Khub916Session {
     if (this.poisoned) {
       throw new Error(`the keyboard connection was interrupted (${this.poisonReason || 'transfer error'}) — reconnect and try again`);
     }
+    // Pacing floor enforced here, not just by callers: start-to-start
+    // >= GIF_FRAME_PERIOD_MS (34 ms, <=30 fps verified ceiling) even
+    // after a slow write — never burst to catch up.
+    if (this.lastGifFrameAt > 0) {
+      // Loop: timers may fire early relative to performance.now().
+      let waitMs = this.lastGifFrameAt + GIF_FRAME_PERIOD_MS - performance.now();
+      while (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+        waitMs = this.lastGifFrameAt + GIF_FRAME_PERIOD_MS - performance.now();
+      }
+    }
     const pkt = gifFramePacket(frame);
+    this.lastGifFrameAt = performance.now();
     try {
       await this.device.sendFeatureReport(this.reportId, pkt);
     } catch (e) {

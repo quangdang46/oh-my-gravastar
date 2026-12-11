@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use omg_hid::devices::KHUB916_WIRELESS;
-use omg_hid::Link;
+use omg_hid::{flush_stale_input, Link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET};
 use serde::Serialize;
 
 use crate::{
@@ -177,6 +177,28 @@ fn report_payload(report: &[u8]) -> &[u8] {
     }
 }
 
+/// Validate one non-keepalive input report: exact 19-byte envelope and
+/// the additive checksum at byte 18 over bytes 0..18 (report id included,
+/// same formula as output packets). Byte 0's role (sequence vs report-id
+/// echo) is unconfirmed, so it is only checked for consistency across a
+/// reassembly, never against a guessed command value.
+fn validate_input_report(report: &[u8], report_id: u8) -> Result<()> {
+    if report.len() != WIRELESS_REPORT_BYTES {
+        bail!(
+            "916_wireLess: input report is {} bytes (want exactly {WIRELESS_REPORT_BYTES})",
+            report.len()
+        );
+    }
+    let want = checksum(report_id, &report[..WIRELESS_REPORT_BYTES - 1]);
+    if report[WIRELESS_REPORT_BYTES - 1] != want {
+        bail!(
+            "916_wireLess: input report checksum mismatch (got 0x{:02X}, want 0x{want:02X})",
+            report[WIRELESS_REPORT_BYTES - 1]
+        );
+    }
+    Ok(())
+}
+
 // ── Session ──────────────────────────────────────────────────────────────
 
 /// One open `916_wireLess` session over a dongle interface. Input-report
@@ -261,6 +283,7 @@ impl Khub916Wireless {
                         self.last_status = Some(status);
                         continue;
                     }
+                    validate_input_report(&report, self.report_id)?;
                     return Ok(Some(report));
                 }
                 Ok(None) => return Ok(None),
@@ -286,16 +309,17 @@ impl Khub916Wireless {
     /// Discard pending input reports (the JS clears `incomingPackets` on
     /// every `sendCommand`). Link errors poison the session.
     fn flush_input(&mut self) -> Result<()> {
-        loop {
-            match self.link.read(Duration::ZERO) {
-                Ok(Some(_)) => continue,
-                Ok(None) => return Ok(()),
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(anyhow!("916_wireLess input flush failed: {e:#}"));
-                }
-            }
-        }
+        // Capped by count + time: a flooding dongle must not wedge us.
+        flush_stale_input(
+            self.link.as_mut(),
+            MAX_STALE_FLUSH_REPORTS,
+            STALE_FLUSH_BUDGET,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            self.poisoned = true;
+            anyhow!("916_wireLess input flush failed: {e:#}")
+        })
     }
 
     /// Send one packet and return the first non-keepalive response report.
@@ -331,18 +355,28 @@ impl Khub916Wireless {
     /// `slice(4, len-1)` payloads.
     fn read_profile(&mut self, expected: Option<usize>) -> Result<Vec<u8>> {
         let first = self.wait_data_packet(PACKET_WAIT)?;
-        if first.len() < 3 {
-            bail!("916_wireLess: first data packet has a format error");
-        }
         let total = first[1] as usize;
-        if total == 0 {
-            bail!("916_wireLess: invalid total packets: 0");
+        // Payloads are at most 512 B => at most 37 chunks. A larger total
+        // is a corrupt/stale packet, not a bigger table.
+        const MAX_TOTAL: usize = (KEYMAP_ENTRIES * 4).div_ceil(CHUNK_DATA_BYTES);
+        if total == 0 || total > MAX_TOTAL {
+            bail!("916_wireLess: invalid total packets: {total} (want 1..={MAX_TOTAL})");
         }
+        if let Some(want) = expected {
+            let need = want.div_ceil(CHUNK_DATA_BYTES);
+            if total < need {
+                bail!(
+                    "916_wireLess: total {total} packets cannot carry {want} expected bytes (need {need})"
+                );
+            }
+        }
+        let seq = first[0];
         let mut packets: HashMap<u8, Vec<u8>> = HashMap::new();
         let idx = first[2];
-        if (idx as usize) < total {
-            packets.insert(idx, first);
+        if (idx as usize) >= total {
+            bail!("916_wireLess: packet index {idx} out of range for total {total}");
         }
+        packets.insert(idx, first);
 
         // Contiguous-prefix assembly, exactly like the JS
         // `assembleContiguousPackets` + `o()` early-return: walk indices
@@ -388,9 +422,31 @@ impl Khub916Wireless {
             // A per-packet timeout is a command failure in the JS
             // (`waitDataPacket` throws); it is retried by `with_retries`.
             let pkt = self.wait_data_packet(per_packet)?;
-            if pkt.len() >= 3 {
-                let idx = pkt[2];
-                if (idx as usize) < total && !packets.contains_key(&idx) {
+            if pkt[0] != seq {
+                bail!(
+                    "916_wireLess: packet sequence byte changed mid-reassembly (0x{seq:02X} -> 0x{:02X}); stale or interleaved response",
+                    pkt[0]
+                );
+            }
+            if pkt[1] as usize != total {
+                bail!(
+                    "916_wireLess: packet total changed mid-reassembly ({total} -> {})",
+                    pkt[1]
+                );
+            }
+            let idx = pkt[2];
+            if (idx as usize) >= total {
+                bail!("916_wireLess: packet index {idx} out of range for total {total}");
+            }
+            match packets.get(&idx) {
+                // Identical retransmit is harmless; a conflicting duplicate
+                // means two different tables are interleaved — abort rather
+                // than assemble a chimera.
+                Some(prev) if *prev != pkt => {
+                    bail!("916_wireLess: conflicting duplicate packet index {idx}");
+                }
+                Some(_) => {}
+                None => {
                     packets.insert(idx, pkt);
                 }
             }
@@ -459,6 +515,9 @@ impl Khub916Wireless {
     /// Keymap u32 values for one layer/system (cmd 65). Query header:
     /// `[65, 0, system<<7, layer<<4, 0,0,0]`. Response = big-endian u32s.
     pub fn key_values(&mut self, layer: u8, system: u8) -> Result<Vec<u32>> {
+        if layer > 15 || system > 1 {
+            bail!("916_wireLess keymap: layer must be 0..=15, system 0..=1 (got {layer}/{system})");
+        }
         let header = [
             WL_CMD_KEYMAP_READ,
             0,
@@ -468,7 +527,7 @@ impl Khub916Wireless {
             0,
             0,
         ];
-        let payload = self.transact_profile(header, None)?;
+        let payload = self.transact_profile(header, Some(KEYMAP_ENTRIES * 4))?;
         if payload.len() % 4 != 0 {
             bail!(
                 "916_wireLess keymap: payload {} bytes not a multiple of 4",
@@ -521,13 +580,19 @@ impl Khub916Wireless {
 
     /// Profile/config blob (cmd 68): raw reassembled bytes (~128 B).
     pub fn profile(&mut self) -> Result<Profile> {
-        let raw = self.transact_profile([WL_CMD_PROFILE_READ, 0, 0, 0, 0, 0, 0], None)?;
+        let raw = self.transact_profile(
+            [WL_CMD_PROFILE_READ, 0, 0, 0, 0, 0, 0],
+            Some(crate::PROFILE_BLOB_BYTES),
+        )?;
         Ok(Profile { raw })
     }
 
     /// Per-mode light colour/effect blob (cmd 73): raw bytes (~480 B).
     pub fn light_color_data(&mut self) -> Result<Vec<u8>> {
-        self.transact_profile([WL_CMD_LIGHT_DATA_READ, 0, 0, 0, 0, 0, 0], None)
+        self.transact_profile(
+            [WL_CMD_LIGHT_DATA_READ, 0, 0, 0, 0, 0, 0],
+            Some(crate::light::LIGHT_DATA_BYTES),
+        )
     }
 
     /// Power/battery (cmd 74, sub-command 1): single-report reply,
@@ -601,6 +666,9 @@ impl Khub916Wireless {
     ///
     /// Verify: cmd 65 read-back must equal `values` exactly.
     pub fn write_keymap(&mut self, layer: u8, system: u8, values: &[u32]) -> Result<WriteOutcome> {
+        if layer > 15 || system > 1 {
+            bail!("916_wireLess keymap: layer must be 0..=15, system 0..=1 (got {layer}/{system})");
+        }
         if values.len() > KEYMAP_ENTRIES {
             bail!(
                 "916_wireLess keymap write needs at most {KEYMAP_ENTRIES} values, got {}",
@@ -646,7 +714,7 @@ impl Khub916Wireless {
                 s.send(&pkt)?;
             }
             let back = s.key_values(layer, system)?;
-            if back.len() != values.len() || back.iter().zip(values).any(|(a, b)| a != b) {
+            if !keymap_readback_matches(values, &back) {
                 bail!("916_wireLess keymap write not verified: read-back differs");
             }
             Ok(WriteOutcome {
@@ -672,7 +740,14 @@ impl Khub916Wireless {
         system: u8,
         values: &[u32],
     ) -> Result<WriteOutcome> {
-        let _ = (layer, system); // the zt sendKeyConfiguration header carries no layer/system
+        // The zt sendKeyConfiguration header carries no layer/system:
+        // silently ignoring a non-zero request would write layer 0 while
+        // the caller believes it wrote another layer. Refuse instead.
+        if layer != 0 || system != 0 {
+            bail!(
+                "916_wireLess key configuration write only supports layer 0/system 0 (got {layer}/{system}); use write_keymap for other layers"
+            );
+        }
         if values.is_empty() || values.len() > KEYMAP_ENTRIES {
             bail!(
                 "916_wireLess key configuration write needs 1..={KEYMAP_ENTRIES} values, got {}",
@@ -691,7 +766,7 @@ impl Khub916Wireless {
                 body[5] = 0xA5;
             })?;
             let back = s.key_values(0, 0)?;
-            if back.len() != values.len() || back.iter().zip(values).any(|(a, b)| a != b) {
+            if !keymap_readback_matches(values, &back) {
                 bail!("916_wireLess key configuration write not verified: read-back differs");
             }
             Ok(WriteOutcome {
@@ -790,6 +865,16 @@ impl Khub916Wireless {
     /// ([`crate::light::light_data_readback_matches`]; zero chunk padding
     /// past the blob is the only tolerated tail).
     pub fn write_light_color_data(&mut self, data: &[u8]) -> Result<WriteOutcome> {
+        // The 5A A5 marker overwrites payload bytes 506..508 of the
+        // 512-byte padded field; data reaching that far would be
+        // silently corrupted. The exact-length gate below (483) already
+        // implies this, but keep the marker bound explicit.
+        if data.len() > 506 {
+            bail!(
+                "916_wireLess light data {} bytes would be overwritten by the 5A A5 marker at 506",
+                data.len()
+            );
+        }
         crate::light::validate_light_data_base(data)?;
         let mut payload = vec![0u8; KEYMAP_ENTRIES * 4];
         payload[..data.len()].copy_from_slice(data);
@@ -834,6 +919,29 @@ impl Khub916Wireless {
     }
 }
 
+/// Read-back is the full 126-slot table; `values` may be a prefix.
+/// Matches iff the prefix equals and every trailing slot is zero (the
+/// zero padding that was written).
+fn keymap_readback_matches(values: &[u32], back: &[u32]) -> bool {
+    if back.len() != KEYMAP_ENTRIES || values.len() > KEYMAP_ENTRIES {
+        return false;
+    }
+    // The 5A A5 marker lands at payload bytes 504/505 = slot 126's low
+    // half on read-back; mask it rather than demanding an exact match
+    // the transport cannot provide.
+    let norm = |i: usize, v: u32| {
+        if i == 126 {
+            v & 0xFFFF_0000
+        } else {
+            v
+        }
+    };
+    (0..KEYMAP_ENTRIES).all(|i| {
+        let want = values.get(i).copied().unwrap_or(0);
+        norm(i, back[i]) == norm(i, want)
+    })
+}
+
 /// Probe the output-report id. The JS takes `outputReports[0].reportId`
 /// from the descriptor, which hidapi does not expose; this tries the known
 /// candidates with the read-only device-info query (cmd 5). Code-verified
@@ -846,7 +954,7 @@ pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
         let pkt = output_packet(id, &body)?;
         // Flush stale input, send, wait briefly for a 19-byte reply whose
         // payload parses as uuid+version+screen.
-        while link.read(Duration::ZERO)?.is_some() {}
+        flush_stale_input(link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET)?;
         if let Err(e) = link.write(id, &pkt) {
             last_err = anyhow!("report id {id}: write failed: {e:#}");
             continue;
@@ -862,10 +970,16 @@ pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
                     if is_keepalive(&report) {
                         continue;
                     }
-                    if report.len() >= WIRELESS_REPORT_BYTES {
+                    // Only a well-formed, checksum-valid 19-byte reply
+                    // proves this report id; anything else could be a
+                    // stale/trap collection answering garbage.
+                    if validate_input_report(&report, id).is_ok() {
                         return Ok(id);
                     }
-                    last_err = anyhow!("report id {id}: short/odd reply ({} bytes)", report.len());
+                    last_err = anyhow!(
+                        "report id {id}: reply failed length/checksum validation ({} bytes)",
+                        report.len()
+                    );
                     break;
                 }
                 Ok(None) => break,
@@ -946,6 +1060,10 @@ mod tests {
 
     /// Build a 19-byte input report `[seq,total,index,flags,14 payload,cs]`.
     fn report(total: u8, index: u8, payload14: &[u8]) -> Vec<u8> {
+        report_id(total, index, payload14, 4)
+    }
+
+    fn report_id(total: u8, index: u8, payload14: &[u8], id: u8) -> Vec<u8> {
         assert!(payload14.len() <= 14);
         let mut r = vec![0u8; WIRELESS_REPORT_BYTES];
         r[0] = 0x55; // sequence byte (role unconfirmed)
@@ -953,22 +1071,16 @@ mod tests {
         r[2] = index;
         r[3] = 0;
         r[4..4 + payload14.len()].copy_from_slice(payload14);
-        r
-    }
-
-    /// Exact-length input report carrying an arbitrary payload (the device
-    /// report size is fixed at 19, but the parser accepts any length ≥6 —
-    /// useful for payloads that are not a multiple of 14).
-    fn report_exact(total: u8, index: u8, payload: &[u8]) -> Vec<u8> {
-        let mut r = vec![0u8; 5 + payload.len()];
-        r[1] = total;
-        r[2] = index;
-        r[4..4 + payload.len()].copy_from_slice(payload);
+        r[18] = checksum(id, &r[..18]);
         r
     }
 
     /// Split `payload` into 14-byte chunks and build out-of-order reports.
     fn response_reports(payload: &[u8], order: &[usize]) -> Vec<Vec<u8>> {
+        response_reports_id(payload, order, 4)
+    }
+
+    fn response_reports_id(payload: &[u8], order: &[usize], id: u8) -> Vec<Vec<u8>> {
         let total = payload.len().div_ceil(14);
         assert!(total <= 255);
         order
@@ -978,7 +1090,7 @@ mod tests {
                 let end = (start + 14).min(payload.len());
                 let mut p = [0u8; 14];
                 p[..end - start].copy_from_slice(&payload[start..end]);
-                report(total as u8, i as u8, &p)
+                report_id(total as u8, i as u8, &p, id)
             })
             .collect()
     }
@@ -1043,6 +1155,7 @@ mod tests {
         r[10] = 0x01;
         r[11] = 0x00;
         r[12] = 0x02; // screen code 2 = 160x80
+        r[18] = checksum(6, &r[..18]);
         let (link, state) = MockLink::new(vec![r]);
         let mut kb = Khub916Wireless::new(Box::new(link), 6);
         let info = kb.device_info().unwrap();
@@ -1068,6 +1181,7 @@ mod tests {
         r[1] = 1;
         r[4] = 100;
         r[5] = 0x11;
+        r[18] = checksum(4, &r[..18]);
         let (link, state) = MockLink::new(vec![r]);
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         let p = kb.power().unwrap();
@@ -1084,23 +1198,23 @@ mod tests {
         // 8 payload bytes → 1 packet? No: reassembly counts reports, each
         // contributing up to 14 payload bytes; 8 bytes fit in one report.
         // Use total=1, index 0, 8 payload bytes + pad.
-        let payload: Vec<u8> = [0x00000029u32, 0x00000035]
-            .iter()
-            .flat_map(|v| v.to_be_bytes())
-            .collect();
-        // Exact-length report: 8 payload bytes (14-byte granularity would
-        // break the u32 alignment check in key_values).
-        let (link, state) = MockLink::new(vec![report_exact(1, 0, &payload)]);
+        let mut payload = vec![0u8; KEYMAP_ENTRIES * 4];
+        payload[..4].copy_from_slice(&0x00000029u32.to_be_bytes());
+        payload[4..8].copy_from_slice(&0x00000035u32.to_be_bytes());
+        let order: Vec<usize> = (0..37).collect();
+        let (link, state) = MockLink::new(response_reports(&payload, &order));
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         let keys = kb.key_values(0, 0).unwrap();
-        assert_eq!(keys, vec![0x00000029, 0x00000035]);
+        assert_eq!(keys.len(), KEYMAP_ENTRIES);
+        assert_eq!(&keys[..2], &[0x00000029, 0x00000035]);
+        assert!(keys[2..].iter().all(|&v| v == 0));
         // Query header [65,0,sys<<7,layer<<4,0,0,0].
         let st = state.lock().unwrap();
         let (_, pkt) = &st.sent[0];
         assert_eq!(&pkt[..7], &[65, 0, 0, 0, 0, 0, 0]);
         // system=1, layer=2 → [65,0,0x80,0x20,0,0,0]
         drop(st);
-        let payload2 = vec![report_exact(1, 0, &payload)];
+        let payload2 = response_reports(&payload, &order);
         let (link2, state2) = MockLink::new(payload2);
         let mut kb2 = Khub916Wireless::new(Box::new(link2), 4);
         kb2.key_values(2, 1).unwrap();
@@ -1130,12 +1244,14 @@ mod tests {
         ka[..5].copy_from_slice(&[0x0A, 1, 0, 4, 2]);
         ka[5] = 1;
         ka[6] = 0x01;
-        let payload = [0x11u8; 14];
-        let incoming = vec![ka, report(1, 0, &payload)];
+        let payload = [0x11u8; 128];
+        let order: Vec<usize> = (0..10).collect();
+        let mut incoming = vec![ka];
+        incoming.extend(response_reports(&payload, &order));
         let (link, _state) = MockLink::new(incoming);
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         let p = kb.profile().unwrap();
-        assert_eq!(p.raw, vec![0x11u8; 14]);
+        assert_eq!(p.raw, vec![0x11u8; 128]);
         let st = kb.last_status().unwrap();
         assert!(st.online);
         assert!(st.full);
@@ -1148,7 +1264,8 @@ mod tests {
         let mut profile = [0x55u8; 128];
         profile[126] = 0x5A;
         profile[127] = 0xA5;
-        let (link, state) = MockLink::new(vec![report_exact(1, 0, &profile)]);
+        let order: Vec<usize> = (0..10).collect();
+        let (link, state) = MockLink::new(response_reports_id(&profile, &order, 7));
         let mut kb = Khub916Wireless::new(Box::new(link), 7);
         let out = kb.write_profile(&profile).unwrap();
         assert!(out.verified);
@@ -1178,11 +1295,12 @@ mod tests {
         // data[0..2] = 5A A5, byte2 = (system<<7)|(idx&0x7F).
         let values = [0x00000029u32, 0x00000035, 0x0000002B];
         // Read-back returns the same 3 u32s as one exact 12-byte report.
-        let mut pay = Vec::new();
-        for v in values {
-            pay.extend_from_slice(&v.to_be_bytes());
+        let mut pay = vec![0u8; KEYMAP_ENTRIES * 4];
+        for (i, v) in values.iter().enumerate() {
+            pay[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
         }
-        let (link, state) = MockLink::new(vec![report_exact(1, 0, &pay)]);
+        let order: Vec<usize> = (0..37).collect();
+        let (link, state) = MockLink::new(response_reports(&pay, &order));
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         let out = kb.write_keymap(1, 1, &values).unwrap();
         assert!(out.verified);
@@ -1288,6 +1406,91 @@ mod tests {
     }
 
     #[test]
+    fn input_report_validation() {
+        let good = report(1, 0, &[1u8; 14]);
+        assert!(validate_input_report(&good, 4).is_ok());
+        // Wrong report id => checksum mismatch.
+        assert!(validate_input_report(&good, 5).is_err());
+        // Short / padded.
+        assert!(validate_input_report(&good[..18], 4).is_err());
+        let mut padded = good.clone();
+        padded.push(0);
+        assert!(validate_input_report(&padded, 4).is_err());
+        // Corrupt payload byte.
+        let mut bad = good.clone();
+        bad[4] ^= 1;
+        assert!(validate_input_report(&bad, 4).is_err());
+    }
+
+    #[test]
+    fn reassembly_rejects_inconsistent_packets() {
+        let payload = [0x22u8; 128];
+        let order: Vec<usize> = (0..10).collect();
+        // Total changes mid-stream.
+        let mut incoming = response_reports(&payload, &order);
+        incoming[3][1] = 9;
+        incoming[3][18] = checksum(4, &incoming[3][..18]);
+        let (link, _) = MockLink::new(incoming);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        assert!(kb.profile().is_err());
+        // Conflicting duplicate index.
+        let mut incoming = response_reports(&payload, &order);
+        let mut dup = incoming[0].clone();
+        dup[4] ^= 0xFF;
+        dup[18] = checksum(4, &dup[..18]);
+        incoming.insert(1, dup);
+        let (link, _) = MockLink::new(incoming);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        assert!(kb.profile().is_err());
+        // Identical duplicate is tolerated.
+        let mut incoming = response_reports(&payload, &order);
+        let dup = incoming[0].clone();
+        incoming.insert(1, dup);
+        let (link, _) = MockLink::new(incoming);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        assert_eq!(kb.profile().unwrap().raw, payload.to_vec());
+        // Index out of range / absurd total / sequence change.
+        for mutate in [
+            |r: &mut Vec<u8>| r[2] = 10,
+            |r: &mut Vec<u8>| r[1] = 200,
+            |r: &mut Vec<u8>| r[0] = 0x56,
+        ] {
+            let mut incoming = response_reports(&payload, &order);
+            mutate(&mut incoming[2]);
+            incoming[2][18] = checksum(4, &incoming[2][..18]);
+            // For total=200 the first packet must carry it too.
+            if incoming[2][1] == 200 {
+                incoming[0][1] = 200;
+                incoming[0][18] = checksum(4, &incoming[0][..18]);
+            }
+            let (link, _) = MockLink::new(incoming);
+            let mut kb = Khub916Wireless::new(Box::new(link), 4);
+            assert!(kb.profile().is_err());
+        }
+        // Bad checksum packet is rejected, not assembled.
+        let mut incoming = response_reports(&payload, &order);
+        incoming[0][4] ^= 1;
+        let (link, _) = MockLink::new(incoming);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        assert!(kb.profile().is_err());
+    }
+
+    #[test]
+    fn key_configuration_rejects_nonzero_layer_system() {
+        let (link, state) = MockLink::new(vec![]);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        assert!(kb.write_key_configuration(1, 0, &[0x29]).is_err());
+        assert!(kb.write_key_configuration(0, 1, &[0x29]).is_err());
+        assert!(kb.key_values(16, 0).is_err());
+        assert!(kb.key_values(0, 2).is_err());
+        assert!(kb.write_keymap(16, 0, &[0x29]).is_err());
+        assert!(
+            state.lock().unwrap().sent.is_empty(),
+            "rejected before any packet"
+        );
+    }
+
+    #[test]
     fn serde_wireless_status() {
         let st = WirelessStatus {
             online: true,
@@ -1298,5 +1501,15 @@ mod tests {
         let j = serde_json::to_value(st).unwrap();
         assert_eq!(j["online"], true);
         assert_eq!(j["battery_remaining"], 1);
+    }
+
+    #[test]
+    fn keymap_readback_marker_masked() {
+        let mut back = vec![0u32; KEYMAP_ENTRIES];
+        back[0] = 0x29;
+        back[126] = 0x0000_5AA5; // marker in slot 126 low half
+        assert!(keymap_readback_matches(&[0x29], &back));
+        back[1] = 1;
+        assert!(!keymap_readback_matches(&[0x29], &back));
     }
 }

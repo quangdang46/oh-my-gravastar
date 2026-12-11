@@ -179,6 +179,39 @@ fn u64_at(v: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("missing or non-integer field '{key}'"))
 }
 
+/// Narrow a JSON integer field with `try_into` — never `as`, which wraps
+/// silently (brightness 265 -> 9) and then passes post-cast validation,
+/// so the wrapped write even read-back "verifies" against the wrapped
+/// want. The error names the field and the offending value.
+pub(crate) fn num_at<T>(v: &Value, key: &str) -> Result<T>
+where
+    T: TryFrom<u64>,
+{
+    let n = u64_at(v, key)?;
+    T::try_from(n).map_err(|_| anyhow!("field '{key}' value {n} out of range"))
+}
+
+pub(crate) fn u8_at(v: &Value, key: &str) -> Result<u8> {
+    num_at(v, key)
+}
+pub(crate) fn u16_at(v: &Value, key: &str) -> Result<u16> {
+    num_at(v, key)
+}
+pub(crate) fn u32_at(v: &Value, key: &str) -> Result<u32> {
+    num_at(v, key)
+}
+pub(crate) fn usize_at(v: &Value, key: &str) -> Result<usize> {
+    num_at(v, key)
+}
+
+/// Narrow an already-extracted JSON integer (array entries, bare values).
+pub(crate) fn narrow<T>(n: u64, what: &str) -> Result<T>
+where
+    T: TryFrom<u64>,
+{
+    T::try_from(n).map_err(|_| anyhow!("{what} value {n} out of range"))
+}
+
 fn f64_at(v: &Value, key: &str) -> Result<f64> {
     v.get(key)
         .and_then(Value::as_f64)
@@ -570,10 +603,12 @@ pub fn mouse_config_from_json(v: &Value) -> Result<pm::MouseConfig> {
     let u32s = |key: &str| -> Result<Vec<u32>> {
         arr_at(c, key)?
             .iter()
-            .map(|x| {
-                x.as_u64()
-                    .map(|n| n as u32)
-                    .ok_or_else(|| anyhow!("mouse config: '{key}' entries must be integers"))
+            .enumerate()
+            .map(|(i, x)| {
+                let n = x
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("mouse config: '{key}[{i}]' must be an integer"))?;
+                narrow(n, &format!("mouse config: '{key}[{i}]'"))
             })
             .collect()
     };
@@ -583,10 +618,10 @@ pub fn mouse_config_from_json(v: &Value) -> Result<pm::MouseConfig> {
             .enumerate()
             .map(|(i, x)| {
                 let get = |k: &str| -> Result<u8> {
-                    x.get(k)
-                        .and_then(Value::as_u64)
-                        .map(|n| n as u8)
-                        .ok_or_else(|| anyhow!("mouse config: '{key}[{i}].{k}' missing"))
+                    match x.get(k).and_then(Value::as_u64) {
+                        Some(n) => narrow(n, &format!("mouse config: '{key}[{i}].{k}'")),
+                        None => Err(anyhow!("mouse config: '{key}[{i}].{k}' missing")),
+                    }
                 };
                 Ok(pm::Rgb {
                     r: get("r")?,
@@ -617,8 +652,8 @@ pub fn mouse_config_from_json(v: &Value) -> Result<pm::MouseConfig> {
     let mut buttons = [pm::Button::default(); pm::BUTTON_SLOTS];
     for (i, b) in buttons_v.iter().enumerate() {
         buttons[i] = pm::Button {
-            kind: u64_at(b, "kind")? as u8,
-            param: u64_at(b, "param")? as u16,
+            kind: u8_at(b, "kind")?,
+            param: u16_at(b, "param")?,
         };
     }
     let light_v = c
@@ -630,10 +665,10 @@ pub fn mouse_config_from_json(v: &Value) -> Result<pm::MouseConfig> {
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow!("mouse config: 'light.color' missing"))?;
         let comp = |k: &str| -> Result<u8> {
-            o.get(k)
-                .and_then(Value::as_u64)
-                .map(|n| n as u8)
-                .ok_or_else(|| anyhow!("mouse config: 'light.color.{k}' missing"))
+            match o.get(k).and_then(Value::as_u64) {
+                Some(n) => narrow(n, &format!("mouse config: 'light.color.{k}'")),
+                None => Err(anyhow!("mouse config: 'light.color.{k}' missing")),
+            }
         };
         pm::Rgb {
             r: comp("r")?,
@@ -642,26 +677,26 @@ pub fn mouse_config_from_json(v: &Value) -> Result<pm::MouseConfig> {
         }
     };
     Ok(pm::MouseConfig {
-        report_rate: u64_at(c, "report_rate")? as u32,
-        stage_count: u64_at(c, "stage_count")? as usize,
-        current_stage: u64_at(c, "current_stage")? as usize,
+        report_rate: u32_at(c, "report_rate")?,
+        stage_count: usize_at(c, "stage_count")?,
+        current_stage: usize_at(c, "current_stage")?,
         dpi: dpi.try_into().expect("length checked"),
         dpi_colors: dpi_colors.try_into().expect("length checked"),
-        lod: u64_at(c, "lod")? as u8,
+        lod: u8_at(c, "lod")?,
         light: pm::Light {
             on: bool_at(light_v, "on")?,
-            mode: u64_at(light_v, "mode")? as u8,
+            mode: u8_at(light_v, "mode")?,
             color: light_color,
-            speed: u64_at(light_v, "speed")? as u8,
-            brightness: u64_at(light_v, "brightness")? as u8,
+            speed: u8_at(light_v, "speed")?,
+            brightness: u8_at(light_v, "brightness")?,
         },
-        debounce: u64_at(c, "debounce")? as u8,
+        debounce: u8_at(c, "debounce")?,
         motion_sync: bool_at(c, "motion_sync")?,
-        sleep: u64_at(c, "sleep")? as u8,
+        sleep: u8_at(c, "sleep")?,
         angle_snap: bool_at(c, "angle_snap")?,
         ripple: bool_at(c, "ripple")?,
         light_off_moving: bool_at(c, "light_off_moving")?,
-        sensor_mode: u64_at(c, "sensor_mode")? as u8,
+        sensor_mode: u8_at(c, "sensor_mode")?,
         buttons,
     })
 }
@@ -811,6 +846,9 @@ pub fn mouse_validate(want: &pm::MouseConfig, id: &pm::Identity) -> Vec<String> 
             want.sensor_mode
         ));
     }
+    if want.light.mode > 6 {
+        problems.push(format!("light mode {} out of range 0..=6", want.light.mode));
+    }
     if want.light.speed > 9 || want.light.brightness > 9 {
         problems.push("light speed/brightness must be 0..=9".to_string());
     }
@@ -919,59 +957,102 @@ pub fn he_plan(kb: &mut he::HeKeyboard, state: &Value) -> Result<(Vec<HeWrite>, 
     if let Some(p) = state.get("profile") {
         if p.get("error").is_some() {
             notes.push("profile section unreadable at export; skipped".into());
-        } else if let Ok(active) = u64_at(p, "active") {
-            let current = kb.profile()?;
-            if current as u64 != active {
-                writes.push(HeWrite::Profile(active as u8));
+        } else if p.get("active").is_some() {
+            match u8_at(p, "active") {
+                Ok(active) => {
+                    let count = kb.profile_count()?;
+                    if active >= count {
+                        notes.push(format!(
+                            "profile active {active} out of range (0..{}); skipped",
+                            count.saturating_sub(1)
+                        ));
+                    } else if kb.profile()? != active {
+                        writes.push(HeWrite::Profile(active));
+                    }
+                }
+                Err(e) => notes.push(format!("profile: {e:#}; skipped")),
             }
         }
     }
     if let Some(p) = state.get("polling") {
         if p.get("error").is_some() {
             notes.push("polling section unreadable at export; skipped".into());
-        } else if let Ok(current) = u64_at(p, "current") {
-            let supported = kb.report_rates()?;
-            if supported.contains(&(current as u8)) {
-                if kb.report_rate()? != current as u8 {
-                    writes.push(HeWrite::Polling(current as u8));
+        } else if p.get("current").is_some() {
+            match u8_at(p, "current") {
+                Ok(current) => {
+                    let supported = kb.report_rates()?;
+                    if supported.contains(&current) {
+                        if kb.report_rate()? != current {
+                            writes.push(HeWrite::Polling(current));
+                        }
+                    } else {
+                        notes.push(format!(
+                            "polling id {current} is not in this keyboard's supported list; skipped"
+                        ));
+                    }
                 }
-            } else {
-                notes.push(format!(
-                    "polling id {current} is not in this keyboard's supported list; skipped"
-                ));
+                Err(e) => notes.push(format!("polling: {e:#}; skipped")),
             }
         }
     }
     if let Some(o) = state.get("os") {
         if o.get("error").is_some() {
             notes.push("os section unreadable at export; skipped".into());
-        } else if let Ok(v) = u64_at(o, "os_id") {
-            if kb.system()? != v as u8 {
-                writes.push(HeWrite::Os(v as u8));
+        } else if o.get("os_id").is_some() {
+            match u8_at(o, "os_id") {
+                Ok(v) if v <= 1 => {
+                    if kb.system()? != v {
+                        writes.push(HeWrite::Os(v));
+                    }
+                }
+                Ok(v) => notes.push(format!("os_id {v} out of range 0..=1; skipped")),
+                Err(e) => notes.push(format!("os: {e:#}; skipped")),
             }
         }
     }
     if let Some(v) = state.get("lighting_sleep_minutes") {
         if v.get("error").is_some() {
             notes.push("lighting_sleep_minutes unreadable at export; skipped".into());
-        } else if let Some(minutes) = v.as_u64() {
-            if !omg_model::LIGHT_SLEEP_MINUTES.contains(&(minutes as u16)) {
-                notes.push(format!(
+        } else if let Some(raw) = v.as_u64() {
+            match narrow::<u16>(raw, "lighting_sleep_minutes") {
+                Ok(minutes) if omg_model::LIGHT_SLEEP_MINUTES.contains(&minutes) => {
+                    if kb.lighting_sleep()? != minutes {
+                        writes.push(HeWrite::LightSleep(minutes));
+                    }
+                }
+                Ok(minutes) => notes.push(format!(
                     "lighting sleep {minutes} min is not a valid option; skipped"
-                ));
-            } else if kb.lighting_sleep()? != minutes as u16 {
-                writes.push(HeWrite::LightSleep(minutes as u16));
+                )),
+                Err(e) => notes.push(format!("{e:#}; skipped")),
             }
         }
     }
 
     // Lighting zones: compare base settings and palette per area.
     if let Some(areas) = state.get("lighting").and_then(Value::as_array) {
+        // Zone membership from the device itself (CLI parity): an area
+        // the keyboard does not report must never be written.
+        let known_areas: Vec<u8> = kb
+            .lighting_areas()
+            .map(|v| v.iter().map(|a| a.index).collect())
+            .unwrap_or_default();
         for entry in areas {
             let area = match entry.get("area").and_then(Value::as_u64) {
-                Some(a) => a as u8,
+                Some(a) => match narrow::<u8>(a, "lighting area") {
+                    Ok(a) => a,
+                    Err(e) => {
+                        notes.push(format!("{e:#}; skipped"));
+                        continue;
+                    }
+                },
                 None => continue,
             };
+            if !known_areas.is_empty() && !known_areas.contains(&area) {
+                notes.push(format!(
+                    "lighting area {area} not present on this keyboard; skipped"
+                ));
+                continue;
+            }
             if entry.get("lighting").and_then(|l| l.get("error")).is_some() {
                 notes.push(format!(
                     "lighting area {area} unreadable at export; skipped"
@@ -1038,7 +1119,15 @@ pub fn he_plan(kb: &mut he::HeKeyboard, state: &Value) -> Result<(Vec<HeWrite>, 
                 entry.get("row").and_then(Value::as_u64),
                 entry.get("col").and_then(Value::as_u64),
             ) {
-                (Some(r), Some(c)) => (r as u8, c as u8),
+                (Some(r), Some(c)) => {
+                    match (narrow::<u8>(r, "perf row"), narrow::<u8>(c, "perf col")) {
+                        (Ok(r), Ok(c)) => (r, c),
+                        (Err(e), _) | (_, Err(e)) => {
+                            notes.push(format!("{e:#}; skipped"));
+                            continue;
+                        }
+                    }
+                }
                 _ => continue,
             };
             let want = match entry
@@ -1084,7 +1173,7 @@ pub fn he_plan(kb: &mut he::HeKeyboard, state: &Value) -> Result<(Vec<HeWrite>, 
 /// Parse one exported perf record back into a KeyPerf with range checks.
 fn perf_from_json(v: &Value) -> Result<he::KeyPerf> {
     let mode = match v.get("mode_id").and_then(Value::as_u64) {
-        Some(m) => m as u8,
+        Some(m) => narrow(m, "perf mode_id")?,
         None => match v.get("mode").and_then(Value::as_str) {
             Some("rt") => he::MODE_RAPID,
             Some("fixed") => he::MODE_FIXED,
@@ -1094,7 +1183,7 @@ fn perf_from_json(v: &Value) -> Result<he::KeyPerf> {
     if mode > he::MODE_RAPID {
         bail!("perf: invalid mode {mode}");
     }
-    let axis_v2_id = u64_at(v, "axis_v2_id")? as u16;
+    let axis_v2_id = u16_at(v, "axis_v2_id")?;
     let limit = omg_model::max_travel(axis_v2_id);
     let dist = |key: &str| -> Result<f32> {
         let x = f64_at(v, key)? as f32;
@@ -1122,21 +1211,21 @@ fn perf_from_json(v: &Value) -> Result<he::KeyPerf> {
         rt_release: dist("rt_release")?,
         press_deadzone: dz("press_deadzone")?,
         release_deadzone: dz("release_deadzone")?,
-        axis: u64_at(v, "axis")? as u8,
-        calibrate: u64_at(v, "calibrate")? as u8,
+        axis: u8_at(v, "axis")?,
+        calibrate: u8_at(v, "calibrate")?,
         axis_v2_id,
-        axis_range_max: u64_at(v, "axis_range_max")? as u16,
-        axis_coefficient: u64_at(v, "axis_coefficient")? as u16,
+        axis_range_max: u16_at(v, "axis_range_max")?,
+        axis_coefficient: u16_at(v, "axis_coefficient")?,
     })
 }
 
 /// Parse one exported lighting record into a LightingBase with range checks.
 fn lighting_base_from_json(v: &Value) -> Result<he::LightingBase> {
     let on = bool_at(v, "on")?;
-    let mode = u64_at(v, "mode")? as u8;
-    let brightness = u64_at(v, "brightness")? as u8;
-    let speed = u64_at(v, "speed")? as u8;
-    let color_index = u64_at(v, "color_index")? as u8;
+    let mode = u8_at(v, "mode")?;
+    let brightness = u8_at(v, "brightness")?;
+    let speed = u8_at(v, "speed")?;
+    let color_index = u8_at(v, "color_index")?;
     if brightness > 100 {
         bail!("lighting brightness {brightness} out of range 0..=100");
     }
@@ -1147,7 +1236,7 @@ fn lighting_base_from_json(v: &Value) -> Result<he::LightingBase> {
         bail!("lighting color_index {color_index} out of range 0..=7");
     }
     let direction = match v.get("direction_id").and_then(Value::as_u64) {
-        Some(d) => d as u8,
+        Some(d) => narrow(d, "lighting direction_id")?,
         None => match v.get("direction").and_then(Value::as_str) {
             Some("fwd") => 0,
             Some("back") => 1,
@@ -1613,5 +1702,74 @@ mod tests {
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z'));
         assert_eq!(utc_stamp().len(), 16);
+    }
+
+    #[test]
+    fn mouse_config_truncation_rejected() {
+        let base = |patch: &dyn Fn(&mut Value)| -> Value {
+            let mut v = json!({"config": {
+                "report_rate": 1000, "stage_count": 1, "current_stage": 0,
+                "dpi": vec![800; pm::MAX_STAGES],
+                "dpi_colors": vec![json!({"r":1,"g":2,"b":3}); pm::MAX_STAGES],
+                "lod": 1,
+                "light": {"on": true, "mode": 1, "color": {"r":1,"g":2,"b":3}, "speed": 1, "brightness": 1},
+                "debounce": 1, "motion_sync": false, "sleep": 6,
+                "angle_snap": false, "ripple": false, "light_off_moving": false,
+                "sensor_mode": 0,
+                "buttons": vec![json!({"kind":0,"param":0}); pm::BUTTON_SLOTS],
+            }});
+            patch(&mut v);
+            v
+        };
+        assert!(mouse_config_from_json(&base(&|_| {})).is_ok());
+        // 265 -> 9, 262 -> 6, 257 -> 1, 271 -> 15 would all wrap-pass
+        // semantic checks if cast with `as`.
+        for patch in [
+            |v: &mut Value| v["config"]["light"]["brightness"] = json!(265),
+            |v: &mut Value| v["config"]["sleep"] = json!(262),
+            |v: &mut Value| v["config"]["sensor_mode"] = json!(257),
+            |v: &mut Value| v["config"]["debounce"] = json!(271),
+            |v: &mut Value| v["config"]["report_rate"] = json!(4294968296u64),
+            |v: &mut Value| v["config"]["dpi"][0] = json!(4294968096u64),
+            |v: &mut Value| v["config"]["buttons"][0]["param"] = json!(65537),
+        ] {
+            let v = base(&patch);
+            assert!(mouse_config_from_json(&v).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn he_lighting_perf_truncation_rejected() {
+        // brightness 356 -> 100, color_index 263 -> 7, direction 257 -> 1
+        for (field, val) in [
+            ("brightness", 356),
+            ("speed", 356),
+            ("color_index", 263),
+            ("direction_id", 257),
+            ("mode", 256),
+        ] {
+            let mut v = json!({"on": true, "mode": 1, "brightness": 50, "speed": 50,
+                               "color_index": 1, "direction_id": 0});
+            v[field] = json!(val);
+            assert!(lighting_base_from_json(&v).is_err(), "{field}={val}");
+        }
+        let perf = |patch: &dyn Fn(&mut Value)| -> Value {
+            let mut v = json!({"mode_id": 0, "axis_v2_id": 0,
+                "normal_press": 1.0, "normal_release": 1.0, "rt_first_touch": 1.0,
+                "rt_press": 1.0, "rt_release": 1.0, "press_deadzone": 0.0,
+                "release_deadzone": 0.0, "axis": 0, "calibrate": 0,
+                "axis_range_max": 0, "axis_coefficient": 0});
+            patch(&mut v);
+            v
+        };
+        assert!(perf_from_json(&perf(&|_| {})).is_ok());
+        for patch in [
+            |v: &mut Value| v["mode_id"] = json!(256),
+            |v: &mut Value| v["axis"] = json!(256),
+            |v: &mut Value| v["axis_v2_id"] = json!(65537),
+            |v: &mut Value| v["axis_range_max"] = json!(65537),
+        ] {
+            assert!(perf_from_json(&perf(&patch)).is_err());
+        }
     }
 }

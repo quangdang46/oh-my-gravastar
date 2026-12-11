@@ -12,6 +12,16 @@
 use crate::dsp::{Bands, BeatKind, SPECTRUM_BINS};
 
 /// Keys per keyboard (cmd-6 slot count / cmd-8 frame size ÷ 3).
+/// Channel float (nominally 0..=1) to byte. Non-finite DSP output
+/// (NaN/inf from a degenerate FFT/beat state) becomes 0 rather than
+/// saturating to full brightness or relying on cast semantics.
+pub(crate) fn chan_byte(x: f32) -> u8 {
+    if !x.is_finite() {
+        return 0;
+    }
+    (x.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 pub const KEY_SLOTS: usize = 126;
 /// One cmd-8 frame payload: 126 keys × RGB planar.
 pub const FRAME_BYTES: usize = KEY_SLOTS * 3;
@@ -241,9 +251,9 @@ impl SpectrumViz {
                 g = g.max(f);
                 b = b.max(f);
             }
-            frame[k] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame[KEY_SLOTS + k] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame[2 * KEY_SLOTS + k] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            frame[k] = chan_byte(r);
+            frame[KEY_SLOTS + k] = chan_byte(g);
+            frame[2 * KEY_SLOTS + k] = chan_byte(b);
         }
         frame
     }
@@ -498,7 +508,7 @@ impl BeatViz {
                 // black so between-beat frames are genuinely off, not
                 // a uniform dim glow across every key.
                 let v = if v < 0.045 { 0.0 } else { v.powf(1.5) };
-                out[c * KEY_SLOTS + k] = (v * 255.0).round() as u8;
+                out[c * KEY_SLOTS + k] = chan_byte(v);
             }
         }
         out
@@ -581,9 +591,9 @@ impl PulseViz {
         };
         let mut frame = [0u8; FRAME_BYTES];
         for k in 0..KEY_SLOTS {
-            frame[k] = (r * 255.0).round() as u8;
-            frame[KEY_SLOTS + k] = (g * 255.0).round() as u8;
-            frame[2 * KEY_SLOTS + k] = (b * 255.0).round() as u8;
+            frame[k] = chan_byte(r);
+            frame[KEY_SLOTS + k] = chan_byte(g);
+            frame[2 * KEY_SLOTS + k] = chan_byte(b);
         }
         frame
     }
@@ -654,9 +664,9 @@ pub fn render_frame(bands: &Bands, t: f32, params: &FrameParams) -> [u8; FRAME_B
                 b = b.max(flash);
             }
         }
-        frame[k] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-        frame[KEY_SLOTS + k] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-        frame[2 * KEY_SLOTS + k] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+        frame[k] = chan_byte(r);
+        frame[KEY_SLOTS + k] = chan_byte(g);
+        frame[2 * KEY_SLOTS + k] = chan_byte(b);
     }
     frame
 }
@@ -872,5 +882,15 @@ mod tests {
         );
         let sum = |f: &[u8; FRAME_BYTES]| f.iter().map(|&v| v as u32).sum::<u32>();
         assert!(sum(&hot) > sum(&dim));
+    }
+
+    #[test]
+    fn chan_byte_non_finite_is_zero() {
+        assert_eq!(chan_byte(f32::NAN), 0);
+        assert_eq!(chan_byte(f32::INFINITY), 0);
+        assert_eq!(chan_byte(f32::NEG_INFINITY), 0);
+        assert_eq!(chan_byte(0.5), 128);
+        assert_eq!(chan_byte(2.0), 255);
+        assert_eq!(chan_byte(-1.0), 0);
     }
 }

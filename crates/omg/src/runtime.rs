@@ -17,10 +17,14 @@
 //! - `omg runtime stop` — always allowed; drops a stop-request file the
 //!   session polls each frame, then lighting is restored before exit.
 //!
-//! Session state lives in `<temp>/omg-runtime/` (marker + stop-request +
-//! last-outcome files) so `status`/`stop` work across processes. A
-//! session killed ungracefully leaves a stale marker; `status`/`stop`
-//! detect the dead pid and clean it up rather than trusting it.
+//! Session state lives in the per-user state dir
+//! (`<state>/omg/runtime/`: O_EXCL lock + marker + stop-request +
+//! last-outcome files) so `status`/`stop` work across processes
+//! without a predictable shared-temp path. A session killed
+//! ungracefully (SIGKILL) leaves a stale lock/marker and may leave
+//! the device streamed; `status`/`stop` detect the dead pid and clean
+//! up rather than trusting it, and the next start reclaims the lock
+//! only after re-verifying the recorded owner is dead and unchanged.
 
 use anyhow::{bail, Result};
 use omg_music::{pack_frame, ArtSource, MapMode, Motion, Palette, PixelArt, PixelArtSpec, Rgb};
@@ -31,6 +35,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::kb916_music::{self, MusicArgs, StreamOpen};
+use crate::state;
 use crate::{print_json, Cli, Yes};
 
 /// `omg runtime` subcommands.
@@ -465,7 +470,16 @@ fn map_name(m: MapMode) -> &'static str {
 // ── session state files (cross-process status/stop) ────────────────────
 
 fn state_dir() -> PathBuf {
-    std::env::temp_dir().join("omg-runtime")
+    state::user_state_dir().join("runtime")
+}
+fn marker_path_in(dir: &Path) -> PathBuf {
+    dir.join("active.json")
+}
+fn stop_path_in(dir: &Path) -> PathBuf {
+    dir.join("active.stop")
+}
+fn lock_path_in(dir: &Path) -> PathBuf {
+    dir.join("active.lock")
 }
 fn marker_path() -> PathBuf {
     state_dir().join("active.json")
@@ -489,6 +503,10 @@ fn now_unix() -> u64 {
 /// direction — a false "running" only means `stop` writes a harmless
 /// stop-request file).
 fn pid_alive(pid: u64) -> bool {
+    // Out-of-range pids cannot be live (and `kill -0` would wrap).
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
+    }
     #[cfg(windows)]
     {
         std::process::Command::new("tasklist")
@@ -527,8 +545,9 @@ fn active_session() -> Option<(u64, Value)> {
     if pid_alive(pid) {
         Some((pid, info))
     } else {
-        let _ = std::fs::remove_file(marker_path());
-        let _ = std::fs::remove_file(stop_path());
+        // Stale: remove only files still carrying this dead session's
+        // token (never another session's marker/stop/lock).
+        clear_stale(&info);
         None
     }
 }
@@ -544,25 +563,176 @@ fn ensure_no_active_session() -> Result<()> {
     Ok(())
 }
 
-fn write_marker(session: &Session) -> Result<()> {
-    std::fs::create_dir_all(state_dir())?;
-    // A leftover stop-request must not kill the new session instantly.
-    let _ = std::fs::remove_file(stop_path());
-    std::fs::write(
-        marker_path(),
-        serde_json::to_string_pretty(&json!({
-            "pid": std::process::id(),
-            "kind": session.kind(),
-            "started_at": now_unix(),
-            "session": session.plan(),
-        }))?,
-    )?;
+/// Single-instance guard: an O_EXCL lock file carrying a random
+/// ownership token + pid. Dropping removes marker/stop/lock only when
+/// they still carry our token — a session can never clear another
+/// session's state. A pre-existing lock is reclaimed only when its
+/// recorded pid is dead AND its content is unchanged on re-read.
+struct RuntimeLock {
+    token: String,
+    dir: PathBuf,
+}
+
+impl RuntimeLock {
+    fn acquire(session: &Session) -> Result<RuntimeLock> {
+        Self::acquire_in(&state_dir(), session)
+    }
+
+    fn acquire_in(dir: &Path, session: &Session) -> Result<RuntimeLock> {
+        let dir = dir.to_path_buf();
+        state::ensure_state_dir(&dir)?;
+        let token = state::unique_id("runtime");
+        for _ in 0..4 {
+            match create_lock_file(&dir, &token) {
+                Ok(()) => {
+                    // Marker for status/stop, atomically written.
+                    let marker = json!({
+                        "pid": std::process::id(),
+                        "kind": session.kind(),
+                        "started_at": now_unix(),
+                        "token": token,
+                        "session": session.plan(),
+                    });
+                    if let Err(e) = state::atomic_write_json(&marker_path_in(&dir), &marker) {
+                        remove_if_token(&lock_path_in(&dir), &token);
+                        return Err(e);
+                    }
+                    // Leftover stop-request for a previous token must
+                    // not kill us: stop files carry the target token
+                    // and the pump checks it (see stop_requested).
+                    remove_stop_if_not_token(&dir, &token);
+                    return Ok(RuntimeLock { token, dir });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if reclaim_stale_lock(&dir)? {
+                        continue;
+                    }
+                    let (pid, kind) = active_session()
+                        .map(|(pid, info)| (pid, info["kind"].as_str().unwrap_or("?").to_string()))
+                        .unwrap_or((0, "?".to_string()));
+                    bail!(
+                        "a runtime session is already active (pid {pid}, kind {kind}) — \
+                         `omg runtime status` / `omg runtime stop`"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("could not acquire the runtime session lock")
+    }
+}
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        // Clear only our own marker/stop/lock (token-checked), even on
+        // panic unwind — restore itself runs in the pump before this.
+        if let Ok(text) = std::fs::read_to_string(marker_path_in(&self.dir)) {
+            if serde_json::from_str::<Value>(&text)
+                .map(|v| v["token"].as_str() == Some(self.token.as_str()))
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(marker_path_in(&self.dir));
+            }
+        }
+        remove_stop_if_token(&self.dir, &self.token);
+        remove_if_token(&lock_path_in(&self.dir), &self.token);
+    }
+}
+
+fn create_lock_file(dir: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // Refuse a planted symlink explicitly; create_new also fails on
+    // an existing symlink rather than following it.
+    if let Ok(md) = std::fs::symlink_metadata(lock_path_in(dir)) {
+        if md.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "runtime lock path is a symlink — refusing to follow it",
+            ));
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path_in(dir))?;
+    let doc = json!({"pid": std::process::id(), "token": token, "started_at": now_unix()});
+    f.write_all(doc.to_string().as_bytes())?;
+    f.sync_all()?;
     Ok(())
 }
 
-fn clear_marker() {
-    let _ = std::fs::remove_file(marker_path());
-    let _ = std::fs::remove_file(stop_path());
+/// If the existing lock's owner pid is dead and the file content is
+/// unchanged between two reads, remove lock+marker+stop carrying that
+/// token and return true.
+fn reclaim_stale_lock(dir: &Path) -> Result<bool> {
+    let Ok(text) = std::fs::read_to_string(lock_path_in(dir)) else {
+        return Ok(false);
+    };
+    let Ok(info) = serde_json::from_str::<Value>(&text) else {
+        return Ok(false);
+    };
+    let Some(pid) = info["pid"].as_u64() else {
+        return Ok(false);
+    };
+    if pid_alive(pid) {
+        return Ok(false);
+    }
+    // Re-read: only reclaim the exact stale file we inspected.
+    if std::fs::read_to_string(lock_path_in(dir)).ok().as_deref() != Some(text.as_str()) {
+        return Ok(false);
+    }
+    clear_stale_in(dir, &info);
+    Ok(!lock_path_in(dir).exists())
+}
+
+/// Remove marker/stop/lock only where they carry `info`'s token.
+fn clear_stale(info: &Value) {
+    clear_stale_in(&state_dir(), info);
+}
+
+fn clear_stale_in(dir: &Path, info: &Value) {
+    let Some(token) = info["token"].as_str() else {
+        return;
+    };
+    if let Ok(text) = std::fs::read_to_string(marker_path_in(dir)) {
+        if serde_json::from_str::<Value>(&text)
+            .map(|v| v["token"].as_str() == Some(token))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(marker_path_in(dir));
+        }
+    }
+    remove_stop_if_token(dir, token);
+    remove_if_token(&lock_path_in(dir), token);
+}
+
+fn remove_if_token(path: &Path, token: &str) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<Value>(&text)
+            .map(|v| v["token"].as_str() == Some(token))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn remove_stop_if_token(dir: &Path, token: &str) {
+    if std::fs::read_to_string(stop_path_in(dir))
+        .map(|t| t.trim() == token)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(stop_path_in(dir));
+    }
+}
+
+fn remove_stop_if_not_token(dir: &Path, token: &str) {
+    if std::fs::read_to_string(stop_path_in(dir))
+        .map(|t| t.trim() != token)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(stop_path_in(dir));
+    }
 }
 
 fn write_last(session: &Session, outcome: &Result<(ExitCode, Value)>) {
@@ -585,11 +755,7 @@ fn write_last(session: &Session, outcome: &Result<(ExitCode, Value)>) {
             d
         }
     };
-    let _ = std::fs::create_dir_all(state_dir());
-    let _ = std::fs::write(
-        last_path(),
-        serde_json::to_string_pretty(&doc).unwrap_or_default(),
-    );
+    let _ = state::atomic_write_json(&last_path(), &doc);
 }
 
 // ── commands ───────────────────────────────────────────────────────────
@@ -653,14 +819,31 @@ fn cmd_start(cli: &Cli, file: &str, duration_flag: Option<f64>, yes: &Yes) -> Re
         return Ok(ExitCode::SUCCESS);
     }
 
-    write_marker(&session)?;
+    let lock = RuntimeLock::acquire(&session)?;
     let stop_file = stop_path();
-    let outcome = match &session {
-        Session::Music(m) => run_music_session(cli, m, duration, &stop_file, yes),
-        Session::PixelArt(p) => run_pixelart_session(cli, p, duration, Some(&stop_file)),
+    let stop_token = lock.token.clone();
+    // Panic-safe: the pump restores lighting on a caught frame panic;
+    // catch here too so last-outcome + lock cleanup always run.
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &session {
+        Session::Music(m) => run_music_session(cli, m, duration, &stop_file, &stop_token, yes),
+        Session::PixelArt(p) => run_pixelart_session(
+            cli,
+            p,
+            duration,
+            Some(kb916_music::StopRequest {
+                path: &stop_file,
+                token: &stop_token,
+            }),
+        ),
+    })) {
+        Ok(o) => o,
+        Err(payload) => Err(anyhow::anyhow!(
+            "runtime session panicked: {}",
+            crate::kb916_music::panic_message(&*payload)
+        )),
     };
     write_last(&session, &outcome);
-    clear_marker();
+    drop(lock);
     outcome.map(|(code, _)| code)
 }
 
@@ -669,11 +852,20 @@ fn run_music_session(
     m: &MusicSession,
     duration: Option<f64>,
     stop_file: &Path,
+    stop_token: &str,
     yes: &Yes,
 ) -> Result<(ExitCode, Value)> {
     let mut args = m.args.clone();
     args.duration = duration;
-    let run = kb916_music::run_music(cli, &args, yes, Some(stop_file))?;
+    let run = kb916_music::run_music(
+        cli,
+        &args,
+        yes,
+        Some(kb916_music::StopRequest {
+            path: stop_file,
+            token: stop_token,
+        }),
+    )?;
     Ok((run.code, run.report))
 }
 
@@ -701,8 +893,11 @@ fn cmd_status() -> Result<ExitCode> {
 
 fn cmd_stop() -> Result<ExitCode> {
     if let Some((pid, info)) = active_session() {
-        std::fs::create_dir_all(state_dir())?;
-        std::fs::write(stop_path(), b"stop")?;
+        state::ensure_state_dir(&state_dir())?;
+        // Bind the stop-request to this session's token so it can
+        // never stop a later session.
+        let token = info["token"].as_str().unwrap_or("");
+        state::atomic_write(&stop_path(), token.as_bytes())?;
         print_json(&json!({
             "kind": "omg.runtime.stop",
             "status": "stopping",
@@ -711,9 +906,8 @@ fn cmd_stop() -> Result<ExitCode> {
             "note": "the session polls this file each frame, restores lighting, then exits",
         }))?;
     } else {
-        // No live session: drop any stale files and report stopped.
-        let _ = std::fs::remove_file(marker_path());
-        let _ = std::fs::remove_file(stop_path());
+        // No live session (active_session already token-cleared any
+        // stale files); never remove files we cannot attribute.
         print_json(&json!({
             "kind": "omg.runtime.stop",
             "status": "stopped",
@@ -764,9 +958,9 @@ fn schema_doc() -> Value {
             "duration": "optional cap in seconds — session `duration_s` and `--duration N`, the shorter wins; absent = until stopped",
             "stop": "always allowed; writes a stop-request the session polls each frame — the safe direction",
             "interrupts": "Ctrl-C (and SIGTERM where delivered) stops the pump and still restores lighting; SIGKILL/SIGSTOP may leave the device streamed — recover with `omg kb916 light apply <json> --yes`",
-            "session_state": "marker file in the OS temp dir (`omg-runtime/active.json`) lets status/stop work across processes; a dead pid's marker is treated as stale and removed, never trusted",
+            "session_state": "O_EXCL lock + marker in the per-user state dir (`<state>/omg/runtime/`, $OMG_STATE_DIR override) lets status/stop work across processes; stop-requests are bound to the session token; a dead pid's lock is reclaimed only after re-verifying owner death and unchanged content, never trusted",
             "restore": "profile + cmd-138 light-data snapshot written back with per-step verified read-back; reported as `restored` in the session report and `omg runtime status`",
-            "concurrency": "one runtime session at a time — a second `start` fails while a live marker exists; the device is never double-streamed",
+            "concurrency": "one runtime session at a time — an O_EXCL lockfile with a random ownership token; a second `start` fails while a live lock exists and a session only ever clears its own marker/stop/lock; the device is never double-streamed",
         },
         "sessions": [
             {
@@ -848,7 +1042,7 @@ pub(crate) fn run_pixelart_session(
     cli: &Cli,
     p: &PixelArtSession,
     duration: Option<f64>,
-    stop_file: Option<&Path>,
+    stop_file: Option<kb916_music::StopRequest>,
 ) -> Result<(ExitCode, Value)> {
     // Runtime sessions are capped at the verified cmd-8 ceiling.
     if !(1.0..=30.0).contains(&p.fps) || !p.fps.is_finite() {
@@ -1094,5 +1288,48 @@ mod tests {
         let plan = s.plan();
         assert_eq!(plan["kind"], "pixel-art");
         assert!(plan.get("art").is_none()); // plan stays small
+    }
+
+    #[test]
+    fn runtime_lock_single_instance_and_own_clear_only() {
+        let dir = std::env::temp_dir().join(crate::state::unique_id("omg-runtime-lock"));
+        let session = parse(r#"{"kind":"music"}"#).unwrap();
+        let lock = RuntimeLock::acquire_in(&dir, &session).unwrap();
+        assert!(lock_path_in(&dir).exists());
+        assert!(marker_path_in(&dir).exists());
+        // Second acquire fails while owner (this pid) is alive.
+        assert!(RuntimeLock::acquire_in(&dir, &session).is_err());
+        // A foreign token clear does not remove our files.
+        clear_stale_in(&dir, &json!({"token": "foreign"}));
+        assert!(lock_path_in(&dir).exists());
+        assert!(marker_path_in(&dir).exists());
+        drop(lock);
+        assert!(!lock_path_in(&dir).exists());
+        assert!(!marker_path_in(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_lock_reclaims_dead_owner() {
+        let dir = std::env::temp_dir().join(crate::state::unique_id("omg-runtime-stale"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Dead pid (u32 max is not a live process) + token files.
+        std::fs::write(
+            lock_path_in(&dir),
+            json!({"pid": 4294967295u64, "token": "stale-tok"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            marker_path_in(&dir),
+            json!({"pid": 4294967295u64, "token": "stale-tok", "kind": "music"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(stop_path_in(&dir), "stale-tok").unwrap();
+        let session = parse(r#"{"kind":"music"}"#).unwrap();
+        let lock = RuntimeLock::acquire_in(&dir, &session).unwrap();
+        assert_ne!(lock.token, "stale-tok");
+        assert!(!stop_path_in(&dir).exists(), "stale stop cleared");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

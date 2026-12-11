@@ -10,7 +10,7 @@
  * TEST-001): one feature report per frame — 7-byte prefix
  * `[8,0,0,1,0,122,1]` then up to 378 bytes of interleaved RGB
  * `[led0 R,G,B, led1 R,G,B, …]` (126 keys × 3), zero-padded to the
- * 519-byte payload, sent fire-and-forget at ~30 ms pacing.
+ * 519-byte payload, sent fire-and-forget at >=34 ms pacing (<=30 fps verified ceiling).
  */
 
 import { FEATURE_PAYLOAD_BYTES, HEADER_LEN } from './khub916.ts';
@@ -23,8 +23,12 @@ export const CMD_GIF_LIGHT = 8;
 export const GIF_FRAME_BYTES = 378;
 /** Key slots per frame (126 keys × RGB interleaved). */
 export const KEY_SLOTS = 126;
-/** Vendor command-queue pacing between feature reports. */
-export const GIF_FRAME_PERIOD_MS = 30;
+/**
+ * Minimum start-to-start period between cmd-8 frames: 34 ms caps the
+ * stream at <=30 fps, the verified ceiling (AGENTS.md incident log).
+ * Enforced in the HID layer regardless of caller pacing.
+ */
+export const GIF_FRAME_PERIOD_MS = 34;
 
 /**
  * The 7-byte packet prefix the vendor writes before each chunk
