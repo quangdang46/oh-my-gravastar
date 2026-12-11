@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+# CI never writes to the repo. The release workflow is the only one
+# with contents: write (draft releases only).
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: fmt / clippy / test (${{ matrix.os }})
@@ -80,3 +89,37 @@ jobs:
 
       - name: HE smoke (mock transport, no hardware)
         run: npm run smoke-he
+
+  msrv:
+    name: MSRV (Rust 1.85) check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev pkg-config
+
+      - name: Install Rust 1.85 (workspace rust-version)
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      # Check (not test) is enough to prove the MSRV claim; a
+      # dependency raising its rust-version above 1.85 fails here.
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  audit:
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies
+        run: cargo audit

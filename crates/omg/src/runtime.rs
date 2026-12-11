@@ -1153,6 +1153,7 @@ pub(crate) fn run_pixelart_session(
         "device": stream.device,
         "event": "pixelart_done",
         "frames_sent": outcome.sent,
+        "frames_flash_limited": outcome.flash_limited,
         "elapsed_s": outcome.elapsed_s,
         "stopped_by": outcome.stopped_by,
         "stream_error": outcome.stream_error,

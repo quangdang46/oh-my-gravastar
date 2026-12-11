@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "device": { "protocol": "khub916", "vid": 9610, "pid": 268 },
+  "settings": { "sleep_seconds": 240 }
+}

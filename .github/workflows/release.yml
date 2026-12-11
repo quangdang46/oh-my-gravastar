@@ -1,0 +1,168 @@
+name: Release
+
+# Build distributable `omg` packages. Runs on a version tag (attaches
+# archives + SHA256SUMS to a *draft* GitHub Release for maintainer
+# review) and on manual dispatch (workflow artifacts only).
+#
+# NOTE: actions are referenced by major-version tag, matching ci.yml.
+# SHA-pinning was not done in this change because the pins could not
+# be verified offline; dependabot (.github/dependabot.yml) proposes
+# action updates weekly. Pin to full SHAs before the first signed
+# release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# The only workflow with write access, and only to create the draft
+# release. CI runs with contents: read.
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            archive: omg-linux-x64.tar.gz
+            binary: omg
+          - os: macos-latest
+            target: macos-arm64
+            archive: omg-macos-arm64.tar.gz
+            binary: omg
+          - os: windows-latest
+            target: windows-x64
+            archive: omg-windows-x64.zip
+            binary: omg.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev pkg-config
+
+      - name: Tag must match workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "workspace version: $version, tag: $tag"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::tag v$tag does not match workspace version $version — bump Cargo.toml [workspace.package] first"
+            exit 1
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked -p omg
+
+      # Smoke the packaged binary from *outside* the source tree, the
+      # way a user runs it: offline commands must work with no device.
+      - name: Smoke test packaged binary
+        shell: bash
+        run: |
+          set -u
+          smoke="$RUNNER_TEMP/omg-smoke"
+          mkdir -p "$smoke"
+          cp "target/release/${{ matrix.binary }}" "$smoke/"
+          cd "$smoke"
+          "./${{ matrix.binary }}" --version
+          "./${{ matrix.binary }}" config schema > schema.json
+          "./${{ matrix.binary }}" config validate "$GITHUB_WORKSPACE/examples/desired-state.json"
+          "./${{ matrix.binary }}" kb916 light effect validate "$GITHUB_WORKSPACE/examples/effect-composition.json"
+          "./${{ matrix.binary }}" completions bash > omg.bash
+          "./${{ matrix.binary }}" man > omg.1
+          "./${{ matrix.binary }}" mcp-manifest > mcp-manifest.json
+          set +e
+          "./${{ matrix.binary }}" devices
+          code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::omg devices with no hardware must exit 2 (no device), got $code"
+            exit 1
+          fi
+          "./${{ matrix.binary }}" diagnose --device 258a:010c --output diagnose.txt
+          code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "::error::omg diagnose with no matching device must exit 2, got $code"
+            exit 1
+          fi
+          test -s diagnose.txt
+
+      - name: Stage package
+        shell: bash
+        run: |
+          set -eu
+          stage="omg-${{ matrix.target }}"
+          mkdir -p "$stage/docs" "$stage/packaging" "$stage/examples" \
+                   "$stage/completions" "$stage/man"
+          cp "target/release/${{ matrix.binary }}" "$stage/"
+          cp LICENSE README.md CHANGELOG.md "$stage/"
+          cp docs/platforms.md "$stage/docs/"
+          cp packaging/70-gravastar.rules "$stage/packaging/"
+          cp examples/desired-state.json examples/lighting.json \
+             examples/effect-composition.json "$stage/examples/"
+          for shell in bash zsh fish powershell elvish; do
+            "target/release/${{ matrix.binary }}" completions "$shell" \
+              > "$stage/completions/omg.$shell"
+          done
+          "target/release/${{ matrix.binary }}" man --output "$stage/man"
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            powershell -Command "Compress-Archive -Path '$stage/*' -DestinationPath 'dist/${{ matrix.archive }}' -Force"
+          else
+            tar -czf "dist/${{ matrix.archive }}" -C "$stage" .
+          fi
+
+      - name: Build Windows per-user installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          ./packaging/windows/build-installer.ps1 -SkipBuild
+
+      - name: Verify Windows install / upgrade / uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = (Get-ChildItem target/installer/*-Setup-x64.exe | Select-Object -First 1).FullName
+          ./packaging/windows/test-installer.ps1 -Installer $installer
+          Copy-Item $installer dist/
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum * > "SHA256SUMS-${{ matrix.target }}.txt"
+          else
+            shasum -a 256 * > "SHA256SUMS-${{ matrix.target }}.txt"
+          fi
+          cat "SHA256SUMS-${{ matrix.target }}.txt"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omg-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach to draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          draft: true
+          generate_release_notes: true

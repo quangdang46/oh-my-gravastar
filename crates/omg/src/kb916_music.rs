@@ -316,6 +316,7 @@ pub(crate) struct FrameStream {
     light_blob: Vec<u8>,
     stop: Arc<AtomicBool>,
     started: Instant,
+    flash: Option<crate::flash_limit::FlashLimiter>,
 }
 
 /// One restore step report + whether the restore as a whole must be
@@ -422,6 +423,7 @@ pub(crate) fn catch_panic<T>(what: &str, f: impl FnOnce() -> T) -> std::result::
 pub(crate) struct PumpOutcome {
     pub sent: u64,
     pub suppressed: u64,
+    pub flash_limited: u64,
     pub elapsed_s: f64,
     /// `"ctrl-c"`, `"stop-request"` (a token-bound stop file appeared) or
     /// `"limit"` (duration exhausted, EOF, or a write error ended it).
@@ -463,6 +465,7 @@ pub(crate) fn open_stream(cli: &Cli) -> Result<StreamOpen> {
         light_blob,
         stop,
         started: Instant::now(),
+        flash: cli.flash_rate()?.map(crate::flash_limit::FlashLimiter::new),
     })))
 }
 
@@ -524,13 +527,16 @@ impl FrameStream {
             // panic boundary so a panicking closure cannot mark a
             // frame as sent.
             let generated = catch_panic("frame generation", || frame(t, period.as_secs_f32()));
-            let f = match generated {
+            let mut f = match generated {
                 Ok(f) => f,
                 Err(e) => {
                     stream_error = Some(e);
                     break;
                 }
             };
+            if let Some(limiter) = &mut self.flash {
+                limiter.apply(&mut f, period.as_secs_f32());
+            }
             if gate.should_send(&f, Instant::now()) {
                 match catch_panic("frame write", || {
                     self.kb.write_gif_frame(&f).map_err(|e| format!("{e:#}"))
@@ -571,6 +577,7 @@ impl FrameStream {
         PumpOutcome {
             sent,
             suppressed: gate.suppressed,
+            flash_limited: self.flash.as_ref().map_or(0, |l| l.limited),
             elapsed_s: self.started.elapsed().as_secs_f64(),
             stopped_by,
             stream_error,
@@ -918,6 +925,7 @@ pub(crate) fn run_music(
         "sample_rate": rate,
         "frames_sent": outcome.sent,
         "frames_suppressed": outcome.suppressed,
+        "frames_flash_limited": outcome.flash_limited,
         "analyses": stats.analyses,
         "beats": stats.beats,
         "bpm": stats.last_bpm,

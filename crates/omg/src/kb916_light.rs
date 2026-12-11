@@ -1052,6 +1052,7 @@ pub(crate) fn run_stream(
     let mut sent: u64 = 0;
     let mut generated: u64 = 0;
     let mut gate = crate::kb916_music::FrameGate::default();
+    let mut flash = cli.flash_rate()?.map(crate::flash_limit::FlashLimiter::new);
 
     // Panic-safe: a frame-source panic must not skip the restore.
     let stream_result: Result<()> =
@@ -1069,11 +1070,14 @@ pub(crate) fn run_stream(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
-                let frame = match source.next_frame(started.elapsed())? {
+                let mut frame = match source.next_frame(started.elapsed())? {
                     Some(f) => f,
                     None => break, // EOF
                 };
                 generated += 1;
+                if let Some(limiter) = &mut flash {
+                    limiter.apply(&mut frame, period.as_secs_f32());
+                }
                 if gate.should_send(&frame, Instant::now()) {
                     kb.write_gif_frame(&frame)?;
                     sent += 1;
@@ -1124,6 +1128,7 @@ pub(crate) fn run_stream(
             "event": "stream_done",
             "frames_sent": sent,
             "frames_suppressed": gate.suppressed,
+            "frames_flash_limited": flash.as_ref().map_or(0, |l| l.limited),
             "elapsed_s": elapsed,
             "stopped_by": stopped_by,
             "stream_error": stream_result.as_ref().err().map(|e| format!("{e:#}")),
@@ -1287,17 +1292,18 @@ fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
             });
             if cli.json {
                 print_json(&json!({
-                    "device": stream.device,
-                    "event": "effect_play_done",
-                    "name": name,
-                    "frames_sent": outcome.sent,
-                    "frames_suppressed": outcome.suppressed,
-                    "elapsed_s": outcome.elapsed_s,
-                    "stopped_by": outcome.stopped_by,
-                    "stream_error": outcome.stream_error,
-                    "restore": outcome.restore_steps,
-                    "restored": outcome.restored,
-                }))?;
+                            "device": stream.device,
+                            "event": "effect_play_done",
+                            "name": name,
+                            "frames_sent": outcome.sent,
+                            "frames_suppressed": outcome.suppressed,
+                "frames_flash_limited": outcome.flash_limited,
+                            "elapsed_s": outcome.elapsed_s,
+                            "stopped_by": outcome.stopped_by,
+                            "stream_error": outcome.stream_error,
+                            "restore": outcome.restore_steps,
+                            "restored": outcome.restored,
+                        }))?;
             } else {
                 println!(
                     "played {name}: {} frames in {:.1}s ({})",
@@ -1709,6 +1715,12 @@ mod tests {
             shared.borrow().feature_writes.is_empty(),
             "no write packet may be sent on a short light-data base"
         );
+    }
+
+    #[test]
+    fn committed_lighting_example_parses() {
+        let cfg = parse_light_config(include_str!("../../../examples/lighting.json")).unwrap();
+        assert_eq!(cfg.mode, Some(15));
     }
 
     #[test]
