@@ -1512,4 +1512,60 @@ mod tests {
         back[1] = 1;
         assert!(!keymap_readback_matches(&[0x29], &back));
     }
+
+    // ── Property tests (issue #22): reassembly totality + round-trip ──
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Valid chunk reports in any order reassemble to the payload.
+        #[test]
+        fn reassembly_shuffled_roundtrip(
+            payload in prop::collection::vec(any::<u8>(), 1..=200),
+            seed in any::<u64>(),
+        ) {
+            let total = payload.len().div_ceil(14);
+            let mut order: Vec<usize> = (0..total).collect();
+            // Deterministic shuffle from the seed (no rand dep).
+            let mut x = seed | 1;
+            for i in (1..order.len()).rev() {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                order.swap(i, (x as usize) % (i + 1));
+            }
+            let reports = response_reports(&payload, &order);
+            let (link, _state) = MockLink::new(reports);
+            let mut kb = Khub916Wireless::new(Box::new(link), 4);
+            let got = kb.read_profile(Some(payload.len())).unwrap();
+            prop_assert_eq!(got, payload);
+        }
+
+        /// Arbitrary reports: reassembly errors or succeeds, never
+        /// panics and never hangs (mock queue drains to timeout).
+        #[test]
+        fn reassembly_arbitrary_reports_total(
+            reports in prop::collection::vec(
+                prop::collection::vec(any::<u8>(), 0..=24), 0..=6),
+        ) {
+            let (link, _state) = MockLink::new(reports);
+            let mut kb = Khub916Wireless::new(Box::new(link), 4);
+            let _ = kb.read_profile(None);
+            let _ = kb.read_profile(Some(128));
+        }
+
+        /// Output packet checksum invariant + oversize rejection.
+        #[test]
+        fn output_packet_total(id in any::<u8>(), body in prop::collection::vec(any::<u8>(), 0..=24)) {
+            match output_packet(id, &body) {
+                Ok(pkt) => {
+                    prop_assert!(body.len() <= 18);
+                    prop_assert_eq!(&pkt[..body.len()], &body[..]);
+                    prop_assert_eq!(pkt[body.len()], checksum(id, &body));
+                }
+                Err(_) => prop_assert!(body.len() > 18),
+            }
+            let _ = validate_input_report(&body, id);
+            let _ = report_payload(&body);
+        }
+    }
 }

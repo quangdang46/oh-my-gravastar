@@ -42,6 +42,9 @@ export const en = {
     'Connected — read only. The keyboard is live for viewing; ' +
     'changes stay off until you approve this session.',
   'shell.editBanner.button': 'Enable editing',
+  'shell.updateAvailable': 'A new version is available.',
+  'shell.updateReload': 'Reload',
+  'shell.updateLater': 'Later',
   'shell.langLabel': 'Language',
 
   // ── Connection phases (core/conn-state.ts) ─────────────────────────

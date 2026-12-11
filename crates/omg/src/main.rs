@@ -1251,6 +1251,17 @@ pub(crate) fn json_capture_take() -> Vec<String> {
     JSON_CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
+/// Print the exact change BEFORE any bytes are sent (AGENTS.md
+/// §Safety 1). Human mode: stdout line. `--json` mode: stderr, so the
+/// stdout JSON document stays machine-parseable.
+pub(crate) fn print_change_before(cli: &Cli, change: &str) {
+    if cli.json {
+        eprintln!("change: {change}");
+    } else {
+        println!("change: {change}");
+    }
+}
+
 pub(crate) fn print_json(v: &impl serde::Serialize) -> Result<()> {
     let s = serde_json::to_string_pretty(v)?;
     let captured = JSON_CAPTURE.with(|c| {
@@ -1472,6 +1483,7 @@ fn cmd_mouse_set(cli: &Cli, field: &MouseSet) -> Result<ExitCode> {
 
     // Validate and describe the change before sending anything.
     let (description, expected) = plan_action(&mut m, &id, &action)?;
+    print_change_before(cli, &description);
 
     // Apply.
     apply_action(&mut m, &action).map_err(mouse_err)?;
@@ -2470,6 +2482,7 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                         count.saturating_sub(1)
                     );
                 }
+                print_change_before(cli, &format!("active profile -> {}", u16::from(*index) + 1));
                 kb.set_profile(*index)?;
                 let actual = kb.profile()?;
                 let verified = actual == *index;
@@ -2540,6 +2553,7 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                             .join(", ")
                     );
                 }
+                print_change_before(cli, &format!("polling rate -> {} Hz", rate_hz(id)));
                 kb.set_report_rate(id)?; // NoAnswer tolerated: the keyboard restarts
                                          // Read back; a restarted keyboard may not answer in time.
                 let (actual, verified) = match kb.report_rate() {
@@ -2592,6 +2606,7 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                 let Some((device, mut kb)) = open_kb(cli)? else {
                     return kb_absent(cli);
                 };
+                print_change_before(cli, &format!("os mode -> {os}"));
                 kb.set_system(v)?;
                 let actual = kb.system()?;
                 let verified = actual == v;
@@ -2681,6 +2696,7 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                 let Some((device, mut kb)) = open_kb(cli)? else {
                     return kb_absent(cli);
                 };
+                print_change_before(cli, &format!("lighting sleep -> {minutes} min"));
                 kb.set_lighting_sleep(*minutes)?;
                 let actual = kb.lighting_sleep()?;
                 let verified = actual == *minutes;
@@ -2714,6 +2730,14 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
             let Some((device, mut kb)) = open_kb(cli)? else {
                 return kb_absent(cli);
             };
+            print_change_before(
+                cli,
+                if start {
+                    "calibration start"
+                } else {
+                    "calibration stop"
+                },
+            );
             match kb.calibration(start) {
                 Ok(()) => {
                     if cli.json {
@@ -3229,6 +3253,10 @@ fn cmd_kb_keys(cli: &Cli, command: &KbKeys) -> Result<ExitCode> {
             let Some((device, mut kb)) = open_kb(cli)? else {
                 return kb_absent(cli);
             };
+            print_change_before(
+                cli,
+                &format!("layer {layer} r{row} c{col} keycode -> 0x{code_v:04X}"),
+            );
             kb.set_key_code(*layer, *row, *col, code_v)?;
             let actual = kb.key_code(*layer, *row, *col)?;
             let verified = actual == code_v;
@@ -3269,6 +3297,17 @@ fn cmd_kb_keys(cli: &Cli, command: &KbKeys) -> Result<ExitCode> {
             let Some((device, mut kb)) = open_kb(cli)? else {
                 return kb_absent(cli);
             };
+            print_change_before(
+                cli,
+                &format!(
+                    "layer {layer} row {row} keycodes -> {}",
+                    parsed
+                        .iter()
+                        .map(|c| format!("0x{c:04X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            );
             kb.set_key_codes(*layer, *row, &parsed)?;
             let actual = kb.key_codes(*layer, *row)?;
             let verified = actual == parsed;
@@ -3368,6 +3407,7 @@ fn cmd_kb_hk(cli: &Cli, command: &KbHk) -> Result<ExitCode> {
             let Some((device, mut kb)) = open_kb(cli)? else {
                 return kb_absent(cli);
             };
+            print_change_before(cli, &format!("r{row} c{col}: {}", hk_params_text(&params)));
             let echoes = kb.set_higher_key(*row, *col, &params)?;
             let expected_packets = if matches!(
                 params,
@@ -3540,6 +3580,13 @@ fn cmd_kb_macro(cli: &Cli, command: &KbMacro) -> Result<ExitCode> {
             let Some((device, mut kb)) = open_kb(cli)? else {
                 return kb_absent(cli);
             };
+            print_change_before(
+                cli,
+                &format!(
+                    "macro {id}: {} actions, rep {rep_num}, mode {mode}",
+                    parsed.len()
+                ),
+            );
             // Data pages first, header last so `valid` flips only after
             // the payload landed.
             for (off, chunk) in parsed.chunks(15).enumerate() {
@@ -3998,6 +4045,7 @@ fn cmd_kb_perf(cli: &Cli, command: &KbPerf) -> Result<ExitCode> {
             };
             let base = kb.key_perf(*row, *col)?;
             let (new, changes) = apply_perf_spec(&base, &spec)?;
+            print_change_before(cli, &format!("key r{row} c{col}: {}", changes.join("; ")));
             kb.set_key_perf(*row, *col, &new)?;
             let actual = kb.key_perf(*row, *col)?;
             let verified = actual == new;
@@ -4033,6 +4081,15 @@ fn cmd_kb_perf(cli: &Cli, command: &KbPerf) -> Result<ExitCode> {
                 return kb_absent(cli);
             };
             let slots = kb.key_slots()?;
+            print_change_before(
+                cli,
+                &format!(
+                    "perf set-all: {} keys (mode {} actuation {} mm)",
+                    slots.len(),
+                    write.mode,
+                    write.actuation
+                ),
+            );
             let mut expected: Vec<((u8, u8), he::KeyPerf)> = Vec::with_capacity(slots.len());
             let mut failures: Vec<serde_json::Value> = Vec::new();
             for s in &slots {
@@ -4260,6 +4317,13 @@ fn cmd_kb_light(cli: &Cli, command: &KbLight) -> Result<ExitCode> {
             if let Some(c) = color {
                 l.color_index = *c;
             }
+            print_change_before(
+                cli,
+                &format!(
+                    "lighting area {area}: on={} mode={} bright={} speed={} dir={} color={}",
+                    l.on, l.mode, l.brightness, l.speed, l.direction, l.color_index
+                ),
+            );
             kb.set_lighting(*area, &l)?;
             let actual = kb.lighting(*area)?;
             let verified = actual == l;
@@ -4339,6 +4403,14 @@ fn cmd_kb_light(cli: &Cli, command: &KbLight) -> Result<ExitCode> {
                 for (i, c) in parsed.iter().enumerate() {
                     palette[i] = *c;
                 }
+                print_change_before(
+                    cli,
+                    &format!(
+                        "palette area {area} entries 0..{} -> {}",
+                        parsed.len() - 1,
+                        colors.join(" ")
+                    ),
+                );
                 kb.set_palette(*area, &palette)?;
                 let actual = kb.palette(*area)?;
                 let verified = actual == palette;
@@ -4569,9 +4641,10 @@ enum Kb916Light {
     },
     /// Stream live RGB frames to the keyboard backlight (khub916 cmd 8,
     /// vendor `setGifLight` — docs/protocol-khub916.md §6). Frames are
-    /// 378 bytes = 126 keys × RGB in the cmd-6 planar order
-    /// ([R×126][G×126][B×126]); `--pattern` generates test frames,
-    /// `--file` streams raw concatenated frames (`-` = stdin, one 378-byte
+    /// 378 bytes = 126 keys × RGB. `--pattern` generates interleaved
+    /// per-LED RGB frames (live-verified cmd-8 order; planar
+    /// [R×126][G×126][B×126] is the cmd-6 custom-light order, not cmd-8);
+    /// `--file` streams raw concatenated frames verbatim (`-` = stdin, one 378-byte
     /// frame per read). Requires `--yes`; the pre-stream lighting state
     /// (profile + light-data blob) is restored on exit or Ctrl-C.
     /// Live-verified status: see docs/research/music-reactive-feasibility.md.
@@ -4785,13 +4858,13 @@ enum Kb916Light {
         /// (default: solid --color).
         #[arg(long)]
         palette: Option<String>,
-        /// Scroll speed in cells/sec (default 6.0).
+        /// Scroll speed in cells/sec, 0.1..=120 (default 6.0).
         #[arg(long, default_value_t = 6.0)]
         speed: f32,
-        /// Canvas columns visible across the strip (default 21).
+        /// Canvas columns visible across the strip, 1..=64 (default 21).
         #[arg(long, default_value_t = 21)]
         cols: usize,
-        /// Canvas rows (default 6 — K1 Pro physical row count).
+        /// Canvas rows, 1..=16 (default 6 — K1 Pro physical row count).
         #[arg(long, default_value_t = 6)]
         rows: usize,
         /// LED byte order: interleaved (live-verified) | planar.
@@ -5082,7 +5155,7 @@ fn cmd_kb916(cli: &Cli, command: &Kb916Commands) -> Result<ExitCode> {
             if *layer > 3 || *system > 1 {
                 bail!("invalid keymap argument: --layer must be 0-3, --system 0-1");
             }
-            let arg = (*layer & 3) | ((*system & 1) << 2);
+            let arg = khub::keymap_arg(*layer, *system)?;
             let values = kb.key_values(arg)?;
             let keys: Vec<khub::KeyValue> =
                 values.iter().map(|&v| khub::decode_key_value(v)).collect();
@@ -5346,6 +5419,7 @@ fn cmd_kb916_reset(cli: &Cli, kind: u8, yes: bool) -> Result<ExitCode> {
         Ok(s) => s,
         Err(code) => return Ok(code),
     };
+    print_change_before(cli, &format!("reset keyboard (type {kind})"));
     kb.reset_keyboard(kind)?;
     if cli.json {
         print_json(&json!({
@@ -5423,8 +5497,15 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
 
     match set {
         Kb916Set::Key { index, value, .. } => {
-            let arg = (layer & 3) | ((system & 1) << 2);
+            let arg = khub::keymap_arg(layer, system)?;
             let new = parse_kb916_key_value(value)?;
+            print_change_before(
+                cli,
+                &format!(
+                    "key[{index}] (pos {}) layer {layer} system {system} -> 0x{new:08X}",
+                    8 + index * 4
+                ),
+            );
             // `write_keymap_rmw` reads and validates the base itself
             // (AGENTS.md §Safety 6) — a short read is refused, not padded.
             let mut old = 0u32;
@@ -5458,6 +5539,7 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
                 "keymap layer {layer} system {system}: {} entries replaced",
                 values.len()
             );
+            print_change_before(cli, &change);
             // Route through RMW so the §Safety 6 base validation (non-empty,
             // cross-arg completeness, fail-closed reference) and the
             // §Safety 7 unknown-tag gate apply exactly as for `set key` —
@@ -5480,6 +5562,14 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
             let profile = kb.profile()?;
             let old = profile.sleep_seconds();
             let blob = profile.with_sleep_seconds(*seconds)?;
+            print_change_before(
+                cli,
+                &format!(
+                    "sleep time: {} -> {} s",
+                    old.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+                    seconds
+                ),
+            );
             let outcome = kb.write_profile(&blob)?;
             let change = format!(
                 "sleep time: {} -> {} s",
@@ -5498,6 +5588,15 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
             let profile = kb.profile()?;
             let old_mode = profile.light_mode();
             let blob = profile.with_light_mode(*mode, *speed, *bright, *light_type)?;
+            print_change_before(
+                cli,
+                &format!(
+                    "light mode: {} -> {mode} (speed {speed}, bright {bright}, type {light_type})",
+                    old_mode
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "?".into())
+                ),
+            );
             let outcome = kb.write_profile(&blob)?;
             let change = format!(
                 "light mode: {} -> {mode} (speed {speed}, bright {bright}, type {light_type})",
@@ -5536,6 +5635,7 @@ fn cmd_kb916_set(cli: &Cli, set: &Kb916Set) -> Result<ExitCode> {
                     b: c.b,
                 })
                 .collect();
+            print_change_before(cli, &change);
             let outcome = kb.write_custom_light_colors(&wire)?;
             kb916_write_report(cli, &device, &change, &outcome)
         }
@@ -5838,6 +5938,9 @@ fn cmd_profile_watch(
     if apply && !yes {
         bail!("refusing to write without --yes (docs/plan.md §2: writes are opt-in)");
     }
+    // Unsupported platform refuses before opening the device or
+    // printing "watching"; transient errors in the loop retry.
+    watch::ensure_supported()?;
     let rules = match rules_path {
         Some(p) => Some(watch::WatchRules::load(p)?),
         None => None,
@@ -5892,21 +5995,50 @@ fn cmd_profile_watch(
         ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
             .map_err(|e| anyhow!("failed to install Ctrl-C/SIGTERM handler: {e}"))?;
     }
-    // Dedup key: what we last reported/applied.
-    let mut last: Option<(String, Option<String>, Option<u8>)> = None;
+    // Dedup only on success: a failed switch is retried next poll.
+    let mut tracker = watch::WatchTracker::new();
     let period = watch::interval(interval_ms.max(50));
     while !stop.load(Ordering::SeqCst) {
-        let app = watch::foreground_app()?;
-        let profile = rules.as_ref().and_then(|r| r.profile_for(&app));
-        let key = (app.name.clone(), app.bundle_id.clone(), profile);
-        if last.as_ref() != Some(&key) {
-            last = Some(key);
-            emit_watch_event(cli, &app, profile, apply, kb_ctx.as_mut());
+        let mut sleep_for = period;
+        match watch::foreground_app() {
+            Ok(app) => {
+                let profile = rules.as_ref().and_then(|r| r.profile_for(&app));
+                let key = (app.name.clone(), app.bundle_id.clone(), profile);
+                if tracker.should_process(&key) {
+                    match emit_watch_event(cli, &app, profile, apply, kb_ctx.as_mut()) {
+                        // Done, or terminal (out-of-range profile for
+                        // this device: permanent, dedup so it does
+                        // not spam retries forever).
+                        WatchOutcome::Done | WatchOutcome::Terminal => tracker.record_success(key),
+                        WatchOutcome::Retry => sleep_for = tracker.record_failure(period),
+                    }
+                }
+            }
+            Err(e) => {
+                sleep_for = tracker.record_failure(period);
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "event": "error",
+                            "error": format!("{e:#}"),
+                            "retry_in_ms": sleep_for.as_millis(),
+                            "failures": tracker.failures(),
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    eprintln!(
+                        "profile watch: foreground query failed: {e:#} (retrying in {} ms)",
+                        sleep_for.as_millis()
+                    );
+                }
+            }
         }
         // Sleep in slices so SIGINT/SIGTERM is noticed promptly.
         let mut slept = Duration::ZERO;
-        while slept < period && !stop.load(Ordering::SeqCst) {
-            let slice = Duration::from_millis(25).min(period - slept);
+        while slept < sleep_for && !stop.load(Ordering::SeqCst) {
+            let slice = Duration::from_millis(25).min(sleep_for - slept);
             std::thread::sleep(slice);
             slept += slice;
         }
@@ -5915,14 +6047,22 @@ fn cmd_profile_watch(
 }
 
 /// Print one watch event; with `--apply` also perform + verify the
-/// profile switch on the held HE handle.
+/// profile switch on the held HE handle. Returns true on success
+/// (report-only, no profile to switch, or applied+verified) — the
+/// caller dedups only then, so failures retry with backoff.
+enum WatchOutcome {
+    Done,
+    Retry,
+    Terminal,
+}
+
 fn emit_watch_event(
     cli: &Cli,
     app: &watch::ForegroundApp,
     profile: Option<u8>,
     apply: bool,
     kb_ctx: Option<&mut (he::HeKeyboard, u8)>,
-) {
+) -> WatchOutcome {
     let mut event = json!({
         "event": "app",
         "name": app.name,
@@ -5931,21 +6071,36 @@ fn emit_watch_event(
         "applied": false,
         "verified": false,
     });
+    let mut outcome = WatchOutcome::Done;
     if apply {
         if let Some(p) = profile {
             if let Some((kb, count)) = kb_ctx {
                 if p < *count {
+                    // Exact change printed BEFORE sending (§Safety 1).
+                    print_change_before(
+                        cli,
+                        &format!(
+                            "active profile -> {} (foreground: {})",
+                            u16::from(p) + 1,
+                            app.name
+                        ),
+                    );
                     match kb.set_profile(p).and_then(|()| kb.profile()) {
                         Ok(actual) => {
                             event["applied"] = json!(true);
                             event["verified"] = json!(actual == p);
+                            if actual != p {
+                                outcome = WatchOutcome::Retry;
+                            }
                             event["actual"] = json!(actual);
                         }
                         Err(e) => {
+                            outcome = WatchOutcome::Retry;
                             event["error"] = json!(e.to_string());
                         }
                     }
                 } else {
+                    outcome = WatchOutcome::Terminal;
                     event["error"] = json!(format!(
                         "profile {p} out of range (0..{})",
                         count.saturating_sub(1)
@@ -5971,6 +6126,7 @@ fn emit_watch_event(
         }
         println!("{line}");
     }
+    outcome
 }
 
 /// Capture the full readable state of one device as the `state` object of

@@ -317,7 +317,13 @@ fn semantic_errors(doc: &Value) -> Result<Vec<String>> {
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
             .unwrap_or(u8::MAX);
-        let arg = (layer & 3) | ((system & 1) << 2);
+        let arg = match omg_proto_khub916::keymap_arg(layer, system) {
+            Ok(a) => a,
+            Err(e) => {
+                errs.push(format!("keymap: {e:#}"));
+                u8::MAX // sentinel: claims below cannot collide with a real arg
+            }
+        };
         let mode = km["mode"].as_str().unwrap_or("");
         if let Some(entries) = km.get("entries").and_then(Value::as_array) {
             let mut seen = BTreeSet::new();
@@ -730,7 +736,7 @@ fn apply_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> R
         if loops == 0 {
             bail!("macros[{i}].bind: loop_count must be >= 1");
         }
-        let values = kb.key_values(kb916_macro::keymap_arg(layer, system))?;
+        let values = kb.key_values(kb916_macro::keymap_arg(layer, system)?)?;
         if key >= values.len() {
             bail!(
                 "macros[{i}].bind: key slot {key} out of range (keymap has {} slots)",
@@ -913,7 +919,7 @@ fn snap_khub_keymap(kb: &mut omg_proto_khub916::Khub916, km: &Value) -> Result<V
         .and_then(|n| u8::try_from(n).ok())
         .unwrap_or(u8::MAX);
     kb916_macro::check_keymap_args(layer, system)?;
-    let values = kb.key_values(kb916_macro::keymap_arg(layer, system))?;
+    let values = kb.key_values(kb916_macro::keymap_arg(layer, system)?)?;
     Ok(json!({"kind":"khub916-keymap","args":[{
         "layer": layer, "system": system, "values": values,
     }]}))
@@ -944,7 +950,7 @@ fn snap_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> Re
             .unwrap_or(u8::MAX);
         let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
         kb916_macro::check_keymap_args(layer, system)?;
-        let arg = kb916_macro::keymap_arg(layer, system);
+        let arg = kb916_macro::keymap_arg(layer, system)?;
         let values = match cache.entry(arg) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(kb.key_values(arg)?),
@@ -2343,7 +2349,7 @@ fn khub916_current_doc(
         sections.insert("lighting".into(), lighting);
     }
 
-    let arg = kb916_macro::keymap_arg(layer, system);
+    let arg = kb916_macro::keymap_arg(layer, system)?;
     let values = kb.key_values(arg)?;
     sections.insert("keymap".into(), keymap_section_json(layer, system, &values));
 

@@ -238,16 +238,46 @@ fn voltage_to_percent(mv: u16, charging: bool) -> u8 {
 
 /// Build a 16-byte request packet. `checksum` satisfies
 /// `(8 + sum of all 16 bytes) & 0xFF == 0x55`.
-pub fn packet(cmd: u8, address: u16, len: u8, data: &[u8]) -> [u8; 16] {
+///
+/// Fail-closed (no silent truncation): `len` and `data` must each fit
+/// the 10-byte data field, and a non-empty `data` must be exactly
+/// `len` bytes. (Reads pass empty `data` with `len` = bytes wanted.)
+pub fn packet(cmd: u8, address: u16, len: u8, data: &[u8]) -> Result<[u8; 16]> {
+    // Command whitelist: blacklisted pairing/reset/RF commands can
+    // never even be constructed through this constructor.
+    let shape_ok = match cmd {
+        CMD_INFO => len == 8 && data.len() == 8,
+        CMD_ONLINE | CMD_BATTERY | CMD_MOUSE_FW | CMD_DONGLE_FW => len == 0 && data.is_empty(),
+        CMD_READ => (1..=10).contains(&len) && data.is_empty(),
+        CMD_WRITE => (1..=10).contains(&len) && data.len() == len as usize,
+        _ => false,
+    };
+    if !shape_ok {
+        bail!(
+            "invalid mouse packet cmd {cmd:#04x} len {len} data {} bytes",
+            data.len()
+        );
+    }
+    if len > 10 {
+        bail!("mouse packet len {len} exceeds 10-byte data field");
+    }
+    if data.len() > 10 {
+        bail!(
+            "mouse packet data {} bytes exceeds 10-byte data field",
+            data.len()
+        );
+    }
+    if !data.is_empty() && data.len() != len as usize {
+        bail!("mouse packet len {len} != data length {}", data.len());
+    }
     let mut p = [0u8; 16];
     p[0] = cmd;
     p[2..4].copy_from_slice(&address.to_be_bytes());
     p[4] = len;
-    let n = data.len().min(10);
-    p[5..5 + n].copy_from_slice(&data[..n]);
+    p[5..5 + data.len()].copy_from_slice(data);
     let sum = p[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
     p[15] = 0x55u8.wrapping_sub(RID).wrapping_sub(sum);
-    p
+    Ok(p)
 }
 
 fn pair(v: u8) -> [u8; 2] {
@@ -355,7 +385,7 @@ impl CompxMouse {
                 0,
                 0,
             ],
-        ))?;
+        )?)?;
         if d[9] == 0 || d[10] == 0 {
             return Err(anyhow!("mouse offline"));
         }
@@ -386,11 +416,11 @@ impl CompxMouse {
     }
 
     pub fn online(&mut self) -> Result<bool> {
-        Ok(self.request(packet(CMD_ONLINE, 0, 0, &[]))?[5] == 1)
+        Ok(self.request(packet(CMD_ONLINE, 0, 0, &[])?)?[5] == 1)
     }
 
     pub fn battery(&mut self) -> Result<Battery> {
-        let d = self.request(packet(CMD_BATTERY, 0, 0, &[]))?;
+        let d = self.request(packet(CMD_BATTERY, 0, 0, &[])?)?;
         let charging = d[6] == 1;
         let millivolts = u16::from_be_bytes([d[7], d[8]]);
         let level = if d[9] == 1 {
@@ -411,13 +441,15 @@ impl CompxMouse {
     /// for wired links and for older receivers that don't answer.
     pub fn firmware(&mut self) -> Result<(String, Option<String>)> {
         let fmt = |d: [u8; 16]| format!("v{}.{:02x}", d[5], d[6]);
-        let mouse = fmt(self.request(packet(CMD_MOUSE_FW, 0, 0, &[]))?);
+        let mouse = fmt(self.request(packet(CMD_MOUSE_FW, 0, 0, &[])?)?);
         let wired = self.identity.map(|i| i.wired).unwrap_or(false);
         // Older receivers don't answer the version query.
         let dongle = if wired {
             None
         } else {
-            self.request(packet(CMD_DONGLE_FW, 0, 0, &[])).ok().map(fmt)
+            self.request(packet(CMD_DONGLE_FW, 0, 0, &[])?)
+                .ok()
+                .map(fmt)
         };
         Ok((mouse, dongle))
     }
@@ -425,10 +457,18 @@ impl CompxMouse {
     // ── Flash access ───────────────────────────────────────────────────
 
     pub fn read_flash(&mut self, address: u16, len: usize) -> Result<Vec<u8>> {
+        // Checked end: address+len must not wrap the u16 flash space.
+        let end = (address as u32)
+            .checked_add(len as u32)
+            .filter(|&e| e <= u16::MAX as u32 + 1)
+            .ok_or_else(|| anyhow!("mouse flash read {address}+{len} overflows address space"))?;
+        let _ = end;
         let mut out = Vec::with_capacity(len);
         for off in (0..len).step_by(10) {
             let n = (len - off).min(10);
-            let d = self.request(packet(CMD_READ, address + off as u16, n as u8, &[]))?;
+            let addr = u16::try_from(address as u32 + off as u32)
+                .map_err(|_| anyhow!("mouse flash read address overflow"))?;
+            let d = self.request(packet(CMD_READ, addr, n as u8, &[])?)?;
             out.extend_from_slice(&d[5..5 + n]);
         }
         Ok(out)
@@ -436,10 +476,13 @@ impl CompxMouse {
 
     /// Write raw bytes to flash. **Refuses any range outside `WRITABLE`.**
     fn write_flash(&mut self, address: u16, bytes: &[u8]) -> Result<()> {
-        let end = address + bytes.len() as u16;
-        if !WRITABLE
-            .iter()
-            .any(|&(start, size)| address >= start && end <= start + size)
+        // Checked arithmetic in u32: a wrapping u16 end could land
+        // back inside a WRITABLE range and pass the allowlist.
+        let end = address as u32 + bytes.len() as u32;
+        if end > u16::MAX as u32 + 1
+            || !WRITABLE
+                .iter()
+                .any(|&(start, size)| address >= start && end <= start as u32 + size as u32)
         {
             bail!("refusing to write flash {address}+{}", bytes.len());
         }
@@ -447,12 +490,9 @@ impl CompxMouse {
             bail!("mouse offline — if it is on the wireless receiver, move it to wake the link");
         }
         for (i, chunk) in bytes.chunks(10).enumerate() {
-            self.request(packet(
-                CMD_WRITE,
-                address + (i * 10) as u16,
-                chunk.len() as u8,
-                chunk,
-            ))?;
+            let addr = u16::try_from(address as u32 + (i * 10) as u32)
+                .map_err(|_| anyhow!("mouse flash write address overflow"))?;
+            self.request(packet(CMD_WRITE, addr, chunk.len() as u8, chunk)?)?;
         }
         Ok(())
     }
@@ -582,6 +622,10 @@ impl CompxMouse {
         self.write_value(addr::LOD, v)
     }
 
+    /// Wire range for speed/brightness is 0..=9 (a device may store 0
+    /// and restore must reproduce it); user-facing CLI/schema restrict
+    /// to 1..=9. Values >9 are rejected, never truncated.
+    ///
     /// Write the whole lighting record, including when turning off:
     /// writing only the on/off byte would silently drop the requested
     /// mode/colour/speed/brightness, so a later "light on" (or a profile
@@ -691,23 +735,44 @@ mod tests {
     }
 
     #[test]
+    fn packet_rejects_truncation_and_mismatch() {
+        assert!(packet(CMD_WRITE, 0, 11, &[0u8; 11]).is_err()); // len > 10
+        assert!(packet(CMD_WRITE, 0, 10, &[0u8; 11]).is_err()); // data > 10
+        assert!(packet(CMD_WRITE, 0, 3, &[1, 2]).is_err()); // len != data
+        assert!(packet(CMD_WRITE, 0, 0, &[1]).is_err());
+        assert!(packet(CMD_READ, 0, 10, &[]).is_ok()); // read: empty data
+                                                       // Blacklisted/unknown commands cannot be constructed at all.
+        for cmd in [0x05u8, 0x06, 0x09, 0x31, 0xFF] {
+            assert!(packet(cmd, 0, 0, &[]).is_err(), "cmd {cmd:#x}");
+        }
+        // Address+len overflow must not wrap into a writable range.
+        let mut m = CompxMouse {
+            link: Box::new(NullLink),
+            identity: None,
+        };
+        assert!(m.read_flash(0xFFFE, 10).is_err());
+        assert!(m.write_flash(0xFFFE, &[0u8; 10]).is_err());
+        assert!(m.write_flash(0, &vec![0u8; 70_000]).is_err());
+    }
+
+    #[test]
     fn packets_match_captured_bytes() {
         // Battery request and "1000 Hz" write as seen on the wire.
-        assert_eq!(packet(CMD_BATTERY, 0, 0, &[])[15], 0x49);
-        let p = packet(CMD_WRITE, 0, 2, &pair(1));
+        assert_eq!(packet(CMD_BATTERY, 0, 0, &[]).unwrap()[15], 0x49);
+        let p = packet(CMD_WRITE, 0, 2, &pair(1)).unwrap();
         assert_eq!(p[..7], [0x07, 0, 0, 0, 2, 0x01, 0x54]);
         assert_eq!(p[15], 0xef);
         // Every packet satisfies the checksum invariant.
-        for cmd in [
-            CMD_INFO,
-            CMD_ONLINE,
-            CMD_BATTERY,
-            CMD_WRITE,
-            CMD_READ,
-            CMD_MOUSE_FW,
-            CMD_DONGLE_FW,
+        for (cmd, len, data) in [
+            (CMD_INFO, 8, &[1u8, 2, 3, 4, 5, 6, 7, 8][..]),
+            (CMD_ONLINE, 0, &[][..]),
+            (CMD_BATTERY, 0, &[][..]),
+            (CMD_WRITE, 3, &[1u8, 2, 3][..]),
+            (CMD_READ, 3, &[][..]),
+            (CMD_MOUSE_FW, 0, &[][..]),
+            (CMD_DONGLE_FW, 0, &[][..]),
         ] {
-            let p = packet(cmd, 0x1234, 3, &[1, 2, 3]);
+            let p = packet(cmd, 0x1234, len, data).unwrap();
             let sum = (0x08u16 + p.iter().map(|&b| b as u16).sum::<u16>()) & 0xff;
             assert_eq!(sum, 0x55, "cmd {cmd:#x}");
         }
@@ -760,7 +825,7 @@ mod tests {
 
     #[test]
     fn reply_validation_length_checksum_address() {
-        let pkt = packet(CMD_READ, 160, 9, &[]);
+        let pkt = packet(CMD_READ, 160, 9, &[]).unwrap();
         let good = reply(&pkt, 0);
         assert!(reply_matches(&pkt, &good));
         // Truncated / padded reports are not answers.
@@ -773,10 +838,10 @@ mod tests {
         bad[5] ^= 0xFF;
         assert!(!reply_matches(&pkt, &bad));
         // Wrong flash address echo (stale answer to another read).
-        let other = packet(CMD_READ, 161, 9, &[]);
+        let other = packet(CMD_READ, 161, 9, &[]).unwrap();
         assert!(!reply_matches(&pkt, &reply(&other, 0)));
         // Wrong command echo.
-        let other = packet(CMD_BATTERY, 0, 0, &[]);
+        let other = packet(CMD_BATTERY, 0, 0, &[]).unwrap();
         assert!(!reply_matches(&pkt, &reply(&other, 0)));
     }
 
@@ -801,7 +866,7 @@ mod tests {
                 Ok(self.0.lock().unwrap().replies.pop_front())
             }
         }
-        let online_pkt = packet(CMD_ONLINE, 0, 0, &[]);
+        let online_pkt = packet(CMD_ONLINE, 0, 0, &[]).unwrap();
         let mut online = reply(&online_pkt, 0);
         online[5] = 1;
         let sum = online[..15].iter().fold(0u8, |a, &b| a.wrapping_add(b));
@@ -814,7 +879,8 @@ mod tests {
             addr::LIGHT,
             9,
             &[rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], chk, 0, 0x55],
-        );
+        )
+        .unwrap();
         let state = Arc::new(Mutex::new(Shared {
             sent: Vec::new(),
             replies: [online, reply(&write_pkt, 0)].into(),
@@ -950,16 +1016,25 @@ mod prop_tests {
     }
 
     proptest! {
-        /// Every request packet satisfies the wire checksum invariant,
-        /// for arbitrary command, address, length and payload.
+        /// Every valid-shape request packet satisfies the wire
+        /// checksum invariant; arbitrary shapes are rejected iff they
+        /// violate the command whitelist.
         #[test]
         fn packet_checksum_invariant(
-            cmd in any::<u8>(),
             address in any::<u16>(),
-            len in any::<u8>(),
-            data in prop::collection::vec(any::<u8>(), 0..=16),
+            (cmd, len, data) in prop_oneof![
+                prop::collection::vec(any::<u8>(), 8)
+                    .prop_map(|d| (CMD_INFO, 8u8, d)),
+                Just((CMD_ONLINE, 0u8, Vec::new())),
+                Just((CMD_BATTERY, 0u8, Vec::new())),
+                (1u8..=10).prop_flat_map(|len| {
+                    prop::collection::vec(any::<u8>(), len as usize)
+                        .prop_map(move |d| (CMD_WRITE, len, d))
+                }),
+                (1u8..=10).prop_map(|len| (CMD_READ, len, Vec::new())),
+            ],
         ) {
-            let p = packet(cmd, address, len, &data);
+            let p = packet(cmd, address, len, &data).unwrap();
             prop_assert_eq!(p[0], cmd);
             prop_assert_eq!(p[4], len);
             let sum = (0x08u16 + p.iter().map(|&b| b as u16).sum::<u16>()) & 0xff;

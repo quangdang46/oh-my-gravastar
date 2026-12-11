@@ -73,6 +73,9 @@ pub mod light;
 pub mod macro916;
 pub mod wireless;
 
+#[cfg(test)]
+mod prop_tests;
+
 // ── Wire constants (docs/protocol-khub916.md §2/§6) ─────────────────────
 
 /// Feature-report payload size: every request is zero-padded to this.
@@ -428,6 +431,16 @@ pub enum KeyValue {
     },
 }
 
+/// Pack keymap `layer`/`system` into the cmd-131/3 arg byte.
+/// Fail-closed: out-of-range values are rejected, never masked
+/// (masking layer 4 would silently write layer 0).
+pub fn keymap_arg(layer: u8, system: u8) -> Result<u8> {
+    if layer > 3 || system > 1 {
+        bail!("khub916 keymap: layer must be 0..=3, system 0..=1 (got {layer}/{system})");
+    }
+    Ok(layer | (system << 2))
+}
+
 /// Decode one big-endian u32 keymap value. Tag = bits 31..24 (spec §6).
 pub fn decode_key_value(v: u32) -> KeyValue {
     if v == 0 {
@@ -768,9 +781,14 @@ impl Khub916 {
     }
 
     /// Keymap values for one layer/system arg (cmd 131). `arg` uses the
-    /// keymap encoding `layer & 3 | (system & 1) << 2`; the live-verified
+    /// keymap encoding `layer | system << 2`; the live-verified
     /// default read used arg 0. Response payload = N × u32 BE.
     pub fn key_values(&mut self, arg: u8) -> Result<Vec<u32>> {
+        if arg > 7 {
+            bail!(
+                "khub916 keymap arg {arg} out of range (0..=7 = layer 0..=3 | system 0..=1 << 2)"
+            );
+        }
         self.guard(|s| {
             // Tags 248/1.
             let p = s.query(CMD_KEYMAP_READ, arg, 0xF8, 0x01)?;
@@ -901,7 +919,7 @@ impl Khub916 {
     }
 
     /// Write the keymap (cmd 3, tags 248/1). `layer`/`system` pack into
-    /// `arg = layer & 3 | (system & 1) << 2`. `values` is the u32 BE key
+    /// `arg = layer | system << 2` (see [`keymap_arg`]). `values` is the u32 BE key
     /// list — at most [`KEYMAP_ENTRIES`] (128); shorter lists are zero
     /// padded exactly like the vendor `formatKeyPayload`.
     ///
@@ -929,7 +947,7 @@ impl Khub916 {
                 values.len()
             );
         }
-        let arg = (layer & 3) | ((system & 1) << 2);
+        let arg = keymap_arg(layer, system)?;
         // Vendor formatKeyPayload: u32 BE values, zero-pad to 512, then the
         // packet's last two bytes become the 5A A5 end marker.
         let mut payload = [0u8; KEYMAP_ENTRIES * 4];
@@ -994,7 +1012,7 @@ impl Khub916 {
     where
         F: FnOnce(&mut Vec<u32>) -> Result<()>,
     {
-        let arg = (layer & 3) | ((system & 1) << 2);
+        let arg = keymap_arg(layer, system)?;
         let mut values = self.key_values(arg)?;
         if values.is_empty() {
             bail!(
@@ -2348,8 +2366,14 @@ mod tests {
         let mut kb = Khub916::new(Box::new(link), 6);
         assert!(kb.write_keymap(0, 0, &[]).is_err());
         assert!(kb.write_keymap(0, 0, &vec![0u32; 129]).is_err());
+        // Out-of-range layer/system rejected, never masked to layer 0.
+        assert!(kb.write_keymap(4, 0, &[0x29]).is_err());
+        assert!(kb.write_keymap(0, 2, &[0x29]).is_err());
+        assert!(kb.key_values(8).is_err());
+        assert!(keymap_arg(3, 1).unwrap() == 7);
+        assert!(keymap_arg(4, 0).is_err() && keymap_arg(0, 2).is_err());
         assert!(shared.borrow().feature_writes.is_empty());
-        // arg = layer&3 | (system&1)<<2 → layer 2, system 1 → 0b110 = 6.
+        // arg = layer | system<<2 → layer 2, system 1 → 0b110 = 6.
         let values = vec![0x29u32; 4];
         let link2 = MockLink::new(vec![Ok(keymap_read_response(6, &values))]);
         let shared2 = link2.shared();
