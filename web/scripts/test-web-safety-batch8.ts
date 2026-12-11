@@ -113,10 +113,11 @@ const source = (over: Partial<SnapshotSource> = {}): SnapshotSource => ({
       setTimeout(() => {
         if (!pending) return;
         const cmd = lastPkt![0]!;
-        const payloadLen = cmd === 131 ? 504 : 128;
+        const payloadLen = cmd === 131 ? 504 : cmd === 130 ? 9 : 128;
         const resp = new Uint8Array(7 + payloadLen);
         resp.set(lastPkt!.slice(0, 7), 0);
-        if (cmd === 131) table.forEach((v, i) => {
+        if (cmd === 130) resp.set([0x03, 0, 0, 0, 0x01, 0x97, 0x01, 0x00, 0x00], 7);
+        else if (cmd === 131) table.forEach((v, i) => {
           const o = 7 + i * 4;
           resp[o] = v >>> 24; resp[o + 1] = v >>> 16; resp[o + 2] = v >>> 8; resp[o + 3] = v;
         });
@@ -129,7 +130,7 @@ const source = (over: Partial<SnapshotSource> = {}): SnapshotSource => ({
   const session = new Khub916Session(device as never, 6, { timeoutMs: 1000, writeSettleMs: 0 });
   const next = new Array(126).fill(4); next[0] = 30;
   await Promise.all([session.writeKeymap(0, 0, next), session.profile()]);
-  check('write+readback before queued read', cmds.join(',') === '3,131,132', cmds.join(','));
+  check('write+readback before queued read', cmds.join(',') === '130,3,131,132', cmds.join(','));
 }
 
 // ── backup gate + touched incl. failed ────────────────────────────────
@@ -348,6 +349,43 @@ const doc = (sections: Record<string, unknown>) => ({
   const res = await executePlan(plan, { session, approve: () => true });
   check('executor set_light undecodable profile aborts, zero writes',
     !res.ok && writes.length === 0, res.errors.join(';'));
+}
+
+// ── unknown-model write gate ──────────────────────────────────────────
+{
+  const cmds: number[] = [];
+  let pending: ((dv: DataView) => void) | null = null;
+  let lastPkt: Uint8Array | null = null;
+  const device = {
+    vendorId: 0x258a, productId: 0x010c,
+    sendFeatureReport: async (_id: number, pkt: Uint8Array) => {
+      cmds.push(pkt[0]!); lastPkt = pkt.slice();
+      if (pkt[0] === 8 || pkt[0] === 4) return; // fire-and-forget writes
+      setTimeout(() => {
+        if (!pending) return;
+        const cmd = lastPkt![0]!;
+        const resp = new Uint8Array(7 + (cmd === 130 ? 9 : 128));
+        resp.set(lastPkt!.slice(0, 7), 0);
+        if (cmd === 130) resp.set([0xde, 0xad, 0xbe, 0xef, 0, 1, 1, 0, 0], 7);
+        else resp.set(profileRaw(), 7);
+        const r = pending; pending = null; r(new DataView(resp.buffer));
+      }, 0);
+    },
+    receiveFeatureReport: async () => new Promise<DataView>((r) => { pending = r; }),
+  };
+  const session = new Khub916Session(device as never, 6, { timeoutMs: 1000, writeSettleMs: 0 });
+  let threw = '';
+  try { await session.writeProfile(profileRaw()); } catch (e) { threw = e instanceof Error ? e.message : String(e); }
+  check('unknown UUID write refused, zero write packets',
+    threw.includes('not in the 16-entry') && cmds.join(',') === '130', `${threw} cmds=${cmds}`);
+  check('unknownModelBlocked reported', session.unknownModelBlocked === true);
+  // Reads still work on unknown model.
+  const prof = await session.profile();
+  check('unknown UUID reads still work', prof.raw.length === 128);
+  // Explicit override allows the write; identity not re-read.
+  session.allowUnknownModel = true;
+  await session.writeProfile(profileRaw());
+  check('allowUnknownModel override writes', cmds.includes(4), cmds.join(','));
 }
 
 if (failures > 0) { console.error(`\n${failures} batch8 check(s) FAILED`); process.exit(1); }

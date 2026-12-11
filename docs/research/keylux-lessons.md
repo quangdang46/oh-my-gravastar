@@ -99,35 +99,36 @@ for K1 hardware until live-verified here.
    hardware-unverified. Format: `docs/effect-compositions.md`,
    example: `examples/effect-composition.json`.
 
+6. **Stream suppression + wireless/identity gates** (batch 12,
+   `fix/stream-suppression-wireless-gate`, issues #8/#9).
+   Unchanged cmd-8 frames are suppressed in both pumps
+   (`run_stream`, `FrameStream::pump`) with a 2 s keepalive;
+   `frames_suppressed` is reported and `--frames` counts generated
+   frames. A named 400 ms config-repaint settle
+   (`CONFIG_REPAINT_SETTLE`, keylux-measured on F75,
+   **hardware-unverified on K1**) is waited out before the first
+   cmd-8 frame after a config write and before restore config
+   writes after streaming. Wired writes are gated on a
+   catalog-known UUID at all three proto write funnels (config /
+   screen / gif) plus the web funnels; `--allow-unknown-model`
+   (CLI global, threaded through plan apply/rollback argv) and the
+   web "Allow unknown model" banner are the explicit overrides,
+   distinct from `--yes` / Enable-editing; the 16-entry catalog
+   mirror caveat is in every message. Wireless (still CLI-disabled,
+   no `0x88`): 13 ms start-to-start chunk pacing (hypothesis,
+   unverified), 37-chunk write budget, single-attempt writes —
+   ambiguous verify is reported and the table is never resent
+   (verify reads may still retry), `3554:FA09` only classifies on
+   the `0xFF02` output collection (`0xFF04` trap = diagnose
+   near-miss), wireless reads strip the report-id byte, and the
+   report-id probe requires a parseable device-info reply with a
+   plausible UUID. Synthetic/mock-tested only.
+
 ## Staged follow-ups (not in this batch)
 
 Ordered roughly by safety value; each needs its own issue/PR and,
 where marked, hardware verification.
 
-- **Unknown-UUID write gate.** `258a:010c` can be an AULA F75, not a
-  GravaStar. Before any wired write, require a known catalog UUID or
-  an explicit unknown-model override distinct from `--yes`. Needs the
-  full vendor catalog (or careful scoping) so sibling GravaStar
-  models are not locked out. Mock-testable: unknown UUID ⇒ zero
-  write packets.
-- **Wireless hardening (still CLI-disabled):** chunk pacing
-  (keylux measured 13 ms start-to-start, ~64 chunks/s ceiling on the
-  same receiver family; gravastar sends back-to-back and retries
-  whole-table writes up to 5×), no automatic whole-write retry after
-  ambiguous verify, input checksum/total/index validation in
-  reassembly, require the `0xFF02` output collection (keylux found a
-  `0xFF04` trap collection returning a constant status block), and
-  explicit report-ID stripping on native hidapi. Exact numbers and
-  collection/report IDs need live K1 dongle verification.
-- **Unchanged-frame suppression** in cmd-8 streaming with a bounded
-  keepalive (keylux skips identical frames, 2 s keepalive); gravastar
-  resends static frames forever.
-- **Config-write repaint settle.** Keylux found a config write
-  triggers an asynchronous firmware repaint hundreds of ms later that
-  overwrites frames sent meanwhile (400 ms wired wait). Gravastar
-  waits 150 ms before read-back. Read-back proves stored bytes, not
-  rendered state (Safety §8); the correct K1 delay needs live
-  observation.
 - **Effect follow-ups:** per-device persisted `color_balance`
   (settings store), channel gain on music/gif/stream output, web
   timeline editor generating controls from the ParamSpec registry,

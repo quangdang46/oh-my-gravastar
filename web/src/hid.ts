@@ -182,6 +182,34 @@ export class Khub916Session {
    * unaffected.
    */
   writesBlocked = false;
+  /**
+   * Unknown-model gate (separate from writesBlocked): writes require
+   * a catalog-known UUID (16-entry GravaStar mirror; same VID:PID is
+   * shared with sibling-brand boards) unless the user explicitly
+   * allows an unknown model. enableEditing must NOT clear this.
+   */
+  allowUnknownModel = false;
+  private identityKnown: boolean | null = null;
+
+  get unknownModelBlocked(): boolean {
+    return this.identityKnown === false && !this.allowUnknownModel;
+  }
+
+  private async ensureWritesAllowedRaw(): Promise<void> {
+    if (this.allowUnknownModel || this.identityKnown === true) return;
+    if (this.identityKnown === null) {
+      const info = parseDeviceInfo(
+        await this.queryRaw(CMD.deviceInfo, 0x01, 0x0a, 0x00),
+      );
+      this.identityKnown = info.catalogModel !== null;
+      if (this.identityKnown) return;
+    }
+    throw new Error(
+      'write refused: this keyboard UUID is not in the 16-entry GravaStar catalog ' +
+        '(catalog mirror is incomplete; reads still work). Use "Allow unknown model" ' +
+        'in the banner if this is your board.',
+    );
+  }
   /** performance.now() of the last cmd-8 frame send (pacing floor). */
   private lastGifFrameAt = 0;
 
@@ -304,7 +332,12 @@ export class Khub916Session {
 
   /** Device info (cmd 130): UUID, firmware version, screen geometry. */
   deviceInfo(): Promise<DeviceInfo> {
-    return this.query(CMD.deviceInfo, 0x01, 0x0a, 0x00).then(parseDeviceInfo);
+    return this.query(CMD.deviceInfo, 0x01, 0x0a, 0x00)
+      .then(parseDeviceInfo)
+      .then((info) => {
+        this.identityKnown = info.catalogModel !== null;
+        return info;
+      });
   }
 
   /** Keymap u32 values for one layer/system arg (cmd 131). */
@@ -362,6 +395,7 @@ export class Khub916Session {
     if (this.poisoned) {
       throw new Error(`the keyboard connection was interrupted (${this.poisonReason || 'transfer error'}) — reconnect and try again`);
     }
+    await this.ensureWritesAllowedRaw();
     if (pkt.length !== FEATURE_PAYLOAD_BYTES) {
       throw new Error(`unexpected reply size from the keyboard (${pkt.length} bytes)`);
     }
@@ -542,6 +576,7 @@ export class Khub916Session {
     if (this.poisoned) {
       throw new Error(`the keyboard connection was interrupted (${this.poisonReason || 'transfer error'}) — reconnect and try again`);
     }
+    await this.ensureWritesAllowedRaw();
     // Pacing floor enforced here, not just by callers: start-to-start
     // >= GIF_FRAME_PERIOD_MS (34 ms, <=30 fps verified ceiling) even
     // after a slow write — never burst to catch up.

@@ -314,8 +314,15 @@ section('hid session — packet-level refusal + exact verify');
       sent.push(pkt.slice());
     },
     receiveFeatureReport: async () => {
-      // Echo the last request header + a SHORT keymap payload (60 slots).
       const last = sent[sent.length - 1]!;
+      if (last[0] === 130) {
+        // Write-gate identity: catalog-known K1 Pro UUID.
+        const resp = new Uint8Array(7 + 9);
+        resp.set(last.subarray(0, 7));
+        resp.set([0x03, 0, 0, 0, 0x01, 0x97, 0x01, 0x00, 0x00], 7);
+        return new DataView(resp.buffer);
+      }
+      // Echo the last request header + a SHORT keymap payload (60 slots).
       const resp = new Uint8Array(7 + 60 * 4);
       resp.set(last.subarray(0, 7));
       return new DataView(resp.buffer);
@@ -359,7 +366,7 @@ section('hid session — packet-level refusal + exact verify');
   }
   check(
     'writeKeymap short read-back fails verify',
-    sent.length === 2 && threw.includes('504'), // write packet + verify query
+    sent.length === 3 && threw.includes('504'), // identity query + write packet + verify query
     threw,
   );
 }

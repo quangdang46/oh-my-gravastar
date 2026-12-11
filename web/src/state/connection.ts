@@ -112,6 +112,20 @@ async function openSilentSession(device: HIDDevice): Promise<boolean> {
  * write gate in place; no reconnect needed. Safety contract: nothing is
  * ever written without this gesture (or an equivalent manual Connect).
  */
+/**
+ * Explicit override for a board whose UUID is outside the 16-entry
+ * catalog. Separate gesture from enableEditing: approving a silent
+ * reconnect must never silently approve an unknown model.
+ */
+export function allowUnknownModel(): void {
+  const c = app.connected;
+  if (c) {
+    c.session.allowUnknownModel = true;
+    setStatus('Unknown model allowed for this session — changes will be saved to this keyboard.');
+  }
+  emit();
+}
+
 export function enableEditing(): void {
   const c = app.connected;
   if (c && c.session.writesBlocked) {

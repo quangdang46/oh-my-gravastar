@@ -214,7 +214,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb916", "light", "effect", "play"],
-        "{device,event:effect_play_done,name,frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
+        "{device,event:effect_play_done,name,frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
     ),
     (
         &["kb", "keys", "set"],
@@ -398,19 +398,19 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb916", "light", "stream"],
-        "{device,event:stream_done,frames_sent,elapsed_s,stopped_by,stream_error,restore:[{step,command,verified}],restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:stream_done,frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore:[{step,command,verified}],restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "gif"],
-        "{device,event:stream_done,source:{file,clip},frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:stream_done,source:{file,clip},frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "music"],
-        "{device,event:music_done,source,audio,sample_rate,frames_sent,analyses,beats,bpm,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:music_done,source,audio,sample_rate,frames_sent,frames_suppressed,analyses,beats,bpm,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "pixel-art"],
-        "{device,event:pixelart_done,frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, requires --yes",
+        "{device,event:pixelart_done,frames_sent,frames_suppressed,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, requires --yes",
     ),
     (
         &["kb916", "adv", "list"],

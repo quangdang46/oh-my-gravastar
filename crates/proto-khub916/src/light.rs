@@ -525,11 +525,19 @@ impl Khub916 {
     /// [`Khub916::config_write`] there is no settle delay — streaming needs
     /// the vendor's ~30 ms cadence, which the caller paces.
     fn gif_write(&mut self, pkt: &[u8; FEATURE_PAYLOAD_BYTES]) -> Result<()> {
-        self.guard(|s| {
+        self.ensure_writes_allowed()?;
+        // First frame after a config write waits out the firmware
+        // repaint settle; later frames see an old timestamp.
+        self.settle_after_config_write();
+        let result = self.guard(|s| {
             s.link
                 .feature_write(s.report_id, pkt)
                 .map_err(|e| anyhow::anyhow!("khub916 gif feature write failed: {e:#}"))
-        })
+        });
+        if result.is_ok() {
+            self.last_gif_frame = Some(std::time::Instant::now());
+        }
+        result
     }
 
     /// Send exactly one cmd-8 frame chunk (≤ [`GIF_FRAME_BYTES`] bytes).

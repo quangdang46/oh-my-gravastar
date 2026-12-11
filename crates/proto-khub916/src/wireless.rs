@@ -53,6 +53,14 @@ const QUERY_HEADER_LEN: usize = 7;
 pub const CHUNK_DATA_BYTES: usize = 14;
 /// Maximum chunks per write (total-count byte is u8).
 pub const MAX_CHUNKS: usize = 255;
+/// Chunk budget per logical write: largest table is 512 B = 37 chunks.
+/// Anything bigger is a caller bug, refused before any chunk is sent.
+pub const MAX_WRITE_CHUNKS: usize = (KEYMAP_ENTRIES * 4).div_ceil(CHUNK_DATA_BYTES);
+/// Start-to-start chunk pacing. Keylux measured the sibling receiver
+/// family at 13 ms start-to-start / ~64 chunks/s ceiling; faster
+/// full-board sends fight the key scan. **Hardware-unverified** on K1
+/// dongles — conservative hypothesis (docs/research/keylux-lessons.md).
+pub const CHUNK_PACING: Duration = Duration::from_millis(13);
 
 /// Per-packet input wait (`He = 5000` in the JS).
 const PACKET_WAIT: Duration = Duration::from_millis(5000);
@@ -199,6 +207,37 @@ fn validate_input_report(report: &[u8], report_id: u8) -> Result<()> {
     Ok(())
 }
 
+/// Parse a cmd-5 device-info report: uuid bytes 4..10, version
+/// 10..12, screen byte 12. Fail-closed: exact envelope, non-zero and
+/// non-0xFF UUID (a trap collection's constant block / zeroed buffer
+/// must not pass as identity). Catalog classification is reported via
+/// `catalog_model` (None = unknown model, not an error here).
+pub fn parse_device_info(report: &[u8]) -> Result<DeviceInfo> {
+    if report.len() != WIRELESS_REPORT_BYTES {
+        bail!(
+            "916_wireLess device info: report is {} bytes (want exactly {WIRELESS_REPORT_BYTES})",
+            report.len()
+        );
+    }
+    let uuid = Uuid(report[4..10].try_into().expect("6 bytes"));
+    if uuid.0.iter().all(|&b| b == 0) || uuid.0.iter().all(|&b| b == 0xFF) {
+        bail!(
+            "916_wireLess device info: implausible UUID (all-zero/all-FF); not a device-info reply"
+        );
+    }
+    let version = u16::from_be_bytes([report[10], report[11]]);
+    let screen_size = report[12];
+    let entry = catalog_lookup(&uuid);
+    Ok(DeviceInfo {
+        uuid,
+        version,
+        screen_size,
+        screen: screen_size_dims(screen_size),
+        catalog_model: entry.map(|e| e.model.to_string()),
+        catalog_name: entry.map(|e| e.name.to_string()),
+    })
+}
+
 // ── Session ──────────────────────────────────────────────────────────────
 
 /// One open `916_wireLess` session over a dongle interface. Input-report
@@ -210,6 +249,9 @@ pub struct Khub916Wireless {
     poisoned: bool,
     /// Most recent keepalive report decoded, if any was seen.
     last_status: Option<WirelessStatus>,
+    last_chunk_start: Option<Instant>,
+    chunks_sent: u64,
+    sleep_fn: Box<dyn FnMut(Duration)>,
 }
 
 impl fmt::Debug for Khub916Wireless {
@@ -228,6 +270,15 @@ impl Khub916Wireless {
             report_id,
             poisoned: false,
             last_status: None,
+            last_chunk_start: None,
+            chunks_sent: 0,
+            // Tests install a recording sleeper for pacing assertions;
+            // defaulting to a no-op under cfg(test) keeps the suite
+            // from paying 13 ms x 37 chunks per write test.
+            #[cfg(not(test))]
+            sleep_fn: Box::new(std::thread::sleep),
+            #[cfg(test)]
+            sleep_fn: Box::new(|_| {}),
         }
     }
 
@@ -244,8 +295,19 @@ impl Khub916Wireless {
     /// Discovery match: wireless 916 VID/PID only — the JS wireless class
     /// does not check the usage page (it selects the collection by
     /// output+input reports instead, docs/protocol-khub916.md §1).
-    pub fn matches(vid: u16, pid: u16) -> bool {
+    pub fn matches(vid: u16, pid: u16, usage_page: u16) -> bool {
+        // 3554:FA09: only the 0xFF02 output collection (0xFF04 is a
+        // trap on the sibling receiver). Other dongle ids: any page,
+        // no collection evidence yet. Mirrors omg_hid::classify.
+        if (vid, pid) == (0x3554, 0xfa09) {
+            return usage_page == omg_hid::KHUB916_WIRELESS_FA09_USAGE_PAGE;
+        }
         KHUB916_WIRELESS.contains(&(vid, pid))
+    }
+
+    /// Total chunk packets sent this session (budget accounting).
+    pub fn chunks_sent(&self) -> u64 {
+        self.chunks_sent
     }
 
     // ── Low-level transport ────────────────────────────────────────────
@@ -262,6 +324,34 @@ impl Khub916Wireless {
                 Err(anyhow!("916_wireLess output report failed: {e:#}"))
             }
         }
+    }
+
+    /// Send one chunk packet with start-to-start pacing: first chunk
+    /// immediate, later chunk starts at least [`CHUNK_PACING`] after
+    /// the previous chunk start (send duration counts toward it).
+    fn send_chunk(&mut self, pkt: &[u8; WIRELESS_REPORT_BYTES]) -> Result<()> {
+        if let Some(last) = self.last_chunk_start {
+            let wait = CHUNK_PACING.saturating_sub(last.elapsed());
+            if !wait.is_zero() {
+                (self.sleep_fn)(wait);
+            }
+        }
+        self.last_chunk_start = Some(Instant::now());
+        self.send(pkt)?;
+        self.chunks_sent += 1;
+        Ok(())
+    }
+
+    /// Single-attempt write: send the table once, then verify (the
+    /// verify *read* may retry internally). An ambiguous outcome —
+    /// verify mismatch/timeout/framing — is reported honestly and the
+    /// table is **never automatically resent**: five whole-table
+    /// resends (185 chunks) is exactly the traffic pattern that
+    /// wedges this receiver family.
+    fn write_once<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        f(self).map_err(|e| {
+            e.context("916_wireLess write sent once and NOT resent; outcome ambiguous/unverified")
+        })
     }
 
     /// Read input reports until a non-keepalive one arrives or `timeout`
@@ -491,24 +581,7 @@ impl Khub916Wireless {
         self.with_retries(|s| {
             let pkt = output_packet(s.report_id, &[WL_CMD_DEVICE_INFO, 1, 0, 0, 0, 0, 0])?;
             let report = s.query_once(&pkt)?;
-            if report.len() < WIRELESS_REPORT_BYTES {
-                bail!(
-                    "916_wireLess device info: short report {} bytes",
-                    report.len()
-                );
-            }
-            let uuid = Uuid(report[4..10].try_into().expect("6 bytes"));
-            let version = u16::from_be_bytes([report[10], report[11]]);
-            let screen_size = report[12];
-            let entry = catalog_lookup(&uuid);
-            Ok(DeviceInfo {
-                uuid,
-                version,
-                screen_size,
-                screen: screen_size_dims(screen_size),
-                catalog_model: entry.map(|e| e.model.to_string()),
-                catalog_name: entry.map(|e| e.name.to_string()),
-            })
+            parse_device_info(&report)
         })
     }
 
@@ -632,8 +705,10 @@ impl Khub916Wireless {
         last_patch: impl Fn(&mut [u8; 18]),
     ) -> Result<()> {
         let total = payload.len().div_ceil(CHUNK_DATA_BYTES);
-        if total == 0 || total > MAX_CHUNKS {
-            bail!("916_wireLess write needs 1..={MAX_CHUNKS} chunks, got {total}");
+        if total == 0 || total > MAX_WRITE_CHUNKS {
+            bail!(
+                "916_wireLess write needs 1..={MAX_WRITE_CHUNKS} chunks (512 B table budget), got {total}"
+            );
         }
         for index in 0..total {
             let start = index * CHUNK_DATA_BYTES;
@@ -651,7 +726,7 @@ impl Khub916Wireless {
                 last_patch(&mut body);
             }
             let pkt = output_packet(self.report_id, &body)?;
-            self.send(&pkt)?;
+            self.send_chunk(&pkt)?;
         }
         Ok(())
     }
@@ -684,12 +759,12 @@ impl Khub916Wireless {
         }
         let layer_n = layer & 0x0F;
         let system_n = system & 1;
-        self.with_retries(|s| {
+        self.write_once(|s| {
             // Custom loop: cmd 1's per-chunk header differs from the generic
             // chunked writer (index packed with system bit, layer in byte3).
             let total = payload.len().div_ceil(CHUNK_DATA_BYTES);
-            if total > MAX_CHUNKS {
-                bail!("916_wireLess keymap write: too many chunks {total}");
+            if total > MAX_WRITE_CHUNKS {
+                bail!("916_wireLess keymap write: too many chunks {total} (budget {MAX_WRITE_CHUNKS})");
             }
             for index in 0..total {
                 let start = index * CHUNK_DATA_BYTES;
@@ -711,7 +786,7 @@ impl Khub916Wireless {
                 }
                 body[4..18].copy_from_slice(&data);
                 let pkt = output_packet(s.report_id, &body)?;
-                s.send(&pkt)?;
+                s.send_chunk(&pkt)?;
             }
             let back = s.key_values(layer, system)?;
             if !keymap_readback_matches(values, &back) {
@@ -758,7 +833,7 @@ impl Khub916Wireless {
         for (i, v) in values.iter().enumerate() {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
         }
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_KEYMAP_WRITE, &payload, 0, |body| {
                 // Last chunk: vendor writes 5A A5 at body bytes 4/5
                 // (first two data bytes).
@@ -792,7 +867,7 @@ impl Khub916Wireless {
             payload[CUSTOM_LIGHT_ENTRIES + i] = c.g;
             payload[2 * CUSTOM_LIGHT_ENTRIES + i] = c.b;
         }
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_CUSTOM_LIGHT_WRITE, &payload, 2, |_| {})?;
             let back = s.custom_light_colors()?;
             let matches = back.len() == colors.len()
@@ -822,7 +897,7 @@ impl Khub916Wireless {
                 data.len()
             );
         }
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_MACRO_WRITE, data, 2, |_| {})?;
             let back = s.macro_region()?;
             if back != data {
@@ -842,7 +917,7 @@ impl Khub916Wireless {
     /// Verify: cmd 68 read-back equal.
     pub fn write_profile(&mut self, profile: &[u8]) -> Result<WriteOutcome> {
         validate_profile_blob(profile)?;
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_PROFILE_WRITE, profile, 2, |_| {})?;
             let back = s.profile()?;
             if back.raw != profile {
@@ -878,7 +953,7 @@ impl Khub916Wireless {
         crate::light::validate_light_data_base(data)?;
         let mut payload = vec![0u8; KEYMAP_ENTRIES * 4];
         payload[..data.len()].copy_from_slice(data);
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_LIGHT_DATA_WRITE, &payload, 8, |body| {
                 body[6] = 0x5A; // packet byte 6 = data byte 2
                 body[7] = 0xA5; // packet byte 7 = data byte 3
@@ -905,7 +980,7 @@ impl Khub916Wireless {
                 data.len()
             );
         }
-        self.with_retries(|s| {
+        self.write_once(|s| {
             s.write_chunked(WL_CMD_ADV_KEY_WRITE, data, 0, |_| {})?;
             let back = s.adv_key_config()?;
             if back != data {
@@ -947,14 +1022,23 @@ fn keymap_readback_matches(values: &[u32], back: &[u32]) -> bool {
 /// candidates with the read-only device-info query (cmd 5). Code-verified
 /// only — a wrong report id is assumed harmless (the device ignores
 /// reports not addressed to it) but this has never run on hardware.
-pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
+///
+/// A candidate only wins on a checksum-valid reply that also parses
+/// as device info with a plausible UUID ([`parse_device_info`]);
+/// checksum-valid garbage (trap collection, stale packet) keeps the
+/// probe listening within the window, then moves on. Catalog
+/// classification rides along in the returned [`DeviceInfo`]
+/// (`catalog_model: None` = unknown model — probe still succeeds,
+/// write gating is the session's job).
+pub fn probe_report_id_detailed(link: &mut dyn Link) -> Result<(u8, DeviceInfo)> {
     let mut last_err = anyhow!("916_wireLess: no report id answered");
     for id in 1..=32u8 {
         let body = [WL_CMD_DEVICE_INFO, 1, 0, 0, 0, 0, 0];
         let pkt = output_packet(id, &body)?;
-        // Flush stale input, send, wait briefly for a 19-byte reply whose
-        // payload parses as uuid+version+screen.
-        flush_stale_input(link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET)?;
+        if let Err(e) = flush_stale_input(link, MAX_STALE_FLUSH_REPORTS, STALE_FLUSH_BUDGET) {
+            last_err = anyhow!("report id {id}: flush failed: {e:#}");
+            continue;
+        }
         if let Err(e) = link.write(id, &pkt) {
             last_err = anyhow!("report id {id}: write failed: {e:#}");
             continue;
@@ -970,17 +1054,19 @@ pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
                     if is_keepalive(&report) {
                         continue;
                     }
-                    // Only a well-formed, checksum-valid 19-byte reply
-                    // proves this report id; anything else could be a
-                    // stale/trap collection answering garbage.
-                    if validate_input_report(&report, id).is_ok() {
-                        return Ok(id);
+                    match validate_input_report(&report, id)
+                        .and_then(|()| parse_device_info(&report))
+                    {
+                        Ok(info) => return Ok((id, info)),
+                        Err(e) => {
+                            last_err = anyhow!(
+                                "report id {id}: reply is not parseable device info: {e:#}"
+                            );
+                            // Keep listening: a valid reply may follow
+                            // garbage within the same window.
+                            continue;
+                        }
                     }
-                    last_err = anyhow!(
-                        "report id {id}: reply failed length/checksum validation ({} bytes)",
-                        report.len()
-                    );
-                    break;
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -989,13 +1075,12 @@ pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
                 }
             }
         }
-        if last_err.to_string().contains(&format!("report id {id}")) {
-            // keep last_err as-is
-        } else {
-            last_err = anyhow!("report id {id}: no answer");
-        }
     }
     Err(last_err.context("916_wireLess report id probe failed"))
+}
+
+pub fn probe_report_id(link: &mut dyn Link) -> Result<u8> {
+    probe_report_id_detailed(link).map(|(id, _info)| id)
 }
 
 #[cfg(test)]
@@ -1515,6 +1600,118 @@ mod tests {
 
     // ── Property tests (issue #22): reassembly totality + round-trip ──
     use proptest::prelude::*;
+
+    #[test]
+    fn chunk_pacing_start_to_start_with_recording_sleeper() {
+        let mut profile = [0x55u8; 128];
+        profile[126] = 0x5A;
+        profile[127] = 0xA5;
+        let order: Vec<usize> = (0..10).collect();
+        let (link, _state) = MockLink::new(response_reports_id(&profile, &order, 7));
+        let mut kb = Khub916Wireless::new(Box::new(link), 7);
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let rec = sleeps.clone();
+        kb.sleep_fn = Box::new(move |d| rec.lock().unwrap().push(d));
+        assert!(kb.write_profile(&profile).unwrap().verified);
+        let sleeps = sleeps.lock().unwrap();
+        // 10 chunks: first immediate, 9 paced starts. Mock sends are
+        // instant, so each wait is ~the full 13 ms (allow timer slop).
+        assert_eq!(sleeps.len(), 9, "{sleeps:?}");
+        assert!(sleeps
+            .iter()
+            .all(|d| *d <= CHUNK_PACING && *d > Duration::from_millis(10)));
+        assert_eq!(kb.chunks_sent(), 10);
+    }
+
+    #[test]
+    fn verify_mismatch_never_resends_table() {
+        // Read-back returns a different profile: exactly one table
+        // (10 chunks) + verify queries, never a second send.
+        let mut profile = [0x55u8; 128];
+        profile[126] = 0x5A;
+        profile[127] = 0xA5;
+        let mut other = [0x66u8; 128];
+        other[126] = 0x5A;
+        other[127] = 0xA5;
+        let order: Vec<usize> = (0..10).collect();
+        // Verify read retries internally: queue enough mismatched
+        // read-backs for its attempts.
+        let mut incoming = Vec::new();
+        for _ in 0..5 {
+            incoming.extend(response_reports_id(&other, &order, 7));
+        }
+        let (link, state) = MockLink::new(incoming);
+        let mut kb = Khub916Wireless::new(Box::new(link), 7);
+        let err = kb.write_profile(&profile).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("NOT resent"), "{msg}");
+        assert!(msg.contains("ambiguous/unverified"), "{msg}");
+        let st = state.lock().unwrap();
+        let chunks = st
+            .sent
+            .iter()
+            .filter(|(_, p)| p[0] == WL_CMD_PROFILE_WRITE)
+            .count();
+        assert_eq!(chunks, 10, "exactly one table sent");
+        assert_eq!(kb.chunks_sent(), 10);
+    }
+
+    #[test]
+    fn chunk_budget_rejects_oversize_before_sending() {
+        let (link, state) = MockLink::new(vec![]);
+        let mut kb = Khub916Wireless::new(Box::new(link), 4);
+        // write_chunked is private; macro cap is 512 B, so exercise the
+        // budget directly.
+        assert!(kb.write_chunked(3, &vec![0u8; 519], 2, |_| {}).is_err());
+        assert!(state.lock().unwrap().sent.is_empty());
+        assert_eq!(MAX_WRITE_CHUNKS, 37);
+    }
+
+    fn info_report(id: u8, uuid: [u8; 6]) -> Vec<u8> {
+        let mut r = vec![0u8; 19];
+        r[1] = 1;
+        r[4..10].copy_from_slice(&uuid);
+        r[10] = 0x01;
+        r[18] = checksum(id, &r[..18]);
+        r
+    }
+
+    #[test]
+    fn probe_rejects_zero_uuid_garbage_then_finds_valid() {
+        // Checksum-valid zero-UUID garbage, then keepalive, then valid
+        // known-model info in the same window: probe keeps listening
+        // instead of accepting garbage or giving up on the id.
+        let mut ka = vec![0u8; 19];
+        ka[..5].copy_from_slice(&[0x0A, 1, 0, 4, 2]);
+        ka[5] = 1;
+        let incoming = vec![
+            info_report(1, [0; 6]),
+            ka,
+            info_report(1, [0x03, 0, 0, 0, 0x01, 0x97]),
+        ];
+        let (mut link, _state) = MockLink::new(incoming);
+        let (id, info) = probe_report_id_detailed(&mut link).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(info.catalog_model.as_deref(), Some("916_K1_PRO"));
+    }
+
+    #[test]
+    fn probe_unknown_uuid_still_classifies() {
+        let (mut link, _state) =
+            MockLink::new(vec![info_report(1, [0xDE, 0xAD, 0xBE, 0xEF, 0, 1])]);
+        let (id, info) = probe_report_id_detailed(&mut link).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(info.catalog_model, None);
+        assert!(parse_device_info(&info_report(1, [0xFF; 6])).is_err());
+    }
+
+    #[test]
+    fn matches_requires_ff02_for_fa09() {
+        assert!(Khub916Wireless::matches(0x3554, 0xfa09, 0xff02));
+        assert!(!Khub916Wireless::matches(0x3554, 0xfa09, 0xff04));
+        assert!(!Khub916Wireless::matches(0x3554, 0xfa09, 0));
+        assert!(Khub916Wireless::matches(0x258a, 0x0150, 0));
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]

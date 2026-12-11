@@ -299,7 +299,7 @@ pub(crate) fn cmd(cli: &Cli, args: &MusicArgs, yes: &Yes) -> Result<ExitCode> {
 /// `omg runtime start`): wired khub916 session + lighting snapshot +
 /// Ctrl-C flag.
 pub(crate) enum StreamOpen {
-    Ready(FrameStream),
+    Ready(Box<FrameStream>),
     /// Session unavailable (no device / wireless / unsupported) — the
     /// message was already emitted; propagate the exit code.
     Exit(ExitCode),
@@ -352,6 +352,37 @@ pub(crate) fn restore_step_text(s: &Value) -> Option<String> {
     }
 }
 
+/// Unchanged-frame suppression for cmd-8 streams (keylux lesson:
+/// resending an identical 378-byte frame at full fps fights the key
+/// scan for nothing). First frame always sends; identical consecutive
+/// frames are skipped; a bounded keepalive resends at least every
+/// [`FRAME_KEEPALIVE`] so the device never sits on a stale frame if
+/// it dropped one. Restore is unaffected (separate config writes).
+pub(crate) const FRAME_KEEPALIVE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(crate) struct FrameGate {
+    last: Option<Vec<u8>>,
+    last_sent: Option<Instant>,
+    pub suppressed: u64,
+}
+
+impl FrameGate {
+    pub(crate) fn should_send(&mut self, frame: &[u8], now: Instant) -> bool {
+        let unchanged = self.last.as_deref() == Some(frame);
+        let keepalive_due = self
+            .last_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= FRAME_KEEPALIVE);
+        if unchanged && !keepalive_due {
+            self.suppressed += 1;
+            return false;
+        }
+        self.last = Some(frame.to_vec());
+        self.last_sent = Some(now);
+        true
+    }
+}
+
 /// A token-bound stop request: the file must contain exactly this
 /// session's ownership token, so a stale stop file from a previous
 /// session can never stop a later one.
@@ -390,6 +421,7 @@ pub(crate) fn catch_panic<T>(what: &str, f: impl FnOnce() -> T) -> std::result::
 /// What ended a [`FrameStream::pump`] run and how the restore went.
 pub(crate) struct PumpOutcome {
     pub sent: u64,
+    pub suppressed: u64,
     pub elapsed_s: f64,
     /// `"ctrl-c"`, `"stop-request"` (a token-bound stop file appeared) or
     /// `"limit"` (duration exhausted, EOF, or a write error ended it).
@@ -405,6 +437,9 @@ pub(crate) fn open_stream(cli: &Cli) -> Result<StreamOpen> {
         Err(code) => return Ok(StreamOpen::Exit(code)),
     };
 
+    // Preflight identity gate before snapshot/stream/restore so an
+    // unknown model fails cleanly instead of mid-stream.
+    kb.ensure_writes_allowed()?;
     // Snapshot lighting state for restore (same contract as `light stream`).
     let profile = kb.profile()?;
     let light_blob = kb.light_color_data()?;
@@ -421,14 +456,14 @@ pub(crate) fn open_stream(cli: &Cli) -> Result<StreamOpen> {
             .map_err(|e| anyhow!("failed to install Ctrl-C handler: {e}"))?;
     }
 
-    Ok(StreamOpen::Ready(FrameStream {
+    Ok(StreamOpen::Ready(Box::new(FrameStream {
         device,
         kb,
         profile_raw: profile.raw,
         light_blob,
         stop,
         started: Instant::now(),
-    }))
+    })))
 }
 
 impl FrameStream {
@@ -464,6 +499,7 @@ impl FrameStream {
         let period = Duration::from_secs_f64(1.0 / fps);
         let deadline = duration.map(|d| self.started + Duration::from_secs_f64(d));
         let mut sent: u64 = 0;
+        let mut gate = FrameGate::default();
         let mut stream_error: Option<String> = None;
         let mut stopped_by: &'static str = "limit";
 
@@ -483,22 +519,29 @@ impl FrameStream {
             let t = self.started.elapsed().as_secs_f32();
             // Panic-safe: a DSP/render panic (or a write panic) is
             // caught here so the restore below always runs.
-            let written = catch_panic("frame generation/write", || {
-                let f = frame(t, period.as_secs_f32());
-                self.kb.write_gif_frame(&f).map_err(|e| format!("{e:#}"))
-            });
-            match written {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    stream_error = Some(e);
-                    break;
-                }
+            // Frame closure runs every tick (DSP integrates dt); only
+            // the wire write is gated. Gate state lives outside the
+            // panic boundary so a panicking closure cannot mark a
+            // frame as sent.
+            let generated = catch_panic("frame generation", || frame(t, period.as_secs_f32()));
+            let f = match generated {
+                Ok(f) => f,
                 Err(e) => {
                     stream_error = Some(e);
                     break;
                 }
+            };
+            if gate.should_send(&f, Instant::now()) {
+                match catch_panic("frame write", || {
+                    self.kb.write_gif_frame(&f).map_err(|e| format!("{e:#}"))
+                }) {
+                    Ok(Ok(())) => sent += 1,
+                    Ok(Err(e)) | Err(e) => {
+                        stream_error = Some(e);
+                        break;
+                    }
+                }
             }
-            sent += 1;
             let now = Instant::now();
             if now < next_tick {
                 std::thread::sleep(next_tick - now);
@@ -527,6 +570,7 @@ impl FrameStream {
 
         PumpOutcome {
             sent,
+            suppressed: gate.suppressed,
             elapsed_s: self.started.elapsed().as_secs_f64(),
             stopped_by,
             stream_error,
@@ -873,6 +917,7 @@ pub(crate) fn run_music(
         "audio": audio.describe(),
         "sample_rate": rate,
         "frames_sent": outcome.sent,
+        "frames_suppressed": outcome.suppressed,
         "analyses": stats.analyses,
         "beats": stats.beats,
         "bpm": stats.last_bpm,
@@ -1008,5 +1053,25 @@ mod tests {
         std::fs::write(&path, "tok-a").unwrap();
         assert!(req.requested());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_gate_suppresses_unchanged_with_keepalive() {
+        let t0 = Instant::now();
+        let mut gate = FrameGate::default();
+        assert!(gate.should_send(&[1u8; 378], t0), "first frame always");
+        assert!(!gate.should_send(&[1u8; 378], t0 + Duration::from_millis(33)));
+        assert!(!gate.should_send(&[1u8; 378], t0 + Duration::from_millis(1000)));
+        assert_eq!(gate.suppressed, 2);
+        assert!(
+            gate.should_send(&[1u8; 378], t0 + FRAME_KEEPALIVE),
+            "keepalive resend at 2s"
+        );
+        assert!(
+            gate.should_send(&[2u8; 378], t0 + FRAME_KEEPALIVE),
+            "changed frame"
+        );
+        assert!(!gate.should_send(&[2u8; 378], t0 + FRAME_KEEPALIVE));
+        assert_eq!(gate.suppressed, 3);
     }
 }

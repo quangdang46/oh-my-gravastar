@@ -1023,6 +1023,7 @@ pub(crate) fn run_stream(
         Err(code) => return Ok(code),
     };
 
+    kb.ensure_writes_allowed()?;
     // ── Snapshot lighting state for restore ───────────────────────────
     let profile = kb.profile()?;
     let light_blob = kb.light_color_data()?;
@@ -1049,6 +1050,8 @@ pub(crate) fn run_stream(
     let started = Instant::now();
     let mut source = source;
     let mut sent: u64 = 0;
+    let mut generated: u64 = 0;
+    let mut gate = crate::kb916_music::FrameGate::default();
 
     // Panic-safe: a frame-source panic must not skip the restore.
     let stream_result: Result<()> =
@@ -1058,7 +1061,9 @@ pub(crate) fn run_stream(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                if max_frames.is_some_and(|m| sent >= m) {
+                // max_frames counts generated frames, so a static
+                // pattern cannot stretch --frames N into N keepalives.
+                if max_frames.is_some_and(|m| generated >= m) {
                     break;
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1068,8 +1073,11 @@ pub(crate) fn run_stream(
                     Some(f) => f,
                     None => break, // EOF
                 };
-                kb.write_gif_frame(&frame)?;
-                sent += 1;
+                generated += 1;
+                if gate.should_send(&frame, Instant::now()) {
+                    kb.write_gif_frame(&frame)?;
+                    sent += 1;
+                }
                 // Pace to the frame rate (sleep only the remainder).
                 let now = Instant::now();
                 if now < next_tick {
@@ -1115,6 +1123,7 @@ pub(crate) fn run_stream(
             "device": device,
             "event": "stream_done",
             "frames_sent": sent,
+            "frames_suppressed": gate.suppressed,
             "elapsed_s": elapsed,
             "stopped_by": stopped_by,
             "stream_error": stream_result.as_ref().err().map(|e| format!("{e:#}")),
@@ -1282,6 +1291,7 @@ fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
                     "event": "effect_play_done",
                     "name": name,
                     "frames_sent": outcome.sent,
+                    "frames_suppressed": outcome.suppressed,
                     "elapsed_s": outcome.elapsed_s,
                     "stopped_by": outcome.stopped_by,
                     "stream_error": outcome.stream_error,

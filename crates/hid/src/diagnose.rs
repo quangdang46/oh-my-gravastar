@@ -144,27 +144,12 @@ pub fn assess_collection(c: &HidCollection) -> DiagnosedCollection {
                 // that returns a constant status block (keylux
                 // docs/PROTOCOL.md). Hypothesis for K1 dongles until
                 // live-verified here.
-                match c.usage_page {
-                    0xff04 => notes.push(
-                        "usage page 0xFF04: on the sibling AULA receiver \
-                         this is a trap collection returning a constant \
-                         status block, not the output channel (keylux \
-                         docs/PROTOCOL.md; unverified on K1 dongles)"
-                            .to_string(),
-                    ),
-                    0xff02 => notes.push(
-                        "usage page 0xFF02 matches the output collection \
-                         keylux measured on the sibling AULA receiver \
-                         (unverified on K1 dongles)"
-                            .to_string(),
-                    ),
-                    _ => notes.push(
-                        "keylux measured the sibling receiver's output \
-                         collection on usage page 0xFF02 and a trap \
-                         collection on 0xFF04 (unverified on K1 dongles)"
-                            .to_string(),
-                    ),
-                }
+                notes.push(
+                    "usage page 0xFF02 matches the output collection \
+                     keylux measured on the sibling AULA receiver \
+                     (unverified on K1 dongles)"
+                        .to_string(),
+                );
             }
             DiagnoseStatus::Unsupported
         }
@@ -228,6 +213,15 @@ fn assess_unclassified(c: &HidCollection, notes: &mut Vec<String>) -> DiagnoseSt
                  keyboard/consumer collections of the same board share \
                  this VID:PID and are expected to look like this — the \
                  vendor collection is a separate interface"
+            ));
+        } else if (vid, pid) == (0x3554, 0xfa09) {
+            notes.push(format!(
+                "3554:FA09 receiver collection on usage page \
+                 0x{page:04X} is not the output channel: keylux measured \
+                 the sibling AULA receiver's output collection on \
+                 0xFF02 and a trap collection on 0xFF04 returning a \
+                 constant status block (unverified on K1 dongles); \
+                 only 0xFF02 is treated as a wireless session"
             ));
         } else {
             notes.push("known identity on an unexpected usage page".to_string());
@@ -410,9 +404,10 @@ mod tests {
 
     #[test]
     fn wireless_receiver_is_unsupported_with_trap_note() {
+        // Trap collection: near-miss, never a wireless session.
         let trap = assess_collection(&coll(0x3554, 0xfa09, 0xff04, 0));
-        assert_eq!(trap.status, DiagnoseStatus::Unsupported);
-        assert_eq!(trap.kind, Some(DeviceKind::Khub916Wireless));
+        assert_eq!(trap.status, DiagnoseStatus::NearMiss);
+        assert_eq!(trap.kind, None);
         assert!(
             trap.notes.iter().any(|n| n.contains("trap")),
             "{:?}",
