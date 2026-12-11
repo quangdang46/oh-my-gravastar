@@ -370,4 +370,57 @@ mod tests {
         from_rules.dedup();
         assert_eq!(from_rules, known_vid_pids());
     }
+
+    #[test]
+    fn identity_tables_match_shared_parity_fixture() {
+        // Issue #27: Rust identity tables and the web copies
+        // (hid.ts / proto/he.ts / proto/mouse.ts / core/device-model.ts)
+        // both assert against this fixture; drift on either side fails.
+        let fx: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/fixtures/identity-catalog-layout.json"
+        ))
+        .expect("parity fixture parses");
+        let nums = |v: &serde_json::Value| -> Vec<u16> {
+            v.as_array()
+                .expect("array")
+                .iter()
+                .map(|n| n.as_u64().expect("number") as u16)
+                .collect()
+        };
+        let pairs = |v: &serde_json::Value| -> Vec<(u16, u16)> {
+            v.as_array()
+                .expect("array")
+                .iter()
+                .map(|p| {
+                    let p = p.as_array().expect("pair");
+                    (
+                        p[0].as_u64().expect("vid") as u16,
+                        p[1].as_u64().expect("pid") as u16,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(HE_VIDS.to_vec(), nums(&fx["he"]["vids"]));
+        assert_eq!(HE_PIDS.to_vec(), nums(&fx["he"]["pids"]));
+        assert_eq!(
+            HE_USAGE_PAGE,
+            fx["he"]["usage_page"].as_u64().unwrap() as u16
+        );
+        assert_eq!(MOUSE_VID, fx["mouse"]["vid"].as_u64().unwrap() as u16);
+        assert_eq!(MOUSE_PIDS.to_vec(), nums(&fx["mouse"]["pids"]));
+        assert_eq!(
+            MOUSE_USAGE_PAGE,
+            fx["mouse"]["usage_page"].as_u64().unwrap() as u16
+        );
+        assert_eq!(KHUB916_WIRED, pairs(&fx["khub916"]["wired"]).as_slice());
+        assert_eq!(
+            KHUB916_WIRELESS,
+            pairs(&fx["khub916"]["wireless"]).as_slice()
+        );
+        assert_eq!(KHUB916_SCREEN, pairs(&fx["khub916"]["screen"]).as_slice());
+        assert_eq!(
+            KHUB916_WIRED_USAGE_PAGE_MIN,
+            fx["khub916"]["usage_page_min"].as_u64().unwrap() as u16
+        );
+    }
 }

@@ -1,5 +1,9 @@
 # Rust CLI Configuration Migration & Agent Surface Specification
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): ../device-config-schema.md — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 > **SUPERSEDED (2026-11-26):** the shipped desired-state surface is
 > the schema-first design in [../device-config-schema.md](../device-config-schema.md)
 > (`schemas/device-config.schema.json`, `omg config schema|validate|apply|rollback`).

@@ -40,7 +40,7 @@ read-back verify are the apply engine's job (layer 2, §8) and are *not*
 expressible here — e.g. an HE `keymap` document can be schema-valid
 while being unappliable, and a Compx `patch` is appliable in the CLI
 but not in Web Custom config. This is P0 groundwork
-referenced from `docs/cli-flag-inventory.md`; it generalizes three formats
+referenced from `docs/archive/cli-flag-inventory.md`; it generalizes three formats
 that **do** exist and are shipped, rather than
 inventing a config shape from nothing:
 
@@ -834,7 +834,7 @@ there's a specific document shape to apply it to:
   own journal/snapshot/`rollback` instead.
 - `kb916 light stream`/`light music` (live sessions) and
   `kb916 screen plan` (dry-run only, no real write path) are deliberately
-  absent — per `docs/cli-flag-inventory.md`'s REVIEW disposition, they
+  absent — per `docs/archive/cli-flag-inventory.md`'s REVIEW disposition, they
   don't represent persisted device state.
 - The future HE `hk` section (§6/D6) — name and per-mode shapes decided
   later; `advanced_keys` stays khub916-only.

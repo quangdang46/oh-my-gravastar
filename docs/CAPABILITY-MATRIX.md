@@ -34,6 +34,13 @@ Hardware actually available: **K1 Pro wired only** (`VID 0x258A:0x010C`,
 
 Legend: ✅ live-verified · 🟡 code-tested · 🔵 code-verified only · ⚪ unverified/partial · ❌ unsupported-hardware · — not implemented
 
+> Web note (#20): the Compx mouse codec is ported to the web app
+> (`web/src/proto/mouse.ts`) and mock-tested, but the live WebHID mouse
+> session is gated off — web capability `mouse_settings`/`mouse_lighting`/
+> `mouse_buttons` report `unverified` (synthetic) with that reason, and
+> Custom-config mouse sections stay `not_applied`. Use the CLI
+> (`omg mouse` / `omg config apply`) until hardware verification.
+
 | Feature | K1 Pro (916 wired) | K98 screen | khub916 wireless | HE v2 keyboard | SparkPlayJoy analog | Compx mouse |
 |---|---|---|---|---|---|---|
 | Device detect/info (model, fw, battery) | ✅ `kb916 info/power` | 🟡 | 🔵 | 🟡 `kb info` | 🔵 identity proof | 🟡 `mouse info/battery/fw` |
@@ -44,7 +51,7 @@ Legend: ✅ live-verified · 🟡 code-tested · 🔵 code-verified only · ⚪ 
 | Lighting modes + speed/brightness | ✅ 18 modes | 🟡 | 🔵 | 🟡 `kb light` 16 effects, 3 zones | — | 🟡 `mouse set light` |
 | Per-key RGB | ✅ 126 slots, cmd 134/6+138/10 | 🟡 | 🔵 | 🟡 palette+zones | — | — |
 | Lighting JSON apply (solid/gradient/rainbow) | ✅ `light apply` | 🟡 | 🔵 | — | — | — |
-| Live RGB stream / music-reactive | ✅ cmd 8 + `crates/music`, live-verified | 🟡 | 🔵 | — | — | — |
+| Live RGB stream / music-reactive | ✅ cmd 8 + `crates/music` CLI live-verified; Web Music page 🟡 (mic-only, smoke-tested) | 🟡 | 🔵 | — | — | — |
 | Screen info/plan | — | 🟡 push/clock stubbed, no read-back (`docs/protocol-khub916-screen.md`) | ❌ likely absent (§6) | — | — | — |
 | Screen GIF editor | — | ⚪ spec'd, not implemented | ❌ | — | — | — |
 | Advanced keys MT/SOCD/TGL | ⚪ codec+UI shipped; **cmd-18 history write does not persist on K1 Pro** (`docs/advkeys-schema.md`) | ⚪ | 🔵 | 🟡 `kb hk` DKS/MPT/MT/TGL/SOCD/RS | — | — |
@@ -58,12 +65,19 @@ Legend: ✅ live-verified · 🟡 code-tested · 🔵 code-verified only · ⚪ 
 | Profile export (schema v1) | ✅ `omg profile export` | 🟡 | 🔵 | ✅ export | ✅ export (read-only) | ✅ export |
 | Profile import / restore | 🟡 `profile import` section-wise wired (keymap 0-3/profile/colours + full-export light/macro/adv; system args 4-7 never written) | ❌ skipped | ❌ skipped | 🟡 `profile import` he-v2 | ❌ no write path | 🟡 import |
 | Desired-state config (`omg config get/diff/verify/apply` + Web Custom config) | 🟡 CLI+Web: keymap patch/replace, macros+binds, sleep_seconds, lighting, advanced_keys (cmd-18 history unverified honesty, bead dd0) — pre-write snapshot (incl. advkey history), per-section journal, `config rollback` with device-identity check (code/mock-tested; no live apply evidence yet) | — (screen iface has own protocol id) | ❌ session gate refuses 916_wireLess | 🟡 CLI get/diff/verify + settings/lighting/perf lowering (keymap `not_applied`, hardware-unverified row writes); Web `not_applied` (no HE session in Custom config) | ❌ read-only | 🟡 CLI get/diff/verify + settings/lighting patch (read-merge, merged validated) & replace; Web `not_applied` (no Compx session) |
+| Effect compositions / Rhai scripts | 🟡 `kb916 light effect|script validate/render/play` (sandboxed, synthetic only) | — | — | — | — | — |
+| Foreground-app switching | 🟡 `omg runtime foreground` per-app lighting (Win/X11/macOS, synthetic); Web manual profile switch only | — | — | 🟡 `omg profile watch` HE profile index (macOS, code-tested) | — | — |
+| Diagnostics | 🟡 `omg diagnose`/`probe`/`kb916 doctor fn` + Web Diagnostics page (read-only) | 🟡 enumeration only | 🟡 enumeration only | 🟡 `probe`/`device inspect` | 🟡 `probe --deep` travel read | 🟡 `probe`/`device inspect` |
+| Agent / tooling surface | 🟡 `omg cli-schema`, `device`, `plan`, `completions`, `man`, `mcp-manifest` (offline, generated); Web `agent/` + Assistant page | 🟡 same CLI surface | 🟡 same | 🟡 same | 🟡 same | 🟡 same |
 | Factory reset / firmware update | ⛔ blacklisted | ⛔ | ⛔ (cmd 6 not implemented, `wireless.rs:68`) | ⛔ `02 01/08/0A/10 02/02 0F 01/02 09`, cat `0x0C/0E/0F` | ⛔ no write path | ⛔ `05/06/09/31/B0–B7`, non-`WRITABLE` ranges |
 
-## 3. Capability-registry proposal (consumed by UI + agent)
+## 3. Capability registry (consumed by UI + agent)
 
-JSON shape from `docs/vision-full-custom.md` §"Architecture decision" —
-proposed `web/src/core/capabilities.ts` output (bead `zlb`):
+Implemented in `web/src/core/capabilities.ts` + `feature-registry.ts`
+(bead `zlb`, closed) and mirrored for the CLI by `omg device
+capabilities`. The shape below is the original proposal from
+`docs/archive/vision-full-custom.md` §"Architecture decision" — the code
+is authoritative for exact field names:
 
 ```json
 {
@@ -74,7 +88,7 @@ proposed `web/src/core/capabilities.ts` output (bead `zlb`):
     "macro":      {"supported": true, "max_bytes": 512, "verified": true},
     "per_key_rgb":{"supported": true, "slots": 126, "verified": true},
     "lighting_modes": {"supported": true, "count": 18, "verified": true},
-    "music_reactive":{"supported": true, "verified": true, "cli_only": true},
+    "music_reactive":{"supported": true, "verified": true, "cli_only": false},
     "advanced_keys": {"supported": true, "verified": false,
                       "reason": "cmd-18 history write unconfirmed on K1 Pro"},
     "screen":     {"supported": false, "reason": "K98 topology only; not this device"},

@@ -124,6 +124,30 @@ select:focus-visible {
   background: rgba(198, 245, 78, 0.28);
 }
 
+/* Skip link (#21) — off-screen until focused, then a visible chip. */
+.skip-link {
+  position: fixed;
+  top: var(--space-2);
+  left: var(--space-2);
+  z-index: 100;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-300%);
+}
+.skip-link:focus-visible {
+  transform: none;
+}
+
+/* Main landmark is a skip-link target, not an interactive control. */
+main.page:focus {
+  outline: none;
+  box-shadow: none;
+}
+
 /* ── Fixed product background (vendor allbg png, local copy) ──────────── */
 
 .app-bg {

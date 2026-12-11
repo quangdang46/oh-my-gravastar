@@ -1,5 +1,5 @@
 /**
- * Dry-run write report — `docs/AGENT-ARCHITECTURE.md` §4/§6 and bead
+ * Dry-run write report — `docs/archive/AGENT-ARCHITECTURE.md` §4/§6 and bead
  * oh-my-gravastar-fw6.
  *
  * `buildDryRunReport()` turns a plan into a structured preview the UI

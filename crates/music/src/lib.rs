@@ -11,6 +11,8 @@
 //! - [`mixer`] — additive layer mixer (spectrum/ripple/pulse/rain/…)
 //!   with named [`mixer::Preset`]s, driven by per-slot [`mixer::KeyPoint`]
 //!   geometry → per-slot RGB packed by [`mixer::pack_frame`].
+//! - [`script`] — sandboxed Rhai user effects (`fn frame(t, leds)` /
+//!   `fn key(t, i, x, y)`), validated fail-closed at compile time.
 //!
 //! Everything except the capture backends is pure and unit-tested with
 //! synthetic signals; no device access happens in this crate.
@@ -21,6 +23,7 @@ pub mod effects;
 pub mod mixer;
 pub mod pixelart;
 pub mod render;
+pub mod script;
 
 pub use dsp::{Analyzer, Bands, BeatEvent, BeatKind, SPECTRUM_BINS};
 pub use effects::{
@@ -37,3 +40,4 @@ pub use render::{
     render_frame, to_interleaved, to_planar, BeatViz, FrameParams, KeyPos, PulseMode, PulseViz,
     SpectrumViz, RENDERER_VERSION,
 };
+pub use script::{EffectScript, ScriptKind, MAX_SCRIPT_BYTES, SCRIPT_LEDS};

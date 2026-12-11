@@ -11,8 +11,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and the test suite on
 ubuntu-latest, macos-latest and windows-latest with the stable toolchain,
-plus a device-config JSON Schema job and a web job (typecheck/build/tests/
-smoke).
+plus device-config JSON Schema, web (typecheck/build/tests/smoke/
+smoke-he), MSRV (Rust 1.85), cargo-audit and docs-consistency
+(`python3 scripts/docs-check.py`) jobs. Run the docs check locally after
+editing any Markdown.
 
 ## Layout
 
