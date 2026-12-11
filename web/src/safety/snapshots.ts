@@ -7,7 +7,8 @@
  * khub916 session can read — keymap layers (trusted args 0–3 only;
  * system args 4–7 read garbled and are recorded in `skipped`, never
  * captured as writable), the per-mode lighting blob + 126 custom
- * colours, the macro region and the profile blob — hex-encoded so the
+ * colours, the macro region, the profile blob and the advanced-key
+ * history blob — hex-encoded so the
  * JSON stays storage-safe. Every captured section is length-pinned:
  * a short/garbled read fails that section instead of being stored as
  * a restorable whole-table base (§Safety 6).
@@ -23,6 +24,7 @@ import { hexToBytes, toHex } from './validation.ts';
 import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
 import { LIGHT_DATA_BYTES, PROFILE_BYTES } from '../proto/khub916.ts';
 import { MACRO_REGION_BYTES, parseMacroRegion } from '../proto/macro916.ts';
+import { ADV_BLOB_BYTES, normalizeBlob } from '../proto/advkey916.ts';
 
 export const SNAPSHOT_PREFIX = 'omg.snap.';
 
@@ -81,9 +83,11 @@ export interface SnapshotSections {
   macro?: string;
   /** Profile/config blob (hex). */
   profile?: string;
+  /** Advanced-key history blob (hex, exactly 512 bytes). */
+  advkey?: string;
 }
 
-export type SnapshotSectionName = 'keymap' | 'lighting' | 'macro' | 'profile';
+export type SnapshotSectionName = 'keymap' | 'lighting' | 'macro' | 'profile' | 'advkey';
 
 export const SNAPSHOT_VERSION = 2;
 export const SNAPSHOT_MAX_COUNT = 20;
@@ -166,6 +170,9 @@ export interface SnapshotSource {
   customLightColors(): Promise<readonly SnapshotRgb[]>;
   profile(): Promise<{ raw: Uint8Array }>;
   macroRegion(): Promise<Uint8Array>;
+  /** Advanced-key history blob; optional for legacy/test sources. When
+   *  absent the section is skipped (recorded), never invented. */
+  advKeyConfig?(): Promise<Uint8Array>;
   /** Optional identity provider (vid/pid/catalog; UUID is hashed). */
   snapshotIdentity?(): SnapshotIdentity | Promise<SnapshotIdentity>;
 }
@@ -201,7 +208,7 @@ export function validateSnapshot(v: unknown): DeviceSnapshot | null {
   if (!isRec(v.sections)) return null;
   const sec = v.sections as Record<string, unknown>;
   for (const k of Object.keys(sec)) {
-    if (!['keymap', 'lighting', 'macro', 'profile'].includes(k)) return null;
+    if (!['keymap', 'lighting', 'macro', 'profile', 'advkey'].includes(k)) return null;
   }
   if (sec.keymap !== undefined) {
     if (!isRec(sec.keymap)) return null;
@@ -234,9 +241,10 @@ export function validateSnapshot(v: unknown): DeviceSnapshot | null {
     try { parseMacroRegion(hexToBytes(sec.macro as string)!); } catch { return null; }
   }
   if (sec.profile !== undefined && !hexExact(sec.profile, PROFILE_BYTES)) return null;
+  if (sec.advkey !== undefined && !hexExact(sec.advkey, ADV_BLOB_BYTES)) return null;
   if (v.errors !== undefined) {
     if (!isRec(v.errors)) return null;
-    if (!Object.entries(v.errors).every(([k, e]) => ['keymap','lighting','macro','profile'].includes(k) && typeof e === 'string')) return null;
+    if (!Object.entries(v.errors).every(([k, e]) => ['keymap','lighting','macro','profile','advkey'].includes(k) && typeof e === 'string')) return null;
   }
   if (v.skipped !== undefined && !(Array.isArray(v.skipped) && v.skipped.every((x) => typeof x === 'string'))) return null;
   if (v.identity !== undefined) {
@@ -446,6 +454,23 @@ export class SnapshotStore {
       sections.profile = toHex(profile);
     } catch (e) {
       failed('profile', e);
+    }
+
+    if (source.advKeyConfig) {
+      try {
+        // Double-read validated (§Safety 6): cmd-146 can return stale /
+        // unrelated pages; two identical exact-512 reads or no section.
+        const first = normalizeBlob(await source.advKeyConfig());
+        const second = normalizeBlob(await source.advKeyConfig());
+        if (!first.every((b, i) => b === second[i])) {
+          throw new Error('advanced-key history reads disagree — refusing to store an untrusted base');
+        }
+        sections.advkey = toHex(first);
+      } catch (e) {
+        failed('advkey', e);
+      }
+    } else {
+      skipped.push('advanced-key history not captured: source has no advKeyConfig read path');
     }
 
     let resolvedIdentity = identity;

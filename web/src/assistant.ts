@@ -480,7 +480,7 @@ class AssistantView {
         case 'set_adv': required.add('keymap'); hasAdv = true; break;
         case 'set_profile_section': required.add('profile'); break;
         case 'restore_snapshot':
-          for (const sec of pop.op.sections ?? ['keymap', 'lighting', 'macro', 'profile']) required.add(sec);
+          for (const sec of pop.op.sections ?? ['keymap', 'lighting', 'macro', 'profile', 'advkey']) required.add(sec);
           break;
       }
     }

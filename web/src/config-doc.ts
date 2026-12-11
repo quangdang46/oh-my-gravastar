@@ -205,9 +205,11 @@ export const FIELD_GUIDE: readonly string[] = [
   '  - color_model: 1 = monochrome, 2 = colour mixing.',
   '  - color: "#rrggbb" for the active mode.',
   '  - keys: per-key colours — {preset:"solid"|"gradient"|"rainbow", color, to, entries:[{index|pos,color}], colors:[126 colors]}.' ,
-  '- settings.sleep_seconds: 0-255, seconds until keyboard sleep (khub916 only write path today).',
+  '- settings.sleep_seconds: 0-255, seconds until keyboard sleep (khub916).',
+  '- settings/lighting (compx mouse, CLI only — web reports not_applied): mode:"patch" read-merges onto live config; mode:"replace" requires every field.',
+  '- settings/lighting (he-v2, CLI only — web reports not_applied): polling_hz, os, lighting_sleep_minutes, perf{default,overrides[{row,col,mode,actuation_mm,...}]}; lighting.areas[{area,on,mode,brightness,speed,direction,color_index,palette[exactly 8]}]. he-v2 keymap is not_applied (hardware-unverified row writes).',
   '- macros: patch-only array of {index, name?, steps[], bind?}. index = slot in the macro region (or "next" for append, which forbids bind).',
   '  - step: {action:"down"|"up" (or 0|1), key:"0xNN" usage byte or key name, kind:"key"|"modifier"|"mouse", delay_ms:0-1048575}.',
   '  - Do NOT invent step kinds — unknown wire kinds cannot round-trip.',
-  '- advanced_keys (khub916 patch-only): [{kind:"mt",key,tap,hold,time_ms(0-1000,step10)} | {kind:"socd",key_a,key_b,direction} | {kind:"tgl",key,toggle}] — tap/hold/toggle use the same value grammar as keymap.',
+  '- advanced_keys (khub916 patch-only, applied in web+CLI; cmd-18 history persistence unconfirmed — may report applied_unverified): [{kind:"mt",key,tap,hold,time_ms(0-1000,step10)} | {kind:"socd",key_a,key_b,direction} | {kind:"tgl",key,toggle}] — tap/hold use the same value grammar as keymap; toggle is a slot index.',
 ];

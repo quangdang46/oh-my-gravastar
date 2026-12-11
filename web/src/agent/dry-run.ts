@@ -243,6 +243,10 @@ const SNAPSHOT_SECTION_WRITES: Record<
   profile: [
     { method: 'writeProfile', detail: 'profile: whole profile blob', bytes: 512 },
   ],
+  advkey: [
+    { method: 'writeKeyConfiguration', detail: 'advkey: arg-0 keymap bindings' },
+    { method: 'writeAdvKeyConfig', detail: 'advkey: history blob (cmd-18 persistence unconfirmed)', bytes: ADV_BLOB_BYTES },
+  ],
 };
 
 function predictRestoreSnapshot(
@@ -250,7 +254,7 @@ function predictRestoreSnapshot(
   snapshots: SnapshotStore | undefined,
 ): PredictedWrite[] {
   const op = pop.op as Extract<AgentOp, { op: 'restore_snapshot' }>;
-  const sections = op.sections ?? ['keymap', 'lighting', 'macro', 'profile'];
+  const sections = op.sections ?? ['keymap', 'lighting', 'macro', 'profile', 'advkey'];
   const snap = snapshots?.get(op.id) ?? null;
   const out: PredictedWrite[] = [];
 

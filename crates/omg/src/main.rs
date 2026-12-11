@@ -2282,7 +2282,7 @@ enum KbCalibration {
 /// Open the HE keyboard: explicit `--device` must resolve to an HE v2
 /// interface (a K1 Pro / khub916 device is rejected clearly), otherwise
 /// the single connected HE keyboard is auto-selected.
-fn open_kb(cli: &Cli) -> Result<Option<(DeviceInfo, he::HeKeyboard)>> {
+pub(crate) fn open_kb(cli: &Cli) -> Result<Option<(DeviceInfo, he::HeKeyboard)>> {
     let devices = find_devices()?;
     let device = if let Some(sel) = cli.device.as_deref() {
         let matches: Vec<&DeviceInfo> = devices.iter().filter(|d| device_matches(d, sel)).collect();
@@ -3840,14 +3840,14 @@ fn cmd_kb_travel(cli: &Cli, watch: bool) -> Result<ExitCode> {
 // ── HE keyboard: performance ───────────────────────────────────────────
 
 /// Parsed `perf set` / `perf set-all` arguments.
-struct PerfSpec {
-    mode: u8,
-    actuation: f32,
-    rt_first: Option<f32>,
-    rt_press: Option<f32>,
-    rt_release: Option<f32>,
-    dz_press: Option<f32>,
-    dz_release: Option<f32>,
+pub(crate) struct PerfSpec {
+    pub(crate) mode: u8,
+    pub(crate) actuation: f32,
+    pub(crate) rt_first: Option<f32>,
+    pub(crate) rt_press: Option<f32>,
+    pub(crate) rt_release: Option<f32>,
+    pub(crate) dz_press: Option<f32>,
+    pub(crate) dz_release: Option<f32>,
 }
 
 fn perf_spec(w: &PerfWrite) -> Result<PerfSpec> {
@@ -3869,7 +3869,10 @@ fn perf_spec(w: &PerfWrite) -> Result<PerfSpec> {
 /// Validate ranges and apply the spec on top of a read-modify-write base.
 /// The switch echo fields (axis/calibrate/axis_v2_id/axis_range_max/
 /// axis_coefficient) and untouched distances are carried from `base`.
-fn apply_perf_spec(base: &he::KeyPerf, spec: &PerfSpec) -> Result<(he::KeyPerf, Vec<String>)> {
+pub(crate) fn apply_perf_spec(
+    base: &he::KeyPerf,
+    spec: &PerfSpec,
+) -> Result<(he::KeyPerf, Vec<String>)> {
     let limit = omg_model::max_travel(base.axis_v2_id);
     let mut changes = Vec::new();
     let check_travel = |name: &str, v: f32| -> Result<()> {

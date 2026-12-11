@@ -76,7 +76,7 @@
       }
     },
     {
-      "$comment": "he-v2: keymap/lighting/settings only. keymap has no write path — schema-valid does NOT mean appliable.",
+      "$comment": "he-v2: keymap/lighting/settings only. CLI lowers settings/lighting/perf; keymap config lowering not implemented (proto row writes hardware-unverified) — schema-valid does NOT mean appliable.",
       "if": {
         "$ref": "#/$defs/isHeV2"
       },
@@ -97,7 +97,7 @@
       }
     },
     {
-      "$comment": "compx: lighting/settings only. patch mode is schema-valid but apply-rejected until read-merge exists.",
+      "$comment": "compx: lighting/settings only. CLI patch is read-merge overlay onto live config, merged result validated before write; web Custom config has no Compx session and reports not_applied.",
       "if": {
         "$ref": "#/$defs/isCompx"
       },
@@ -592,7 +592,7 @@
       ]
     },
     "heLighting": {
-      "description": "Per-area patch (HeWrite::Lighting). No replace form — area count is device-dependent.",
+      "description": "Per-area patch, lowered by CLI through he_plan/he_apply with read-merge per area. No replace form — area count is device-dependent. Palette, when present, is exactly 8 colours.",
       "type": "object",
       "required": [
         "areas"
@@ -645,6 +645,8 @@
               },
               "palette": {
                 "type": "array",
+                "minItems": 8,
+                "maxItems": 8,
                 "items": {
                   "$ref": "#/$defs/hexColor"
                 }
@@ -692,7 +694,7 @@
       }
     },
     "mouseLighting": {
-      "description": "mode required (patch|replace). patch is schema-valid but apply-rejected until read-merge exists. mode_id is the effect mode (0..=6); 'mode' is the section update style.",
+      "description": "mode required (patch|replace). CLI patch read-merges onto live light and verifies read-back; replace requires every field. mode_id is the effect mode (0..=6); 'mode' is the section update style.",
       "type": "object",
       "required": [
         "mode"
@@ -860,7 +862,7 @@
       ]
     },
     "mouseSettings": {
-      "description": "Non-lighting MouseConfig fields. replace mirrors mouse_config_from_json's all-or-nothing parse; patch is schema-valid but apply-rejected until read-merge exists. Colors are #rrggbb strings (engine converts to pm::Rgb).",
+      "description": "Non-lighting MouseConfig fields. CLI patch read-merges onto live config and identity-validates the merged result before writing; replace requires every field. Colors are #rrggbb strings (engine converts to pm::Rgb).",
       "type": "object",
       "required": [
         "mode"
@@ -1283,7 +1285,7 @@
       "$ref": "#/$defs/khubKeyValue"
     },
     "khubAdvancedKeys": {
-      "description": "Patch-only, khub916-only (docs §6). No delete exists in the protocol; history blob is written whole. Each entry lowers to advkey::plan_* + two verified writes.",
+      "description": "Patch-only, khub916-only (docs §6). No delete exists in the protocol. Entries chain advkey::plan_* in memory (converged entries are no-ops), then one vendor write pair (cmd 3 keymap, cmd 18 history). Cmd-18 persistence is unconfirmed (bead dd0): unverified history reports applied_unverified, never success.",
       "type": "array",
       "minItems": 1,
       "items": {

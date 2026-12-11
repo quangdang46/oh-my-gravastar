@@ -302,7 +302,7 @@ function simSetAdv(pop: AgentPlanOp): OpSim {
 
 function simRestoreSnapshot(pop: AgentPlanOp): OpSim {
   const op = pop.op as Extract<AgentOp, { op: 'restore_snapshot' }>;
-  const secs = op.sections ?? ['keymap', 'lighting', 'macro', 'profile'];
+  const secs = op.sections ?? ['keymap', 'lighting', 'macro', 'profile', 'advkey'];
   // Estimate: ≥1 device write per restored section (keymap can fan out
   // per arg; the exact count needs the snapshot blob).
   return {
