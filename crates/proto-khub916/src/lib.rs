@@ -84,6 +84,40 @@ const HEADER_LEN: usize = 7;
 pub const KEYMAP_ENTRIES: usize = 128;
 /// Custom-light write payload: 126 R + 126 G + 126 B plane bytes.
 pub const CUSTOM_LIGHT_ENTRIES: usize = 126;
+/// Profile/config blob size (cmd 132 read / cmd 4 write). The live K1 Pro
+/// reply is exactly 128 payload bytes ending in the `5A A5` marker
+/// (docs/protocol-khub916.md §6/§7).
+pub const PROFILE_BLOB_BYTES: usize = 128;
+/// Trailing marker of a trustworthy profile/config blob.
+pub const PROFILE_BLOB_MARKER: [u8; 2] = [0x5A, 0xA5];
+
+/// Fail-closed validation for any profile blob that will be *written* or
+/// used as the base of a read-modify-write.
+///
+/// Lesson ported from keylux (same Sinowealth protocol family,
+/// `docs/PROTOCOL.md` in SibteProf/keylux): busy firmware can return a
+/// truncated, mostly-zero config buffer; accepting it as an RMW base and
+/// writing it back zeroes the device config. Per AGENTS.md Safety §6 a
+/// whole-table write needs a trustworthy base, so the blob must be
+/// exactly [`PROFILE_BLOB_BYTES`] bytes and end with [`PROFILE_BLOB_MARKER`].
+/// Reads stay unvalidated (see [`Khub916::profile`]) so diagnostics and
+/// unknown models can still be inspected — only writes/RMW are gated.
+pub fn validate_profile_blob(profile: &[u8]) -> Result<()> {
+    if profile.len() != PROFILE_BLOB_BYTES {
+        bail!(
+            "khub916 profile blob must be exactly {PROFILE_BLOB_BYTES} bytes              for a write/RMW base, got {} — refusing to write a truncated or              oversized config read back to the device",
+            profile.len()
+        );
+    }
+    if profile[PROFILE_BLOB_BYTES - 2..] != PROFILE_BLOB_MARKER {
+        bail!(
+            "khub916 profile blob does not end with the 5A A5 marker              (last bytes {:02X} {:02X}) — treating the read as corrupt and              refusing to write it back",
+            profile[PROFILE_BLOB_BYTES - 2],
+            profile[PROFILE_BLOB_BYTES - 1]
+        );
+    }
+    Ok(())
+}
 
 /// Response timeout. The JS driver uses 3000 ms; hidapi feature-report reads
 /// are blocking control transfers, so this bounds retries, not the syscall.
@@ -487,15 +521,21 @@ fn usage_label(usage: u16) -> String {
     }
 }
 
-/// Profile/config blob wrapper (cmd 132 read / cmd 4 write, ~128 B).
+/// Profile/config blob wrapper (cmd 132 read / cmd 4 write, 128 B).
 /// Field offsets below are code-verified from the vendor JS (spec §6);
-/// they are exposed read-only and writes echo the blob verbatim.
+/// they are exposed read-only and writes echo the blob verbatim. A blob
+/// used for a write or RMW must first pass [`validate_profile_blob`].
 #[derive(Clone, Debug, Serialize)]
 pub struct Profile {
     pub raw: Vec<u8>,
 }
 
 impl Profile {
+    /// Validate this blob as a write/RMW base (see [`validate_profile_blob`]).
+    pub fn validate_for_write(&self) -> Result<()> {
+        validate_profile_blob(&self.raw)
+    }
+
     /// Current light mode u16: `raw[9]!=0 ? raw[9]<<8|raw[10] : raw[10]`.
     pub fn light_mode(&self) -> Option<u16> {
         let e = &self.raw;
@@ -518,12 +558,7 @@ impl Profile {
     /// `profile[24] = seconds` (spec §6). Everything else — including the
     /// trailing `5A A5` marker the blob carries — is preserved verbatim.
     pub fn with_sleep_seconds(&self, seconds: u8) -> Result<Vec<u8>> {
-        if self.raw.len() <= 24 {
-            bail!(
-                "khub916 profile too short for sleep field: {} bytes",
-                self.raw.len()
-            );
-        }
+        self.validate_for_write()?;
         let mut v = self.raw.clone();
         v[24] = seconds;
         Ok(v)
@@ -551,12 +586,7 @@ impl Profile {
         if speed > 20 || bright > 20 {
             bail!("khub916 light mode: speed/brightness must be ≤ 20 (vendor limit)");
         }
-        if self.raw.len() < 11 {
-            bail!(
-                "khub916 profile too short for light mode: {} bytes",
-                self.raw.len()
-            );
-        }
+        self.validate_for_write()?;
         let mut v = self.raw.clone();
         v[9] = ((mode & 0xFF00) >> 8) as u8;
         v[10] = (mode & 0x00FF) as u8;
@@ -754,8 +784,11 @@ impl Khub916 {
             .collect())
     }
 
-    /// Profile/config blob (cmd 132, ~128 B; live reply was 135 B total =
+    /// Profile/config blob (cmd 132, 128 B; live reply was 135 B total =
     /// 7 header + 128 payload). Field accessors live on [`Profile`].
+    /// The raw reply is returned unvalidated so diagnostics/unknown
+    /// models can be inspected; writes and RMW helpers validate the
+    /// blob fail-closed via [`validate_profile_blob`] before any packet.
     pub fn profile(&mut self) -> Result<Profile> {
         self.guard(|s| {
             // Tags 128/0 (tagB sent as 0 padding, echoed back).
@@ -1025,13 +1058,13 @@ impl Khub916 {
     }
 
     /// Write the profile/config blob (cmd 4, tags 128/0). `profile` is the
-    /// ~128-byte blob as returned by [`Self::profile`]; pass it back
+    /// 128-byte blob as returned by [`Self::profile`]; pass it back
     /// (optionally modified) — this crate does not interpret fields for
-    /// writing. Verify: cmd 132 read-back must equal the sent bytes.
+    /// writing. The blob is validated fail-closed
+    /// ([`validate_profile_blob`]) before any packet is sent.
+    /// Verify: cmd 132 read-back must equal the sent bytes.
     pub fn write_profile(&mut self, profile: &[u8]) -> Result<WriteOutcome> {
-        if profile.is_empty() || profile.len() > FEATURE_PAYLOAD_BYTES - HEADER_LEN {
-            bail!("khub916 profile write: bad length {}", profile.len());
-        }
+        validate_profile_blob(profile)?;
         let pkt = Self::packet(CMD_PROFILE_WRITE, 0x00, 0x80, 0x00, profile)?;
         self.config_write(&pkt)?;
         let back = self.profile()?;
@@ -2305,6 +2338,54 @@ mod tests {
         assert_eq!(&pkt[7..7 + planes.len()], &planes[..]);
         // Wrong count refused before any packet is built.
         assert!(kb.write_custom_light_colors(&colors[..125]).is_err());
+    }
+
+    #[test]
+    fn profile_blob_validation_is_fail_closed() {
+        let mut good = vec![0u8; PROFILE_BLOB_BYTES];
+        good[126] = 0x5A;
+        good[127] = 0xA5;
+        assert!(validate_profile_blob(&good).is_ok());
+        // Short, zeroed (busy-firmware), wrong-magic and oversized reads
+        // must all be rejected as write/RMW bases.
+        assert!(validate_profile_blob(&good[..64]).is_err());
+        assert!(validate_profile_blob(&[0u8; PROFILE_BLOB_BYTES]).is_err());
+        let mut wrong_magic = good.clone();
+        wrong_magic[127] = 0x00;
+        assert!(validate_profile_blob(&wrong_magic).is_err());
+        let mut oversized = good.clone();
+        oversized.push(0);
+        assert!(validate_profile_blob(&oversized).is_err());
+        assert!(validate_profile_blob(&[]).is_err());
+        // RMW helpers refuse a corrupt base too.
+        assert!(Profile {
+            raw: vec![0u8; 128]
+        }
+        .with_sleep_seconds(1)
+        .is_err());
+        assert!(Profile {
+            raw: good[..32].to_vec()
+        }
+        .with_light_mode(1, 1, 1, 0)
+        .is_err());
+    }
+
+    #[test]
+    fn profile_write_rejects_corrupt_blob_before_any_packet() {
+        for bad in [
+            vec![0u8; 64],
+            vec![0u8; PROFILE_BLOB_BYTES],
+            vec![0u8; PROFILE_BLOB_BYTES + 1],
+        ] {
+            let link = MockLink::new(vec![]);
+            let shared = link.shared();
+            let mut kb = Khub916::new(Box::new(link), 6);
+            assert!(kb.write_profile(&bad).is_err());
+            assert!(
+                shared.borrow().feature_writes.is_empty(),
+                "no feature write may be sent for a corrupt profile blob"
+            );
+        }
     }
 
     #[test]

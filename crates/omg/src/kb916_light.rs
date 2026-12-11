@@ -822,6 +822,24 @@ impl FrameSource {
     }
 }
 
+/// Hard ceiling for cmd-8 frame streaming. 30 fps is the verified
+/// ceiling on the K1 Pro (AGENTS.md incident log); keylux measured
+/// dropped/doubled keypresses at 25 fps on sibling Sinowealth hardware
+/// and vendor streaming at ~21 fps, so rates above 30 are refused
+/// outright instead of warned about. Lowering the cap below 30 needs
+/// typing-integrity testing on K1 hardware first.
+pub(crate) const MAX_CMD8_FPS: f64 = 30.0;
+
+/// Validate a cmd-8 stream rate before any device access.
+pub(crate) fn validate_cmd8_fps(fps: f64) -> Result<()> {
+    if !fps.is_finite() || !(1.0..=MAX_CMD8_FPS).contains(&fps) {
+        bail!(
+            "--fps must be in 1.0..={MAX_CMD8_FPS} (30 fps is the verified              cmd-8 ceiling, AGENTS.md incident log), got {fps}"
+        );
+    }
+    Ok(())
+}
+
 /// Parsed `kb916 light stream` options (clap fields flattened into one
 /// struct to keep `cmd_stream` under the argument-count lint).
 pub struct StreamArgs<'a> {
@@ -871,9 +889,7 @@ pub fn cmd_stream(cli: &Cli, args: StreamArgs<'_>) -> Result<ExitCode> {
         loop_stream,
     } = args;
     // ── Validate everything before touching the device ────────────────
-    if !(1.0..=240.0).contains(&fps) || !fps.is_finite() {
-        bail!("--fps must be in 1.0..=240.0, got {fps}");
-    }
+    validate_cmd8_fps(fps)?;
     // Vendor Hub paces khub916 feature reports ~200 ms apart (≈5 pkt/s,
     // index-M8-m9qFR processQueue delay(200)). Sustained rates far above
     // that are unverified and correlated with a firmware wedge — see the
@@ -979,6 +995,7 @@ pub(crate) fn run_stream(
     max_frames: Option<u64>,
     meta: Option<Value>,
 ) -> Result<ExitCode> {
+    validate_cmd8_fps(fps)?;
     let (device, mut kb) = match kb916_session(cli)? {
         Ok(s) => s,
         Err(code) => return Ok(code),
@@ -1306,6 +1323,18 @@ pub fn cmd(cli: &Cli, command: &Kb916Light) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd8_fps_hard_cap() {
+        assert!(validate_cmd8_fps(1.0).is_ok());
+        assert!(validate_cmd8_fps(10.0).is_ok());
+        assert!(validate_cmd8_fps(30.0).is_ok());
+        assert!(validate_cmd8_fps(30.1).is_err());
+        assert!(validate_cmd8_fps(240.0).is_err());
+        assert!(validate_cmd8_fps(0.5).is_err());
+        assert!(validate_cmd8_fps(f64::NAN).is_err());
+        assert!(validate_cmd8_fps(f64::INFINITY).is_err());
+    }
 
     fn spec_from(v: Value) -> KeysSpec {
         serde_json::from_value(v).unwrap()
