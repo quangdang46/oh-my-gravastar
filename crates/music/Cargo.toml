@@ -17,7 +17,7 @@ serde_json.workspace = true
 screencapturekit = { version = "12", features = ["macos_14_0"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wasapi = "0.27"
+wasapi = "0.28"
 
 [lints]
 workspace = true
