@@ -1407,6 +1407,7 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                             Err(code) => return Ok(code),
                         };
                         verify_apply_device(&doc["device"], &d)?;
+                        kb.ensure_writes_allowed()?;
                         snap_sections = snap_khub916(&mut kb, &doc)?
                             .as_object()
                             .cloned()
@@ -2022,6 +2023,12 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     return finish(results, code);
                 }
             };
+            if let Err(e) = kb.ensure_writes_allowed() {
+                results.push(json!({
+                    "section": "device", "status": "failed", "detail": format!("{e:#}"),
+                }));
+                return finish(results, ExitCode::FAILURE);
+            }
             if let Err(e) = verify_rollback_device(&snaps["device"], &d) {
                 results.push(json!({
                     "section": "device", "status": "failed", "detail": format!("{e:#}"),

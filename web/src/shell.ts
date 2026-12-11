@@ -18,6 +18,7 @@ import {
   bootStatus,
   connect,
   disconnect,
+  allowUnknownModel,
   enableEditing,
   emit,
   refresh,
@@ -190,8 +191,14 @@ export function mountShell(root: HTMLElement): void {
   editBtn.type = 'button';
   editBanner.append(editBannerText, editBtn);
   editBanner.hidden = true;
+  const unknownBanner = el('div', 'edit-banner');
+  const unknownBannerText = el('span', 'edit-banner-text');
+  const unknownBtn = el('button', 'edit-banner-btn');
+  unknownBtn.type = 'button';
+  unknownBanner.append(unknownBannerText, unknownBtn);
+  unknownBanner.hidden = true;
   const page = el('main', 'page');
-  mainCol.append(topbar, statusEl, musicBanner, editBanner, page);
+  mainCol.append(topbar, statusEl, musicBanner, editBanner, unknownBanner, page);
 
   const shell = el('div', 'shell');
   shell.append(sidebar, mainCol);
@@ -224,6 +231,8 @@ export function mountShell(root: HTMLElement): void {
     musicBanner.textContent = t('shell.musicBanner');
     editBannerText.textContent = t('shell.editBanner.text');
     editBtn.textContent = t('shell.editBanner.button');
+    unknownBannerText.textContent = t('shell.unknownBanner.text');
+    unknownBtn.textContent = t('shell.unknownBanner.button');
     langLabel.querySelector('.lang-switch-label')!.textContent = t('shell.langLabel');
     langSelect.setAttribute('aria-label', t('shell.langLabel'));
     for (const [id, a] of navItems) {
@@ -239,6 +248,7 @@ export function mountShell(root: HTMLElement): void {
   disconnectBtn.addEventListener('click', () => void disconnect());
   refreshBtn.addEventListener('click', () => void refresh());
   editBtn.addEventListener('click', enableEditing);
+  unknownBtn.addEventListener('click', allowUnknownModel);
   langSelect.addEventListener('change', () => {
     setLanguage(langSelect.value === 'vi' ? 'vi' : 'en');
   });
@@ -296,6 +306,7 @@ export function mountShell(root: HTMLElement): void {
     // Show the read-only banner whenever the live session's write gate
     // is closed (silent reconnect / hot-plug connect / poison recovery).
     editBanner.hidden = app.connected?.session.writesBlocked !== true;
+    unknownBanner.hidden = app.connected?.session.unknownModelBlocked !== true;
 
     const connected = app.connected !== null;
     connectBtn.hidden = connected || app.busy;

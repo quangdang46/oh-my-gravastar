@@ -121,7 +121,21 @@ impl DeviceKind {
 }
 
 /// Classify a raw HID interface into a known GravaStar identity.
+/// Usage page of the 3554:FA09 receiver output collection (keylux
+/// measured on the sibling AULA receiver; the 0xFF04 collection is a
+/// trap returning a constant status block). Hardware-unverified on
+/// K1 dongles, but accepting every collection is strictly worse:
+/// a session opened on the trap can never answer.
+pub const KHUB916_WIRELESS_FA09_USAGE_PAGE: u16 = 0xff02;
+
 pub fn classify(vid: u16, pid: u16, usage_page: u16, usage: u16) -> Option<DeviceKind> {
+    // fa09 special case first: only the output collection is a
+    // wireless session; trap/other collections are near-misses
+    // (diagnose), never sessions. Also precedes SparkPlayJoy.
+    if (vid, pid) == (0x3554, 0xfa09) {
+        return (usage_page == KHUB916_WIRELESS_FA09_USAGE_PAGE)
+            .then_some(DeviceKind::Khub916Wireless);
+    }
     if HE_VIDS.contains(&vid) && HE_PIDS.contains(&pid) && usage_page == HE_USAGE_PAGE {
         return Some(DeviceKind::HeKeyboardV2);
     }
@@ -193,16 +207,25 @@ impl DeviceInfo {
         format!("{:04X}:{:04X}", self.vid, self.pid)
     }
 
-    /// Open this device as a [`HidLink`]. Compx mice use numbered reports.
+    /// Open this device as a [`HidLink`]. Compx mice and the khub916
+    /// wireless dongle use numbered reports (report id in byte 0 of
+    /// reads; the wireless parser expects the 19-byte body only).
     pub fn open_link(&self) -> Result<HidLink> {
         let api = HidApi::new().context("failed to initialise hidapi")?;
         let path = CString::new(self.path.as_bytes()).context("device path contains NUL")?;
         let dev = api
             .open_path(&path)
             .with_context(|| format!("failed to open HID device {}", self.vid_pid()))?;
-        let numbered = self.kind == DeviceKind::CompxMouse;
+        let numbered = numbered_for(self.kind);
         Ok(HidLink::new(dev, numbered))
     }
+}
+
+/// Whether reads from this kind carry a report-id byte to strip.
+/// Wireless included: without stripping, numbered input reports
+/// arrive as 20 bytes and every 19-byte validation fails.
+pub fn numbered_for(kind: DeviceKind) -> bool {
+    matches!(kind, DeviceKind::CompxMouse | DeviceKind::Khub916Wireless)
 }
 
 /// Enumerate all HID interfaces and keep only known GravaStar identities.
@@ -261,9 +284,24 @@ mod tests {
             Some(DeviceKind::CompxMouse)
         );
         assert_eq!(
-            classify(0x3554, 0xfa09, 0, 0),
+            classify(0x3554, 0xfa09, 0xff02, 0),
             Some(DeviceKind::Khub916Wireless)
         );
+        // Trap / standard / SparkPlayJoy-page collections of the same
+        // receiver are not wireless sessions.
+        assert_eq!(classify(0x3554, 0xfa09, 0xff04, 0), None);
+        assert_eq!(classify(0x3554, 0xfa09, 0, 0), None);
+        assert_eq!(classify(0x3554, 0xfa09, 0x0001, 0), None);
+        assert_eq!(classify(0x3554, 0xfa09, 0xffa0, 1), None);
+        // Other wireless dongle identities keep any-page matching
+        // (no collection evidence for them yet).
+        assert_eq!(
+            classify(0x258a, 0x0150, 0, 0),
+            Some(DeviceKind::Khub916Wireless)
+        );
+        assert!(numbered_for(DeviceKind::Khub916Wireless));
+        assert!(numbered_for(DeviceKind::CompxMouse));
+        assert!(!numbered_for(DeviceKind::Khub916Wired));
     }
 
     #[test]

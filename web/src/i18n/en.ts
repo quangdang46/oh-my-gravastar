@@ -42,6 +42,10 @@ export const en = {
     'Connected — read only. The keyboard is live for viewing; ' +
     'changes stay off until you approve this session.',
   'shell.editBanner.button': 'Enable editing',
+  'shell.unknownBanner.text':
+    'Unknown model — read only. This keyboard UUID is not in the ' +
+    'GravaStar catalog mirror; changes stay off until you allow it.',
+  'shell.unknownBanner.button': 'Allow unknown model',
   'shell.updateAvailable': 'A new version is available.',
   'shell.updateReload': 'Reload',
   'shell.updateLater': 'Later',

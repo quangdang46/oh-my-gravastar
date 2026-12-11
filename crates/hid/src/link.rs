@@ -54,6 +54,17 @@ impl HidLink {
     }
 }
 
+/// Strip the report-id byte from a numbered read. `n` bytes were read
+/// into `buf`; a lone report-id byte yields an empty payload.
+pub fn strip_report_id(buf: &[u8], n: usize, numbered: bool) -> Vec<u8> {
+    let n = n.min(buf.len());
+    if numbered && n >= 1 {
+        buf[1..n].to_vec()
+    } else {
+        buf[..n].to_vec()
+    }
+}
+
 impl Link for HidLink {
     fn write(&mut self, report_id: u8, data: &[u8]) -> Result<()> {
         let mut buf = Vec::with_capacity(data.len() + 1);
@@ -69,8 +80,7 @@ impl Link for HidLink {
         let n = self.dev.read_timeout(&mut buf, ms)?;
         Ok(match n {
             0 => None,
-            _ if self.numbered => Some(buf[1..n].to_vec()),
-            _ => Some(buf[..n].to_vec()),
+            _ => Some(strip_report_id(&buf, n, self.numbered)),
         })
     }
 
@@ -274,5 +284,14 @@ mod tests {
         };
         let err = flush_stale_input(&mut link, usize::MAX, Duration::ZERO).unwrap_err();
         assert!(err.to_string().contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn strip_report_id_numbered_and_plain() {
+        let buf = [0x13u8, 1, 2, 3];
+        assert_eq!(strip_report_id(&buf, 4, true), vec![1, 2, 3]);
+        assert_eq!(strip_report_id(&buf, 4, false), vec![0x13, 1, 2, 3]);
+        assert!(strip_report_id(&buf, 1, true).is_empty());
+        assert_eq!(strip_report_id(&buf, 99, true), vec![1, 2, 3]);
     }
 }

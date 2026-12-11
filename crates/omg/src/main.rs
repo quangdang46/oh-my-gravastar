@@ -63,6 +63,14 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) dry_run: bool,
 
+    /// Allow khub916 writes when the device UUID is not in the
+    /// 16-entry GravaStar catalog mirror (incomplete vs the vendor's
+    /// ~125 rows; the same VID:PID is shared with sibling-brand
+    /// boards). Distinct from `--yes`, which approves the change
+    /// itself. Reads/diagnostics never need this.
+    #[arg(long, global = true)]
+    pub(crate) allow_unknown_model: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -5061,10 +5069,9 @@ fn open_khub916(cli: &Cli) -> Result<Option<Kb916Session>> {
     }
     let mut link = device.open_link()?;
     let report_id = khub::probe_report_id(&mut link)?;
-    Ok(Some(Kb916Session::Wired(
-        device,
-        khub::Khub916::new(Box::new(link), report_id),
-    )))
+    let mut kb = khub::Khub916::new(Box::new(link), report_id);
+    kb.set_allow_unknown_model(cli.allow_unknown_model);
+    Ok(Some(Kb916Session::Wired(device, kb)))
 }
 
 fn kb916_absent(cli: &Cli) -> Result<ExitCode> {

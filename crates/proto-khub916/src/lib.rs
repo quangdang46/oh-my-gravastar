@@ -58,10 +58,13 @@
 //!
 //! Write commands are *inferred* from the vendor JS (spec §6 marks the
 //! payload layouts code-verified, not live-verified). Callers must gate
-//! them behind explicit user confirmation; this crate performs no gating.
+//! them behind explicit user confirmation (`--yes`); additionally this
+//! crate gates every write funnel on a catalog-known device UUID
+//! ([`Khub916::ensure_writes_allowed`], override:
+//! [`Khub916::set_allow_unknown_model`]).
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use omg_hid::devices::{KHUB916_WIRED, KHUB916_WIRED_USAGE_PAGE_MIN};
@@ -130,6 +133,21 @@ const MAX_ATTEMPTS: usize = 3;
 /// verify. The vendor JS serializes commands ~30 ms apart and debounces
 /// writes by 100 ms; 150 ms covers both margins.
 const WRITE_SETTLE: Duration = Duration::from_millis(150);
+/// Config-repaint settle: firmware repaints asynchronously after a config
+/// write and can overwrite cmd-8 frames sent meanwhile (keylux measured
+/// ~400 ms on the sibling Sinowealth F75; **hardware-unverified** on K1 —
+/// conservative hypothesis, docs/research/keylux-lessons.md). Applied
+/// before the first cmd-8 frame after a config write and before restore
+/// config writes after streaming.
+pub const CONFIG_REPAINT_SETTLE: Duration = Duration::from_millis(400);
+
+/// Remaining repaint settle given the last dependent write time. Pure.
+pub(crate) fn repaint_settle_remaining(last: Option<Instant>, now: Instant) -> Duration {
+    match last {
+        Some(t) => CONFIG_REPAINT_SETTLE.saturating_sub(now.saturating_duration_since(t)),
+        None => Duration::ZERO,
+    }
+}
 
 // Command opcodes (decimal values from spec §6).
 const CMD_KEYMAP_WRITE: u8 = 3;
@@ -652,10 +670,21 @@ pub struct WriteOutcome {
 
 /// One open khub916 wired session. Feature-report reads are blocking; any
 /// transport or framing error poisons the session (close and reopen).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    Unchecked,
+    Known,
+    Unknown,
+}
+
 pub struct Khub916 {
     link: Box<dyn Link>,
     report_id: u8,
     poisoned: bool,
+    allow_unknown_model: bool,
+    identity: Identity,
+    pub(crate) last_config_write: Option<Instant>,
+    pub(crate) last_gif_frame: Option<Instant>,
 }
 
 impl Khub916 {
@@ -664,11 +693,76 @@ impl Khub916 {
             link,
             report_id,
             poisoned: false,
+            allow_unknown_model: false,
+            // Proto unit tests default to a catalog-known mock device;
+            // gate tests reset this to Unchecked explicitly. Real
+            // (non-test) sessions always start Unchecked.
+            #[cfg(not(test))]
+            identity: Identity::Unchecked,
+            #[cfg(test)]
+            identity: Identity::Known,
+            last_config_write: None,
+            last_gif_frame: None,
         }
     }
 
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Explicit override for devices whose UUID is not in the 16-entry
+    /// GravaStar catalog mirror (vendor catalog has ~125 rows; newer /
+    /// regional / sibling-brand Sinowealth boards legitimately miss).
+    /// Distinct from `--yes`: `--yes` approves a change, this approves
+    /// writing to an unidentified model at all.
+    pub fn set_allow_unknown_model(&mut self, allow: bool) {
+        self.allow_unknown_model = allow;
+    }
+
+    pub fn allow_unknown_model(&self) -> bool {
+        self.allow_unknown_model
+    }
+
+    /// Write gate: reads/diagnostics are always allowed; writes require
+    /// a catalog-known UUID unless the explicit override is set. The
+    /// same VID:PID (258a:010c) is also an AULA F75, so enumeration
+    /// alone does not prove this is a GravaStar board. Identity is read
+    /// once (cmd 130) and cached. A refusal does not poison the session.
+    pub fn ensure_writes_allowed(&mut self) -> Result<()> {
+        if self.allow_unknown_model || self.identity == Identity::Known {
+            return Ok(());
+        }
+        if self.identity == Identity::Unchecked {
+            let info = self.device_info()?;
+            self.identity = if info.catalog_model.is_some() {
+                Identity::Known
+            } else {
+                Identity::Unknown
+            };
+            if self.identity == Identity::Known {
+                return Ok(());
+            }
+        }
+        bail!(
+            "khub916 write refused: device UUID is not in the 16-entry GravaStar catalog \
+             (the catalog mirror is incomplete and this VID:PID is shared with sibling-brand \
+             boards). Reads still work. If this is your board, re-run with \
+             --allow-unknown-model (distinct from --yes) to write anyway"
+        )
+    }
+
+    pub(crate) fn settle_after_config_write(&self) {
+        let wait = repaint_settle_remaining(self.last_config_write, Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+
+    pub(crate) fn settle_after_gif_stream(&self) {
+        let wait = repaint_settle_remaining(self.last_gif_frame, Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 
     /// Discovery match: wired 916 VID/PID **and** the vendor usage page
@@ -759,7 +853,7 @@ impl Khub916 {
     /// This is also the auth/identification step — the UUID is the catalog
     /// "password"; there is no challenge-response (spec §4).
     pub fn device_info(&mut self) -> Result<DeviceInfo> {
-        self.guard(|s| {
+        let info = self.guard(|s| {
             // Live request on K1 Pro: `82 01 00 01 00 0A 00` (arg=1, tags 10/0).
             let p = s.query(CMD_DEVICE_INFO, 0x01, 0x0A, 0x00)?;
             if p.len() < 9 {
@@ -777,7 +871,13 @@ impl Khub916 {
                 catalog_model: entry.map(|e| e.model.to_string()),
                 catalog_name: entry.map(|e| e.name.to_string()),
             })
-        })
+        })?;
+        self.identity = if info.catalog_model.is_some() {
+            Identity::Known
+        } else {
+            Identity::Unknown
+        };
+        Ok(info)
     }
 
     /// Keymap values for one layer/system arg (cmd 131). `arg` uses the
@@ -888,7 +988,11 @@ impl Khub916 {
     /// [`Link::feature_write`], not the echo-checked [`Self::transact`].
     /// Callers must follow with a read-back verify.
     fn config_write(&mut self, pkt: &[u8; FEATURE_PAYLOAD_BYTES]) -> Result<()> {
-        self.guard(|s| {
+        self.ensure_writes_allowed()?;
+        // Restore-after-stream: let firmware leave cmd-8 consumption /
+        // finish its repaint before a config write lands.
+        self.settle_after_gif_stream();
+        let result = self.guard(|s| {
             s.link
                 .feature_write(s.report_id, pkt)
                 .map_err(|e| anyhow!("khub916 config feature write failed: {e:#}"))?;
@@ -896,7 +1000,11 @@ impl Khub916 {
             // spacing is ~30 ms/command, debounce 100 ms).
             std::thread::sleep(WRITE_SETTLE);
             Ok(())
-        })
+        });
+        if result.is_ok() {
+            self.last_config_write = Some(Instant::now());
+        }
+        result
     }
 
     /// Keyboard reset / restore-factory (cmd 17, vendor
@@ -1405,6 +1513,7 @@ impl Khub916 {
     /// Fire-and-forget feature-report write (no response is read — the JS
     /// screen paths never call `receiveFeatureReport`).
     fn screen_write(&mut self, pkt: &[u8; FEATURE_PAYLOAD_BYTES]) -> Result<()> {
+        self.ensure_writes_allowed()?;
         self.guard(|s| {
             s.link
                 .feature_write(s.report_id, pkt)
@@ -2536,5 +2645,93 @@ mod tests {
             raw: vec![0u8; 128],
         };
         assert!(bad.with_light_mode(1, 1, 1, 0).is_err());
+    }
+
+    fn unknown_info_response() -> Vec<u8> {
+        let mut r = INFO_HEADER.to_vec();
+        r.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x00, 0x04]);
+        r
+    }
+
+    fn valid_profile_blob() -> Vec<u8> {
+        let mut blob = vec![0u8; 128];
+        blob[56] = 0xFF;
+        blob[57] = 0xFF;
+        blob[126] = 0x5A;
+        blob[127] = 0xA5;
+        blob
+    }
+
+    #[test]
+    fn unknown_uuid_write_refused_zero_packets_reads_still_work() {
+        let link = MockLink::new(vec![Ok(unknown_info_response()), Ok(info_response())]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        kb.identity = Identity::Unchecked;
+        let err = kb.write_profile(&valid_profile_blob()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--allow-unknown-model"),
+            "{err:#}"
+        );
+        assert!(
+            shared.borrow().feature_writes.is_empty(),
+            "zero write packets"
+        );
+        assert!(!kb.is_poisoned(), "refusal must not poison session");
+        // Reads still work after refusal.
+        assert!(kb.device_info().is_ok());
+        // Reset + gif funnels gated too (identity now Known from the
+        // read above, so reset to Unknown to prove the funnel check).
+        kb.identity = Identity::Unknown;
+        assert!(kb.reset_keyboard(0).is_err());
+        assert!(kb.write_gif_frame(&[0u8; 378]).is_err());
+        assert!(shared.borrow().feature_writes.is_empty());
+    }
+
+    #[test]
+    fn unknown_uuid_override_allows_write() {
+        let blob = valid_profile_blob();
+        let mut resp = vec![0x84, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00];
+        resp.extend_from_slice(&blob);
+        let link = MockLink::new(vec![Ok(resp)]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        kb.identity = Identity::Unknown;
+        kb.set_allow_unknown_model(true);
+        assert!(kb.write_profile(&blob).unwrap().verified);
+        assert_eq!(shared.borrow().feature_writes.len(), 1);
+    }
+
+    #[test]
+    fn known_uuid_identity_read_once_and_cached() {
+        let blob = valid_profile_blob();
+        let mut resp = vec![0x84, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00];
+        resp.extend_from_slice(&blob);
+        let link = MockLink::new(vec![Ok(info_response()), Ok(resp.clone()), Ok(resp)]);
+        let shared = link.shared();
+        let mut kb = Khub916::new(Box::new(link), 6);
+        kb.identity = Identity::Unchecked;
+        assert!(kb.write_profile(&blob).unwrap().verified);
+        assert!(kb.write_profile(&blob).unwrap().verified);
+        let sent = shared.borrow().sent.len();
+        assert_eq!(sent, 3, "one cmd-130 + two verify reads, no re-probe");
+    }
+
+    #[test]
+    fn repaint_settle_remaining_pure() {
+        let now = Instant::now();
+        assert_eq!(repaint_settle_remaining(None, now), Duration::ZERO);
+        assert_eq!(
+            repaint_settle_remaining(Some(now), now),
+            CONFIG_REPAINT_SETTLE
+        );
+        assert_eq!(
+            repaint_settle_remaining(Some(now - CONFIG_REPAINT_SETTLE), now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            repaint_settle_remaining(Some(now - Duration::from_millis(100)), now),
+            Duration::from_millis(300)
+        );
     }
 }

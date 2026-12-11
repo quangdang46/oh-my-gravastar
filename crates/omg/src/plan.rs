@@ -515,7 +515,21 @@ fn build_argv(
     for_exec: bool,
     tmp_dir: &Path,
 ) -> Result<Vec<String>> {
+    build_argv_allow(step, device_sel, inject_yes, for_exec, tmp_dir, false)
+}
+
+fn build_argv_allow(
+    step: &PlanStep,
+    device_sel: Option<&str>,
+    inject_yes: bool,
+    for_exec: bool,
+    tmp_dir: &Path,
+    allow_unknown_model: bool,
+) -> Result<Vec<String>> {
     let mut argv: Vec<String> = vec!["omg".into(), "--json".into()];
+    if allow_unknown_model {
+        argv.push("--allow-unknown-model".into());
+    }
     if let Some(sel) = device_sel {
         argv.push("--device".into());
         argv.push(sel.to_string());
@@ -528,7 +542,14 @@ fn build_argv(
     for key in step.args.keys() {
         if matches!(
             key.as_str(),
-            "json" | "dry_run" | "dry-run" | "device" | "yes" | "help"
+            "json"
+                | "dry_run"
+                | "dry-run"
+                | "device"
+                | "yes"
+                | "help"
+                | "allow_unknown_model"
+                | "allow-unknown-model"
         ) {
             bail!(
                 "step '{}': reserved argument '{key}' is not allowed in plan step args                  (use the step/plan device field for device selection;                  json/dry-run/yes are controlled by plan apply)",
@@ -570,7 +591,10 @@ fn build_argv(
     for meta in &arg_meta {
         let id = meta["name"].as_str().unwrap_or("").to_string();
         // Globals are supplied by the harness, never by step args.
-        if matches!(id.as_str(), "json" | "dry_run" | "device" | "yes") {
+        if matches!(
+            id.as_str(),
+            "json" | "dry_run" | "device" | "yes" | "allow_unknown_model"
+        ) {
             continue;
         }
         let Some((canon, val)) = canonical_arg(meta, &args) else {
@@ -1914,7 +1938,14 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         // Execute through the real CLI path with --yes injected.
         let device_sel = step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
         let mut check = check;
-        let argv = match build_argv(step, device_sel.as_deref(), true, true, &tmp_dir) {
+        let argv = match build_argv_allow(
+            step,
+            device_sel.as_deref(),
+            true,
+            true,
+            &tmp_dir,
+            cli.allow_unknown_model,
+        ) {
             Ok(a) => {
                 check.argv = a.clone(); // journal records the argv actually run
                 a
@@ -2149,12 +2180,13 @@ fn plan_dry_run(cli: &Cli, plan: &PlanDoc, id: &str) -> Result<ExitCode> {
     for (step, check) in plan.steps.iter().zip(checks.iter()) {
         let check = check.clone();
         let device_sel = step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
-        let argv = build_argv(
+        let argv = build_argv_allow(
             step,
             device_sel.as_deref(),
             true,
             false,
             Path::new("/nonexistent"),
+            cli.allow_unknown_model,
         )
         .unwrap_or_else(|e| vec![format!("<argv error: {e:#}>")]);
         let target = resolve_step_device(
@@ -2233,7 +2265,19 @@ fn map_of(pairs: &[(&str, Value)]) -> Map<String, Value> {
 
 /// argv for a synthetic restore step (always with --yes; --json first).
 fn step_argv(step: &PlanStep) -> Vec<String> {
-    build_argv(step, None, true, true, Path::new("/tmp")).unwrap_or_default()
+    step_argv_allow(step, false)
+}
+
+fn step_argv_allow(step: &PlanStep, allow_unknown_model: bool) -> Vec<String> {
+    build_argv_allow(
+        step,
+        None,
+        true,
+        true,
+        Path::new("/tmp"),
+        allow_unknown_model,
+    )
+    .unwrap_or_default()
 }
 
 /// Pin every restore argv to the snapshot's device path so multi-device
@@ -2258,6 +2302,7 @@ fn restore_plan_for_device(
     journal: &Value,
     tmp_dir: &Path,
     for_exec: bool,
+    allow_unknown_model: bool,
 ) -> (RestoreOps, SkippedSections) {
     let mut restores = Vec::new();
     let mut skipped = Vec::new();
@@ -2376,17 +2421,20 @@ fn restore_plan_for_device(
                                 "khub916: restore keymap layer {} system {}",
                                 parts[1], parts[2]
                             ),
-                            step_argv(&PlanStep {
-                                index: 0,
-                                op: "kb916 set keymap".into(),
-                                path: vec!["kb916".into(), "set".into(), "keymap".into()],
-                                args: map_of(&[
-                                    ("file", json!(f.to_string_lossy())),
-                                    ("layer", json!(parts[1])),
-                                    ("system", json!(parts[2])),
-                                ]),
-                                device: None,
-                            }),
+                            step_argv_allow(
+                                &PlanStep {
+                                    index: 0,
+                                    op: "kb916 set keymap".into(),
+                                    path: vec!["kb916".into(), "set".into(), "keymap".into()],
+                                    args: map_of(&[
+                                        ("file", json!(f.to_string_lossy())),
+                                        ("layer", json!(parts[1])),
+                                        ("system", json!(parts[2])),
+                                    ]),
+                                    device: None,
+                                },
+                                allow_unknown_model,
+                            ),
                         ));
                     }
                 } else {
@@ -2394,25 +2442,26 @@ fn restore_plan_for_device(
                 }
             }
         } else if sec == "profile|sleep" {
-            if let Some(a) = khub_sleep_restore(reads) {
+            if let Some(a) = khub_sleep_restore(reads, allow_unknown_model) {
                 restores.push(("khub916: restore sleep timeout".into(), a));
             } else {
                 skipped.push((sec.clone(), "profile snapshot missing/unreadable".into()));
             }
         } else if sec == "profile|light" {
-            if let Some(a) = khub_light_mode_restore(reads) {
+            if let Some(a) = khub_light_mode_restore(reads, allow_unknown_model) {
                 restores.push(("khub916: restore light mode/speed/brightness".into(), a));
             } else {
                 skipped.push((sec.clone(), "profile snapshot missing/unreadable".into()));
             }
         } else if sec == "colors" && !touched_map.contains_key("light_apply") {
-            if let Some(a) = khub_colors_restore(reads, tmp_dir, for_exec) {
+            if let Some(a) = khub_colors_restore(reads, tmp_dir, for_exec, allow_unknown_model) {
                 restores.push(("khub916: restore custom per-key colours".into(), a));
             } else {
                 skipped.push((sec.clone(), "colour snapshot missing".into()));
             }
         } else if sec == "light_apply" {
-            if let Some(a) = khub_light_apply_restore(reads, tmp_dir, for_exec) {
+            if let Some(a) = khub_light_apply_restore(reads, tmp_dir, for_exec, allow_unknown_model)
+            {
                 restores.push(("khub916: restore lighting state (mode+colours)".into(), a));
             } else {
                 skipped.push((
@@ -2434,13 +2483,16 @@ fn restore_plan_for_device(
                     for i in indices.iter().rev() {
                         restores.push((
                             format!("khub916: delete appended macro {i}"),
-                            step_argv(&PlanStep {
-                                index: 0,
-                                op: "kb916 macro delete".into(),
-                                path: vec!["kb916".into(), "macro".into(), "delete".into()],
-                                args: map_of(&[("index", json!(i))]),
-                                device: None,
-                            }),
+                            step_argv_allow(
+                                &PlanStep {
+                                    index: 0,
+                                    op: "kb916 macro delete".into(),
+                                    path: vec!["kb916".into(), "macro".into(), "delete".into()],
+                                    args: map_of(&[("index", json!(i))]),
+                                    device: None,
+                                },
+                                allow_unknown_model,
+                            ),
                         ));
                     }
                 } else {
@@ -2452,19 +2504,22 @@ fn restore_plan_for_device(
                 let entry = reads[&format!("macro|{idx}")].clone();
                 restores.push((
                     format!("khub916: restore macro {idx}"),
-                    step_argv(&PlanStep {
-                        index: 0,
-                        op: "kb916 macro set".into(),
-                        path: vec!["kb916".into(), "macro".into(), "set".into()],
-                        args: map_of(&[
-                            ("index", json!(idx)),
-                            (
-                                "steps",
-                                json!(serde_json::to_string(&entry).unwrap_or_default()),
-                            ),
-                        ]),
-                        device: None,
-                    }),
+                    step_argv_allow(
+                        &PlanStep {
+                            index: 0,
+                            op: "kb916 macro set".into(),
+                            path: vec!["kb916".into(), "macro".into(), "set".into()],
+                            args: map_of(&[
+                                ("index", json!(idx)),
+                                (
+                                    "steps",
+                                    json!(serde_json::to_string(&entry).unwrap_or_default()),
+                                ),
+                            ]),
+                            device: None,
+                        },
+                        allow_unknown_model,
+                    ),
                 ));
             } else {
                 skipped.push((sec.clone(), "macro snapshot missing".into()));
@@ -2580,19 +2635,22 @@ fn khub_profile(reads: &Value) -> Option<omg_proto_khub916::Profile> {
     })
 }
 
-fn khub_sleep_restore(reads: &Value) -> Option<Vec<String>> {
+fn khub_sleep_restore(reads: &Value, allow_unknown_model: bool) -> Option<Vec<String>> {
     let p = khub_profile(reads)?;
     let secs = p.sleep_seconds()?;
-    Some(step_argv(&PlanStep {
-        index: 0,
-        op: "kb916 set sleep".into(),
-        path: vec!["kb916".into(), "set".into(), "sleep".into()],
-        args: map_of(&[("seconds", json!(secs))]),
-        device: None,
-    }))
+    Some(step_argv_allow(
+        &PlanStep {
+            index: 0,
+            op: "kb916 set sleep".into(),
+            path: vec!["kb916".into(), "set".into(), "sleep".into()],
+            args: map_of(&[("seconds", json!(secs))]),
+            device: None,
+        },
+        allow_unknown_model,
+    ))
 }
 
-fn khub_light_mode_restore(reads: &Value) -> Option<Vec<String>> {
+fn khub_light_mode_restore(reads: &Value, allow_unknown_model: bool) -> Option<Vec<String>> {
     let p = khub_profile(reads)?;
     let s = omg_proto_khub916::light::decode_light_state(&p)?;
     let mut args = map_of(&[
@@ -2604,13 +2662,16 @@ fn khub_light_mode_restore(reads: &Value) -> Option<Vec<String>> {
     if s.color_model == omg_proto_khub916::light::color_model::MONOCHROME {
         args.insert("light_type".into(), json!(1));
     }
-    Some(step_argv(&PlanStep {
-        index: 0,
-        op: "kb916 set light-mode".into(),
-        path: vec!["kb916".into(), "set".into(), "light-mode".into()],
-        args,
-        device: None,
-    }))
+    Some(step_argv_allow(
+        &PlanStep {
+            index: 0,
+            op: "kb916 set light-mode".into(),
+            path: vec!["kb916".into(), "set".into(), "light-mode".into()],
+            args,
+            device: None,
+        },
+        allow_unknown_model,
+    ))
 }
 
 /// Build the 126-entry `#rrggbb` table from a `light-colors get` doc.
@@ -2642,7 +2703,12 @@ fn write_restore_file(tmp_dir: &Path, name: &str, v: &Value, for_exec: bool) -> 
     Some(f.to_string_lossy().into_owned())
 }
 
-fn khub_colors_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Option<Vec<String>> {
+fn khub_colors_restore(
+    reads: &Value,
+    tmp_dir: &Path,
+    for_exec: bool,
+    allow_unknown_model: bool,
+) -> Option<Vec<String>> {
     let table = colors_table(reads)?;
     let file = write_restore_file(
         tmp_dir,
@@ -2650,16 +2716,24 @@ fn khub_colors_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Option<
         &json!({ "schema": 1, "keys": { "colors": table } }),
         for_exec,
     )?;
-    Some(step_argv(&PlanStep {
-        index: 0,
-        op: "kb916 light apply".into(),
-        path: vec!["kb916".into(), "light".into(), "apply".into()],
-        args: map_of(&[("file", json!(file))]),
-        device: None,
-    }))
+    Some(step_argv_allow(
+        &PlanStep {
+            index: 0,
+            op: "kb916 light apply".into(),
+            path: vec!["kb916".into(), "light".into(), "apply".into()],
+            args: map_of(&[("file", json!(file))]),
+            device: None,
+        },
+        allow_unknown_model,
+    ))
 }
 
-fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Option<Vec<String>> {
+fn khub_light_apply_restore(
+    reads: &Value,
+    tmp_dir: &Path,
+    for_exec: bool,
+    allow_unknown_model: bool,
+) -> Option<Vec<String>> {
     let light = &reads["light"];
     let state = &light["light"];
     // try_from, never `as`: a snapshot is user-editable, and a wrapped
@@ -2694,13 +2768,16 @@ fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Op
         cfg["keys"] = json!({ "colors": table });
     }
     let file = write_restore_file(tmp_dir, "restore-light.json", &cfg, for_exec)?;
-    Some(step_argv(&PlanStep {
-        index: 0,
-        op: "kb916 light apply".into(),
-        path: vec!["kb916".into(), "light".into(), "apply".into()],
-        args: map_of(&[("file", json!(file))]),
-        device: None,
-    }))
+    Some(step_argv_allow(
+        &PlanStep {
+            index: 0,
+            op: "kb916 light apply".into(),
+            path: vec!["kb916".into(), "light".into(), "apply".into()],
+            args: map_of(&[("file", json!(file))]),
+            device: None,
+        },
+        allow_unknown_model,
+    ))
 }
 
 fn journal_resolved_macro_indices(journal: &Value) -> Vec<u64> {
@@ -2744,6 +2821,7 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     &journal,
                     &plans_dir().join(format!("{id}.tmp")),
                     false,
+                    cli.allow_unknown_model,
                 );
                 for (desc, argv) in restores {
                     preview.push(json!({ "restore": desc, "argv": argv }));
@@ -2818,8 +2896,15 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         for (snap_key, _) in keys {
             let snap = &ds[&snap_key];
             let touched_obj = snaps["touched"].as_object().cloned().unwrap_or_default();
-            let (restores, skipped) =
-                restore_plan_for_device(&snap_key, snap, &touched_obj, &journal, &tmp_dir, true);
+            let (restores, skipped) = restore_plan_for_device(
+                &snap_key,
+                snap,
+                &touched_obj,
+                &journal,
+                &tmp_dir,
+                true,
+                cli.allow_unknown_model,
+            );
             for (sec, why) in &skipped {
                 results.push(json!({
                     "device": snap_key,
@@ -3226,6 +3311,7 @@ mod tests {
             &json!({"steps": []}),
             &tmp,
             true,
+            false,
         );
         assert!(skipped.is_empty(), "skipped: {skipped:?}");
         assert_eq!(restores.len(), 1);
@@ -3442,6 +3528,7 @@ mod tests {
             &journal,
             &tmp,
             true,
+            false,
         );
         assert!(skipped.is_empty(), "{skipped:?}");
         let joined: Vec<String> = restores.iter().map(|r| r.1.join(" ")).collect();
@@ -3474,6 +3561,7 @@ mod tests {
             &json!({"steps": []}),
             &tmp,
             true,
+            false,
         );
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(restores.len(), 1);
@@ -3541,11 +3629,11 @@ mod tests {
             json!({"light": {"light": {"mode": mode, "speed": 1,
                 "brightness": brightness, "color_model": color_model}}})
         };
-        assert!(khub_light_apply_restore(&reads(1, 20, 0), &tmp, true).is_some());
+        assert!(khub_light_apply_restore(&reads(1, 20, 0), &tmp, true, false).is_some());
         // 276 -> 20, 65537 -> 1, 257 -> 1 under `as` casts.
-        assert!(khub_light_apply_restore(&reads(1, 276, 0), &tmp, true).is_none());
-        assert!(khub_light_apply_restore(&reads(65537, 20, 0), &tmp, true).is_none());
-        assert!(khub_light_apply_restore(&reads(1, 20, 257), &tmp, true).is_none());
+        assert!(khub_light_apply_restore(&reads(1, 276, 0), &tmp, true, false).is_none());
+        assert!(khub_light_apply_restore(&reads(65537, 20, 0), &tmp, true, false).is_none());
+        assert!(khub_light_apply_restore(&reads(1, 20, 257), &tmp, true, false).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3565,6 +3653,7 @@ mod tests {
             &json!({}),
             &tmp,
             true,
+            false,
         );
         assert!(restores.is_empty());
         assert_eq!(skipped.len(), 1);
