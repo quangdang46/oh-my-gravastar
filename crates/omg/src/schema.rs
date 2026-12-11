@@ -222,6 +222,18 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
         "{device,event:effect_play_done,name,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
     ),
     (
+        &["kb916", "light", "script", "validate"],
+        "{valid,kind:frame|key,leds:126} — offline sandboxed Rhai compile+sample, no device",
+    ),
+    (
+        &["kb916", "light", "script", "render"],
+        "{kind:frame|key,leds:126,at,colors:[#rrggbb]} — offline grid geometry",
+    ),
+    (
+        &["kb916", "light", "script", "play"],
+        "{device,event:script_play_done,kind,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,hot_reloads,hot_reload_errors,last_hot_reload_error,restore,restored} — cmd-8 via snapshot/restore pump, hot reload, requires --yes; script runtime error stops stream and restores",
+    ),
+    (
         &["kb", "keys", "set"],
         "{device,…,verified} — read-back verified write report; requires --yes",
     ),
@@ -542,6 +554,10 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
         "{kind:omg.runtime.stop,status:stopping|stopped,pid,session,note}",
     ),
     (
+        &["runtime", "foreground"],
+        "without --yes: {kind:omg.runtime.foreground.plan,started:false,approval_required,platform,poll_ms,hold_ms,fps,default,profiles:[{name,exe,effect}]}; with --yes: {device,event:foreground_done,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,switches:[{profile,exe,at_s}],poll_errors,restore,restored} — exact exe match, debounced, Wayland unsupported exit 3, requires --yes to stream",
+    ),
+    (
         &["mouse", "set", "polling"],
         "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
     ),
@@ -702,6 +718,9 @@ const ARG_NOTES: &[ArgNote] = &[
     ArgNote { path: &["kb916", "screen", "plan"], arg: "frames", note: "frame count 1..=255 (vendor UI caps at 150)" },
     ArgNote { path: &["kb916", "adv", "get"], arg: "index", note: "0-based keymap slot index" },    ArgNote { path: &["kb916", "light", "effect", "render"], arg: "at", note: "seconds >= 0, finite; wraps when composition loops" },
     ArgNote { path: &["kb916", "light", "effect", "play"], arg: "fps", note: "1..=30; 30 is the verified cmd-8 ceiling, higher refused" },
+    ArgNote { path: &["kb916", "light", "script", "render"], arg: "at", note: "seconds >= 0, finite" },
+    ArgNote { path: &["kb916", "light", "script", "play"], arg: "fps", note: "1..=30; 30 is the verified cmd-8 ceiling, higher refused" },
+    ArgNote { path: &["runtime", "foreground"], arg: "config", note: "foreground profiles JSON (docs/foreground-profiles.md); composition/script refs resolve relative to the config file" },
 
 ];
 

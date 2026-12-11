@@ -63,6 +63,22 @@ pub enum RuntimeCommands {
     /// Ask the active session to stop. Always allowed — it is the safe
     /// direction; the session restores lighting before exiting.
     Stop,
+    /// Foreground-app lighting profiles (docs/foreground-profiles.md):
+    /// poll the frontmost app (Windows GetForegroundWindow, Linux X11
+    /// _NET_ACTIVE_WINDOW, macOS System Events; Wayland unsupported),
+    /// exact-exe match against the config, debounced switching between
+    /// effect compositions / Rhai scripts as cmd-8 frames. Without
+    /// `--yes` prints the validated plan and sends nothing.
+    Foreground {
+        /// Foreground profiles JSON config file.
+        #[arg(long, value_name = "FILE")]
+        config: String,
+        /// Stop after this many seconds (optional upper bound).
+        #[arg(long)]
+        duration: Option<f64>,
+        #[command(flatten)]
+        yes: Yes,
+    },
 }
 
 /// `omg runtime <sub>` dispatcher.
@@ -79,6 +95,11 @@ pub fn run(cli: &Cli, command: &RuntimeCommands) -> Result<ExitCode> {
             duration,
             yes,
         } => cmd_start(cli, file, *duration, yes),
+        RuntimeCommands::Foreground {
+            config,
+            duration,
+            yes,
+        } => crate::foreground::cmd(cli, config, *duration, yes),
     }
 }
 
@@ -88,6 +109,10 @@ pub fn run(cli: &Cli, command: &RuntimeCommands) -> Result<ExitCode> {
 enum Session {
     Music(MusicSession),
     PixelArt(PixelArtSession),
+    /// Foreground-profile session (`runtime foreground`); carries its
+    /// plan document for the status marker. Never built by
+    /// `parse_session` — that surface stays music/pixel-art.
+    Foreground(Value),
 }
 
 #[derive(Debug)]
@@ -110,6 +135,7 @@ impl Session {
         match self {
             Session::Music(_) => "music",
             Session::PixelArt(_) => "pixel-art",
+            Session::Foreground(_) => "foreground",
         }
     }
     /// Session-level duration cap (`duration_s`), before the CLI flag.
@@ -117,6 +143,7 @@ impl Session {
         match self {
             Session::Music(m) => m.args.duration,
             Session::PixelArt(p) => p.spec_duration,
+            Session::Foreground(_) => None,
         }
     }
     /// Short plan summary for the approval preview.
@@ -143,6 +170,7 @@ impl Session {
                 "fps": p.fps,
                 "duration_s": p.spec_duration,
             }),
+            Session::Foreground(plan) => plan.clone(),
         }
     }
 }
@@ -593,7 +621,7 @@ fn ensure_no_active_session() -> Result<()> {
 /// they still carry our token — a session can never clear another
 /// session's state. A pre-existing lock is reclaimed only when its
 /// recorded pid is dead AND its content is unchanged on re-read.
-struct RuntimeLock {
+pub(crate) struct RuntimeLock {
     token: String,
     dir: PathBuf,
 }
@@ -760,9 +788,26 @@ fn remove_stop_if_not_token(dir: &Path, token: &str) {
     }
 }
 
+/// Acquire the single-instance runtime lock for a foreground
+/// session; returns the guard plus the token-bound stop file the
+/// pump polls (so `omg runtime stop` works for foreground too).
+pub(crate) fn foreground_lock(plan: Value) -> Result<(RuntimeLock, PathBuf, String)> {
+    ensure_no_active_session()?;
+    let lock = RuntimeLock::acquire(&Session::Foreground(plan))?;
+    let stop_file = stop_path();
+    let stop_token = lock.token.clone();
+    Ok((lock, stop_file, stop_token))
+}
+
 fn write_last(session: &Session, outcome: &Result<(ExitCode, Value)>) {
+    write_last_outcome(session.kind(), outcome);
+}
+
+/// Record the last session outcome for `runtime status`
+/// (foreground sessions share this with music/pixel-art).
+pub(crate) fn write_last_outcome(kind: &str, outcome: &Result<(ExitCode, Value)>) {
     let ended = json!({
-        "kind": session.kind(),
+        "kind": kind,
         "ended_at": now_unix(),
     });
     let doc = match outcome {
@@ -856,6 +901,11 @@ fn cmd_start(cli: &Cli, file: &str, duration_flag: Option<f64>, yes: &Yes) -> Re
                 token: &stop_token,
             }),
         ),
+        // Foreground sessions enter via `runtime foreground`, never
+        // through a session document.
+        Session::Foreground(_) => Err(anyhow::anyhow!(
+            "foreground sessions start with `omg runtime foreground --config <file>`"
+        )),
     })) {
         Ok(o) => o,
         Err(payload) => Err(anyhow::anyhow!(
@@ -994,9 +1044,11 @@ fn schema_doc() -> Value {
             "commands": [
                 "omg runtime schema",
                 "omg runtime start <session.json|-> [--yes] [--duration N]",
+                "omg runtime foreground --config <profiles.json> [--yes] [--duration N]",
                 "omg runtime status",
                 "omg runtime stop",
             ],
+            "foreground": "per-app lighting profiles (docs/foreground-profiles.md): exact exe match, hold_ms debounce, default effect or black pause on no match; Windows/X11/macOS providers, Wayland unsupported (exit 3); same lock/stop/restore lifecycle as start sessions",
             "start_requires_yes": true,
             "start_without_yes": "prints the plan and sends nothing (approval semantics, spec §7.5)",
             "duration": "optional cap in seconds — session `duration_s` and `--duration N`, the shorter wins; absent = until stopped",

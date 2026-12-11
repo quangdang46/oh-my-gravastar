@@ -24,6 +24,7 @@ use serde_json::json;
 mod config;
 mod device;
 mod flash_limit;
+mod foreground;
 mod k1pro_layout;
 mod kb916_adv;
 mod kb916_doctor;
@@ -4953,6 +4954,19 @@ enum Kb916Light {
         #[command(subcommand)]
         command: Kb916LightEffect,
     },
+    /// Scriptable effects (docs/effect-scripts.md): a sandboxed Rhai
+    /// script defines `fn frame(t, leds)` or `fn key(t, i, x, y)`
+    /// returning 126 RGB colours. `validate`/`render` are offline;
+    /// `play` streams cmd-8 frames through the same snapshot/restore
+    /// pump as `light effect play`, hot-reloads the script file on
+    /// change, and requires `--yes`. The sandbox has no filesystem,
+    /// network, process, import/eval or print access and hard
+    /// operation limits; a runtime error stops the stream and
+    /// restores lighting.
+    Script {
+        #[command(subcommand)]
+        command: Kb916LightScript,
+    },
     /// LED pixel-art: render text (built-in 5x7 font) or scroll it
     /// across the physical key grid as cmd-8 frames — the same engine
     /// `omg runtime start` kind `pixel-art` drives. Requires `--yes`;
@@ -5031,6 +5045,48 @@ enum Kb916LightEffect {
         /// duration for non-looping compositions).
         #[arg(long)]
         duration: Option<f64>,
+        #[command(flatten)]
+        yes: Yes,
+    },
+}
+
+#[derive(Subcommand)]
+enum Kb916LightScript {
+    /// Compile + sample a Rhai effect script offline (sandbox limits
+    /// and output shape enforced). No device access.
+    Validate {
+        /// Rhai script file (`.rhai`), or `-` for stdin.
+        file: String,
+    },
+    /// Render one frame offline at `--at` seconds and print the 126
+    /// LED colours (hex). Uses fallback grid geometry. No device.
+    Render {
+        /// Rhai script file (`.rhai`), or `-` for stdin.
+        file: String,
+        /// Time in seconds (>= 0, finite).
+        #[arg(long, default_value_t = 0.0)]
+        at: f64,
+    },
+    /// Play a Rhai effect script on the keyboard via cmd-8 frames
+    /// (snapshot/restore pump; fps hard-capped at 30; global
+    /// --flash-limit/--reduced-motion and the unknown-model gate
+    /// apply). The script file is hot-reloaded when it changes: a
+    /// broken edit keeps the last good script and is reported, a
+    /// good edit swaps in atomically. A runtime error stops the
+    /// stream and restores lighting. Requires `--yes`.
+    /// Synthetic-tested only — not hardware-verified.
+    Play {
+        /// Rhai script file (`.rhai`); `-` reads stdin (no hot reload).
+        file: String,
+        /// Frames per second, 1-30 (default 10).
+        #[arg(long, default_value_t = 10.0)]
+        fps: f64,
+        /// Stop after this many seconds (default: until Ctrl-C).
+        #[arg(long)]
+        duration: Option<f64>,
+        /// Disable hot reload of the script file.
+        #[arg(long)]
+        no_hot_reload: bool,
         #[command(flatten)]
         yes: Yes,
     },

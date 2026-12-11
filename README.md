@@ -242,7 +242,20 @@ omg kb916 light gif anim.gif --yes
 omg kb916 light music --yes
 omg kb916 light effect validate examples/effect-composition.json --json  # offline
 omg kb916 light effect play examples/effect-composition.json --yes
+omg kb916 light script validate examples/effect-script.rhai --json  # offline, sandboxed Rhai
+omg kb916 light script play examples/effect-script.rhai --yes       # hot reload on edit
+omg runtime foreground --config examples/foreground-profiles.json          # plan only
+omg runtime foreground --config examples/foreground-profiles.json --yes    # per-app lighting
 ```
+
+Scriptable effects ([docs/effect-scripts.md](docs/effect-scripts.md)) run in a
+sandboxed Rhai engine — no filesystem/network/process/import/eval/print access,
+hard operation limits, exactly-126-RGB output validated fail-closed; a runtime
+error stops the stream and restores lighting. Foreground profiles
+([docs/foreground-profiles.md](docs/foreground-profiles.md)) match the frontmost
+app's executable exactly (Windows/X11/macOS; Wayland unsupported) with debounced
+switching between compositions/scripts. Both are synthetic-tested only, not
+live-verified on hardware.
 
 Compx mouse examples:
 
