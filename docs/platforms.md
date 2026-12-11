@@ -33,24 +33,26 @@ Backend: hidapi → IOHIDManager / IOHIDDevice.
 Backend: hidapi → hidraw (`/dev/hidrawN`).
 
 - **Permissions.** By default only root (or udev `uaccess`) can open hidraw
-  nodes. The recommended approach mirrors the OmaGravastar project's udev
-  rule (upstream: `../oh-my-gravastar-upstream/OmaGravastar/udev/70-gravastar-mouse.rules`):
+  nodes. Install the packaged rules, which cover every VID:PID
+  `classify()` accepts (`known_vid_pids()` in `crates/hid/src/devices.rs`;
+  a unit test keeps the file in sync):
 
   ```sh
-  sudo tee /etc/udev/rules.d/70-gravastar.rules <<'EOF'
-  # Let the logged-in seat user talk to GravaStar vendor interfaces.
-  # TAG+="uaccess" grants access to the active local user only — it does
-  # NOT open the device to other users (no MODE="0666").
-  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", ATTRS{idProduct}=="f54b", TAG+="uaccess"
-  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3554", ATTRS{idProduct}=="f576", TAG+="uaccess"
-  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="258a", ATTRS{idProduct}=="010c", TAG+="uaccess"
-  # …add further VID:PID pairs from crates/hid/src/devices.rs as needed
-  EOF
+  sudo cp packaging/70-gravastar.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules && sudo udevadm trigger
+  # then replug the device
   ```
 
-  Keep the rules scoped to the exact VID:PID pairs you use; do not use a
-  wildcard on `idVendor`/`idProduct`.
+  The filename must sort before systemd's `73-seat-late.rules`, which is
+  what turns the `uaccess` tag into an ACL for the active local user — a
+  `99-` rule adds the tag too late and the device stays root-only.
+  `TAG+="uaccess"` grants the active local seat user only; the file
+  deliberately has no `MODE=` and no wildcard VID:PID. Caveat: udev
+  cannot filter by HID usage page, so each rule grants **all** hidraw
+  interfaces of that VID:PID, including the standard keyboard
+  collection (keystroke-visibility trade-off — see the header comment
+  in the rules file). SparkPlayJoy is not covered: it is matched on
+  usage page/usage only and has no sourced VID:PID table yet.
 
 - hidraw exposes one node per HID *interface*, same as macOS — a keyboard
   with several collections appears as several nodes. `omg devices` lists
@@ -78,7 +80,7 @@ Backend: hidapi → HIDClass (`HidD_*`/`HidP_*` via SetupAPI).
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `omg devices` prints "no GravaStar devices detected", exit 2 | Device not connected / driver missing / filtered out by `classify` | Check `lsusb`/Device Manager; confirm the VID:PID is in `crates/hid/src/devices.rs` |
-| Device visible in OS but not in `omg devices` | Identity table gap or wrong usage page | Run `omg probe --device …` (stub), compare usage page with the tables; add the identity with a source comment |
+| Device visible in OS but not in `omg devices` | Identity table gap or wrong usage page | `omg probe` only probes already-classified devices, so compare the OS-reported VID:PID + usage page with the tables in `crates/hid/src/devices.rs`; add the identity with a source comment. An enumeration-only `omg diagnose` for unclassified variants is planned (docs/research/keylux-lessons.md) |
 | `error: selector '…' matches N devices` | Multi-interface device (macOS shares one path; Linux shares VID:PID) | Use a more specific selector (product substring, or exact hidraw path). Known gap on macOS — see above |
 | `no answer to …` / timeouts | Sleeping wireless link, or wrong interface | For 2.4 GHz mice, move the mouse to wake the link; `omg mouse` appends this hint automatically |
 | Writes report `verified: false` | Device rebooted (polling change) or read-back raced | Re-run the read command; `kb polling set` unverified is expected |

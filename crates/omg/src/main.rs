@@ -4279,9 +4279,10 @@ enum Kb916Light {
         /// Gradient/pulse second colour `#rrggbb` (default: complementary).
         #[arg(long)]
         to: Option<String>,
-        /// Frames per second (default 10; the vendor Hub paces khub916
-        /// reports ~200 ms apart ≈ 5 pkt/s — rates above ~10 are
-        /// unverified, see AGENTS.md incident log).
+        /// Frames per second, 1–30 (default 10; 30 is the verified
+        /// cmd-8 ceiling and higher rates are refused — the vendor Hub
+        /// paces khub916 reports ~200 ms apart ≈ 5 pkt/s, see AGENTS.md
+        /// incident log).
         #[arg(long, default_value_t = 10.0)]
         fps: f64,
         /// Stop after this many seconds (default: until Ctrl-C / EOF).
@@ -4350,8 +4351,9 @@ enum Kb916Light {
         /// blackLevel}); explicit flags override it. `-` = stdin.
         #[arg(long)]
         placement: Option<String>,
-        /// Frames per second (default 30 — the verified cmd-8 ceiling,
-        /// see AGENTS.md incident log).
+        /// Frames per second, 1–30 (default 30 — the verified cmd-8
+        /// ceiling; higher rates are refused, see AGENTS.md incident
+        /// log).
         #[arg(long, default_value_t = 30.0)]
         fps: f64,
         /// Stop after this many seconds (default: until Ctrl-C).
@@ -4372,9 +4374,10 @@ enum Kb916Light {
         /// Audio source: `system` (output loopback) or `mic`.
         #[arg(long, default_value = "system")]
         source: String,
-        /// Frames per second for LED updates (default 10; vendor report
-        /// cadence is ~5 pkt/s — higher rates are unverified, see
-        /// AGENTS.md incident log).
+        /// Frames per second for LED updates, 1–30 (default 10; 30 is
+        /// the verified cmd-8 ceiling and higher rates are refused —
+        /// vendor report cadence is ~5 pkt/s, see AGENTS.md incident
+        /// log).
         #[arg(long, default_value_t = 10.0)]
         fps: f64,
         /// Input sensitivity multiplier (default 1.6).

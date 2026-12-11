@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{kb916_session, print_json, Cli, Yes};
+use crate::{kb916_light, kb916_session, print_json, Cli, Yes};
 
 /// FFT window ≈ 46 ms at any rate (nearest power of two, clamped to
 /// [512, 8192] — Analyzer requires a power of two ≥ 256).
@@ -492,9 +492,7 @@ pub(crate) fn run_music(
         "mic" => SourceKind::Mic,
         other => bail!("unknown source '{other}' (want system|mic)"),
     };
-    if !(1.0..=240.0).contains(&fps) || !fps.is_finite() {
-        bail!("fps must be in 1.0..=240.0, got {fps}");
-    }
+    kb916_light::validate_cmd8_fps(fps)?;
     // Same hardware caution as `light stream`: the vendor paces khub916
     // reports ~200 ms apart; sustained rates far above that are unverified
     // and correlated with a firmware wedge (AGENTS.md incident log).

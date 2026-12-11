@@ -767,19 +767,9 @@ fn parse_sampling(s: &str) -> Result<Sampling> {
 /// `omg kb916 light gif <file>` — decode + stream with snapshot/restore.
 pub fn cmd(cli: &Cli, args: GifArgs<'_>) -> Result<std::process::ExitCode> {
     // ── Validate everything before touching the device ────────────────
-    if !(1.0..=240.0).contains(&args.fps) || !args.fps.is_finite() {
-        bail!("--fps must be in 1.0..=240.0, got {}", args.fps);
-    }
-    // 30 fps is the verified cmd-8 ceiling (AGENTS.md incident log);
-    // warn only above it (unlike `light stream`'s conservative >10).
-    if args.fps > 30.0 {
-        eprintln!(
-            "warning: --fps {} is above the verified 30 fps cmd-8 ceiling; \
-             sustained streaming at this rate may wedge the keyboard \
-             (AGENTS.md incident log)",
-            args.fps
-        );
-    }
+    // 30 fps is the verified cmd-8 ceiling (AGENTS.md incident log) —
+    // hard cap, not a warning.
+    kb916_light::validate_cmd8_fps(args.fps)?;
     if args.duration.is_some_and(|d| d <= 0.0) {
         bail!("--duration must be positive seconds");
     }

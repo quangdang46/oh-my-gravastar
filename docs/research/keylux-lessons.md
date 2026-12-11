@@ -1,0 +1,160 @@
+# Keylux lessons — what oh-my-gravastar ported, and what is staged next
+
+Research note, 2026-12. Reference: [SibteProf/keylux](https://github.com/SibteProf/keylux)
+(MIT OR Apache-2.0), an open-source per-key RGB controller for the AULA F75
+plus an OpenRGB backend. Ideas and hardware-failure evidence were ported;
+no UI or code was copied wholesale. Verification levels follow AGENTS.md:
+items below are code-verified / synthetic-tested unless marked
+live-verified, and nothing in this note claims new hardware verification.
+
+## Why keylux evidence applies here: same protocol family
+
+These are not merely similar keyboards — the same Sinowealth/Compx
+protocol family sits under both projects, with board-specific layouts:
+
+- **Wired:** both use VID:PID `258a:010c`, report ID `0x06`, 520-byte
+  feature reports (gravastar `crates/hid/src/devices.rs`,
+  `docs/protocol-khub916.md`; keylux `crates/aula-protocol/src/f75/protocol.rs`).
+  Note this also means an AULA F75 and a GravaStar K1 Pro are
+  indistinguishable by VID:PID alone — see the unknown-UUID gate below.
+- **Commands align as write/read pairs:** profile/config `4/132`,
+  custom/static light `6/134`, stream `8`, keymap `3/131`
+  (gravastar `docs/protocol-khub916.md` §6; keylux `docs/PROTOCOL.md`).
+- **126 slots × 3 = 378 bytes; cmd 6 planar, cmd 8 interleaved.**
+  Gravastar live-verified interleaved cmd 8 on the K1 Pro; keylux
+  independently proves the same split on the F75.
+- **Wireless:** both use the `3554:fa09` receiver, 14-byte chunks,
+  additive checksum, cmd 4 config and cmd 9 light-data
+  (gravastar `crates/proto-khub916/src/wireless.rs`; keylux
+  `docs/PROTOCOL.md`). Keylux additionally decoded a `0x88`
+  group-lighting command that gravastar wireless does not have — see
+  the do-not-copy list before touching it.
+
+Shared transport does **not** imply shared matrix, mode semantics or
+byte values. Every number below that comes from keylux is a hypothesis
+for K1 hardware until live-verified here.
+
+## Implemented in this batch (synthetic-tested, no hardware)
+
+1. **Profile blob fail-closed validation.** Keylux found busy firmware
+   returns truncated, mostly-zero config buffers; accepting one as a
+   read-modify-write base and writing it back zeroes the config
+   (keylux `docs/PROTOCOL.md`, `crates/aula-protocol/src/f75/`).
+   Gravastar's profile RMW accepted any length/content, violating
+   AGENTS.md Safety §6. Now `validate_profile_blob`
+   (`crates/proto-khub916/src/lib.rs`) requires exactly 128 bytes
+   ending `5A A5` (live K1 Pro reply + `docs/protocol-khub916.md`)
+   before any packet in `with_sleep_seconds`, `with_light_mode`, and
+   both wired and wireless `write_profile`. The read path still
+   returns the raw blob for diagnostics/unknown models.
+2. **Cmd-8 FPS hard cap at 30.** Stream/gif/music previously allowed
+   `--fps` up to 240 with a warning, despite AGENTS.md calling 30 fps
+   the verified ceiling and documenting a cmd-8 wedge. Keylux measured
+   vendor streaming at ~21 fps and dropped/doubled keypresses at
+   25 fps on sibling hardware. Rates above 30 are now refused
+   (`validate_cmd8_fps`, `crates/omg/src/kb916_light.rs`); warnings
+   above 10 fps remain. Lowering below 30 needs typing-integrity
+   testing on K1 hardware.
+3. **Linux udev packaging.** `packaging/70-gravastar.rules` covers all
+   73 VID:PID pairs `classify()` accepts (`known_vid_pids()` in
+   `crates/hid/src/devices.rs`, anti-drift unit test), hidraw-only,
+   `TAG+="uaccess"` only, no `MODE=`. The `70-` prefix matters: the
+   rule must sort before systemd's `73-seat-late.rules` or the
+   `uaccess` tag is applied too late and the device stays root-only
+   (keylux commit "Rename udev rule to 70-aula.rules so uaccess takes
+   effect"). The file header documents the keystroke-visibility
+   caveat (udev cannot filter by usage page). SparkPlayJoy is
+   excluded — no sourced VID:PID table exists.
+
+## Staged follow-ups (not in this batch)
+
+Ordered roughly by safety value; each needs its own issue/PR and,
+where marked, hardware verification.
+
+- **`omg diagnose` enumeration-only export** for unsupported variants:
+  list *all* HID collections (not just classified ones), redact
+  paths/serials, annotate classify/near-miss reasons, `--json` /
+  `--output`, exit 2 no match / 3 unsupported, report written even on
+  failure. Keylux `diagnose` + `compatibility.rs` is the model,
+  including refusing known-unsupported variants before opening
+  hardware. Skipped in this batch to keep it reviewable.
+- **Unknown-UUID write gate.** `258a:010c` can be an AULA F75, not a
+  GravaStar. Before any wired write, require a known catalog UUID or
+  an explicit unknown-model override distinct from `--yes`. Needs the
+  full vendor catalog (or careful scoping) so sibling GravaStar
+  models are not locked out. Mock-testable: unknown UUID ⇒ zero
+  write packets.
+- **Wireless hardening (still CLI-disabled):** chunk pacing
+  (keylux measured 13 ms start-to-start, ~64 chunks/s ceiling on the
+  same receiver family; gravastar sends back-to-back and retries
+  whole-table writes up to 5×), no automatic whole-write retry after
+  ambiguous verify, input checksum/total/index validation in
+  reassembly, require the `0xFF02` output collection (keylux found a
+  `0xFF04` trap collection returning a constant status block), and
+  explicit report-ID stripping on native hidapi. Exact numbers and
+  collection/report IDs need live K1 dongle verification.
+- **Unchanged-frame suppression** in cmd-8 streaming with a bounded
+  keepalive (keylux skips identical frames, 2 s keepalive); gravastar
+  resends static frames forever.
+- **Config-write repaint settle.** Keylux found a config write
+  triggers an asynchronous firmware repaint hundreds of ms later that
+  overwrites frames sent meanwhile (400 ms wired wait). Gravastar
+  waits 150 ms before read-back. Read-back proves stored bytes, not
+  rendered state (Safety §8); the correct K1 delay needs live
+  observation.
+- **Effect architecture:** unified effect + `ParamSpec` registry
+  (effects self-declare typed parameters; CLI/web/agent generate
+  controls from the declaration), layered composition + keyframe
+  animation as fail-closed JSON (blend modes, opacity, per-layer key
+  mask, easing), and per-device channel-gain colour calibration at
+  the output stage (name it `color-balance`, not "calibration" —
+  that word already means HE sensor calibration here). Gravastar's
+  music/GIF engines are already strong; the gap is extensibility and
+  user-authored animation, not effects per se.
+- **Rhai scriptable effects** with hot reload, sandbox budgets, and
+  runtime errors surfaced while keeping the last good frame — only
+  on top of the registry above, with stricter output validation than
+  keylux (exact slot count, finite, in range; never silent-default).
+- **Foreground-app profiles** beyond macOS HE profile index: Windows
+  exe / Linux X11 `WM_CLASS` exact match, lighting presets by
+  identity, default fallback, hold/debounce. Wayland: report
+  unsupported explicitly.
+- **Distribution:** tag-triggered release workflow (Linux/Windows/
+  macOS archives + checksums + packaged-binary smoke tests + draft
+  release), Windows per-user installer, Nix flake + NixOS module
+  (udev rules via `services.udev.packages`). Signing/notarization is
+  a maintainer decision.
+- **State persistence:** one paths module (XDG/APPDATA/Library +
+  env overrides), atomic write-temp-fsync-rename for
+  snapshots/journals/backups (a crash mid-write must not corrupt the
+  rollback record), legacy-root migration, corrupt-state quarantine
+  instead of silent defaults.
+- **Runtime/watch lifecycle:** atomic lockfile + session nonce in a
+  per-user state dir (not shared temp), SIGINT **and** SIGTERM
+  restore (verify the `ctrlc` `termination` feature), watch
+  reconnect/backoff; autostart units (systemd user / XDG / launchd /
+  Windows Run) only once a resident service command is defined.
+  Tray only if a resident GUI mode is productised.
+- **Photosensitivity/flash limiter** for LED output (neither repo has
+  one): cap board-wide luminance-flash rate, `--reduced-motion` /
+  `--flash-limit`, honour `prefers-reduced-motion` in web preview
+  beyond CSS transitions. Pure logic, synthetic-frame tests.
+
+## Do not copy
+
+- **F75 LED indices/layout, mode bytes, `PER_KEY_CONFIG`, solid cmd
+  `0x0a`, staging-address behaviour, OpenRGB catalog data.** Shared
+  transport ≠ shared matrix or mode semantics.
+- **Wireless `0x88` group lighting** until K1 firmware acceptance is
+  live-verified; gravastar's vendor path uses cmd 2 / cmd 9.
+- **Forcing wireless config from the wired blob.** Keylux did the
+  equivalent and stopped the keyboard typing; recovery required a
+  firmware reflash. Wired/wireless blocks differ in link-state bytes.
+- **Silent-default parsing** (bad hex → black, missing channel → 0,
+  short output → truncate, corrupt settings → defaults). Gravastar
+  is fail-closed (Safety §6/§7): reject, or keep the last good frame
+  and surface the error.
+- **Identifying hardware by trying writes**, and treating read-back
+  equality as rendered-state or typing-safety proof. Keylux's worst
+  failures were visible only by looking at the board and typing
+  during/after streaming.

@@ -7,5 +7,5 @@
 pub mod devices;
 mod link;
 
-pub use devices::{classify, find_devices, DeviceInfo, DeviceKind};
+pub use devices::{classify, find_devices, known_vid_pids, DeviceInfo, DeviceKind};
 pub use link::{transfer, transfer_exact, HidLink, Link, NoAnswer};

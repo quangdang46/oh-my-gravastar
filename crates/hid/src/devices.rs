@@ -143,6 +143,36 @@ pub fn classify(vid: u16, pid: u16, usage_page: u16, usage: u16) -> Option<Devic
     None
 }
 
+/// Every VID:PID pair [`classify`] can accept, sorted and deduplicated.
+///
+/// This is the source of truth for `packaging/70-gravastar.rules`; a unit
+/// test asserts the shipped udev rules match this list exactly
+/// (anti-drift). Notes:
+///
+/// - HE keyboards are the full `HE_VIDS × HE_PIDS` cross-product that
+///   `classify` accepts — not every combination is necessarily a real
+///   product, but the rules must not silently lag the classifier.
+/// - SparkPlayJoy is excluded: it is matched on usage page/usage only
+///   and has no sourced VID:PID table, so no udev rule can cover it yet.
+///   Do not invent a pair from test fixtures.
+pub fn known_vid_pids() -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for vid in HE_VIDS {
+        for pid in HE_PIDS {
+            out.push((vid, pid));
+        }
+    }
+    for pid in MOUSE_PIDS {
+        out.push((MOUSE_VID, pid));
+    }
+    out.extend_from_slice(KHUB916_WIRED);
+    out.extend_from_slice(KHUB916_SCREEN);
+    out.extend_from_slice(KHUB916_WIRELESS);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// A detected GravaStar HID interface.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceInfo {
@@ -253,5 +283,53 @@ mod tests {
             Some(DeviceKind::SparkPlayJoy)
         );
         assert_eq!(classify(0x1ca5, 0x2201, 0xffa0, 2), None);
+    }
+    #[test]
+    fn known_vid_pids_covers_classify_tables() {
+        let known = known_vid_pids();
+        // 46 HE cross-product + 6 mouse + 15 khub916 wired + 1 screen
+        // + 5 wireless, no overlaps.
+        assert_eq!(known.len(), 73);
+        assert!(known.contains(&(0x258a, 0x010c))); // K1 Pro wired
+        assert!(known.contains(&(0x3554, 0xfa09))); // khub916 dongle
+        let mut sorted = known.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(known, sorted);
+    }
+
+    #[test]
+    fn packaged_udev_rules_match_known_vid_pids() {
+        // Anti-drift: packaging/70-gravastar.rules must grant exactly
+        // the identities classify() accepts — no more, no fewer.
+        let rules = include_str!("../../../packaging/70-gravastar.rules");
+        let mut from_rules: Vec<(u16, u16)> = Vec::new();
+        for line in rules.lines() {
+            let line = line.trim();
+            if !line.starts_with("SUBSYSTEM==") {
+                continue;
+            }
+            assert!(
+                line.starts_with("SUBSYSTEM==\"hidraw\""),
+                "udev rules must be hidraw-only: {line}"
+            );
+            assert!(
+                line.contains("TAG+=\"uaccess\""),
+                "udev rule must use uaccess: {line}"
+            );
+            assert!(
+                !line.contains("MODE"),
+                "udev rule must not widen permissions with MODE: {line}"
+            );
+            let field = |name: &str| -> u16 {
+                let pat = format!("ATTRS{{{name}}}==\"");
+                let start = line.find(&pat).expect("rule field") + pat.len();
+                u16::from_str_radix(&line[start..start + 4], 16).expect("hex id")
+            };
+            from_rules.push((field("idVendor"), field("idProduct")));
+        }
+        from_rules.sort_unstable();
+        from_rules.dedup();
+        assert_eq!(from_rules, known_vid_pids());
     }
 }

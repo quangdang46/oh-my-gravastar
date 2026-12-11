@@ -38,8 +38,9 @@ use omg_hid::Link;
 use serde::Serialize;
 
 use crate::{
-    catalog_lookup, decode_key_value, screen_size_dims, DeviceInfo, KeyValue, LightColor,
-    PowerInfo, Profile, Uuid, WriteOutcome, CUSTOM_LIGHT_ENTRIES, KEYMAP_ENTRIES,
+    catalog_lookup, decode_key_value, screen_size_dims, validate_profile_blob, DeviceInfo,
+    KeyValue, LightColor, PowerInfo, Profile, Uuid, WriteOutcome, CUSTOM_LIGHT_ENTRIES,
+    KEYMAP_ENTRIES,
 };
 
 // ── Wire constants (docs/protocol-khub916.md §3/§7) ─────────────────────
@@ -759,17 +760,13 @@ impl Khub916Wireless {
         })
     }
 
-    /// Write the profile/config blob (cmd 4): the ~128 B blob as returned by
+    /// Write the profile/config blob (cmd 4): the 128 B blob as returned by
     /// [`Self::profile`], chunked over its exact length; last marker `2`.
+    /// Validated fail-closed ([`validate_profile_blob`]) before any chunk
+    /// is sent — a truncated/zeroed read must never be written back.
     /// Verify: cmd 68 read-back equal.
     pub fn write_profile(&mut self, profile: &[u8]) -> Result<WriteOutcome> {
-        if profile.is_empty() || profile.len() > KEYMAP_ENTRIES * 4 {
-            bail!(
-                "916_wireLess profile write needs 1..={} bytes, got {}",
-                KEYMAP_ENTRIES * 4,
-                profile.len()
-            );
-        }
+        validate_profile_blob(profile)?;
         self.with_retries(|s| {
             s.write_chunked(WL_CMD_PROFILE_WRITE, profile, 2, |_| {})?;
             let back = s.profile()?;
@@ -1148,29 +1145,31 @@ mod tests {
 
     #[test]
     fn profile_write_verify_roundtrip_and_chunk_layout() {
-        // 16-byte profile → 2 chunks: idx0 14B marker 14, idx1 2B marker 2.
-        // Read-back is a single exact-length report carrying the 16 bytes.
-        let profile = [0x55u8; 16];
+        // Valid 128-byte profile (5A A5 marker) → 10 chunks (9×14 + 2).
+        // Read-back is a single exact-length report carrying the 128 bytes.
+        let mut profile = [0x55u8; 128];
+        profile[126] = 0x5A;
+        profile[127] = 0xA5;
         let (link, state) = MockLink::new(vec![report_exact(1, 0, &profile)]);
         let mut kb = Khub916Wireless::new(Box::new(link), 7);
         let out = kb.write_profile(&profile).unwrap();
         assert!(out.verified);
         assert_eq!(out.command, WL_CMD_PROFILE_WRITE);
         let st = state.lock().unwrap();
-        // 2 write packets then 1 query packet.
-        assert_eq!(st.sent.len(), 3);
+        // 10 write packets then 1 query packet.
+        assert_eq!(st.sent.len(), 11);
         let c0 = &st.sent[0].1;
-        let c1 = &st.sent[1].1;
+        let c1 = &st.sent[9].1;
         assert_eq!(c0[0], WL_CMD_PROFILE_WRITE);
-        assert_eq!(&c0[1..4], &[2, 0, 14]); // total, idx, marker=14
+        assert_eq!(&c0[1..4], &[10, 0, 14]); // total, idx, marker=14
         assert_eq!(&c0[4..18], &profile[..14]);
         assert_eq!(c0[18], checksum(7, &c0[..18]));
         assert_eq!(c1[0], WL_CMD_PROFILE_WRITE);
-        assert_eq!(&c1[1..4], &[2, 1, 2]); // last marker = 2
-        assert_eq!(&c1[4..6], &profile[14..]);
+        assert_eq!(&c1[1..4], &[10, 9, 2]); // last marker = 2
+        assert_eq!(&c1[4..6], &profile[126..]);
         assert_eq!(c1[18], checksum(7, &c1[..18]));
         // Verify query went out after the writes: cmd 68 header, no checksum.
-        let q = &st.sent[2].1;
+        let q = &st.sent[10].1;
         assert_eq!(&q[..7], &[68, 0, 0, 0, 0, 0, 0]);
         assert!(q[7..].iter().all(|&b| b == 0));
     }
@@ -1269,10 +1268,20 @@ mod tests {
 
     #[test]
     fn write_rejections() {
-        let (link, _state) = MockLink::new(vec![]);
+        let (link, state) = MockLink::new(vec![]);
         let mut kb = Khub916Wireless::new(Box::new(link), 4);
         assert!(kb.write_profile(&[]).is_err());
         assert!(kb.write_profile(&[0u8; 513]).is_err());
+        // Zeroed 128-byte blob (busy-firmware read) and wrong magic are
+        // rejected before any chunk is sent.
+        assert!(kb.write_profile(&[0u8; 128]).is_err());
+        let mut wrong_magic = [0x55u8; 128];
+        wrong_magic[126] = 0x5A;
+        assert!(kb.write_profile(&wrong_magic).is_err());
+        assert!(
+            state.lock().unwrap().sent.is_empty(),
+            "no packet may be sent for a corrupt profile blob"
+        );
         assert!(kb.write_macro_region(&[]).is_err());
         assert!(kb.write_keymap(0, 0, &[]).is_err());
         assert!(kb
