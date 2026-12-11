@@ -174,8 +174,8 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | `omg kb` | Read and configure Mercury HE keyboards |
 | `omg kb916` | Read and configure supported wired K1/K98 devices |
 | `omg mouse` | Read and configure supported Compx mice |
-| `omg profile` | Export or import supported settings as schema-v1 JSON |
-| `omg config` | Get, validate, diff, verify, plan, and apply desired-state JSON |
+| `omg profile` | Backup/restore snapshot export/import as schema-v1 JSON (not the config language) |
+| `omg config` | Primary config surface: get, validate, diff, verify, plan, and apply desired-state JSON |
 | `omg plan` | Create, validate, apply, and roll back multi-step plans |
 | `omg cli-schema` | Print the JSON schema for a command's arguments and output |
 | `omg device` | Inspect device catalogs, capabilities, and connection status |
@@ -200,6 +200,12 @@ omg probe --device "Gaming Keyboard" --json
 ```
 
 ### Desired-state configuration
+
+`omg config` is the primary configuration surface (decision recorded in
+[docs/README.md](docs/README.md)): declarative desired state with offline
+validation, diff/verify, and plan-hash-approved apply. `omg profile`
+below is the backup/restore snapshot surface, not a second config
+language.
 
 The `config` workflow uses [the shared device-config schema](docs/device-config-schema.md) and `schemas/device-config.schema.json`. It keeps validation separate from hardware access:
 
@@ -269,7 +275,10 @@ omg mouse set polling 1000 --yes --json
 
 Use each command's `--help` for complete arguments. Image and music lighting streams are long-lived writes. They require `--yes`, restore the previous lighting state on normal exit or Ctrl-C, and must not be force-killed. See the incident guidance in [AGENTS.md](AGENTS.md) before using these paths.
 
-### Profiles
+### Profiles (backup / restore snapshots)
+
+Profiles capture raw readable state for backup and section-wise restore;
+for editing settings declaratively use `omg config` above.
 
 ```sh
 omg profile export backup.json

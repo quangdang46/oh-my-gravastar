@@ -36,6 +36,28 @@ after editing docs — CI runs it too.
 | Testing / CI | [testing.md](testing.md) + `.github/workflows/ci.yml` | The workflow file wins for what CI actually runs |
 | CLI flag inventory | `omg cli-schema` (generated) | [archive/cli-flag-inventory.md](archive/cli-flag-inventory.md) is a 2026-11-26 snapshot |
 
+## Decisions: config vs profile vs plan; TUI (issue #28)
+
+- **Desired-state config (`omg config`) is the primary configuration
+  surface.** New configuration features land there first: a declarative
+  document, offline validation, diff/verify against live state, and a
+  plan-hash-approved apply with rollback snapshot. When docs or help
+  say "configure the device", they mean `omg config`.
+- **Profile (`omg profile export|import`) is the backup/restore
+  snapshot surface**, not a second config language. It captures raw
+  readable state (including `--full` blobs config cannot express) and
+  restores it section-wise. It is not deprecated and keeps working, but
+  it does not grow desired-state semantics (no patch/merge/diff
+  language); overlapping settings should be edited via `omg config`
+  and merely backed up via `omg profile`.
+- **`omg plan`** is a third, distinct surface: multi-step command plans
+  with journal/rollback ([plan-json.md](plan-json.md)). It orchestrates
+  CLI commands; it is neither desired-state nor a snapshot.
+- **TUI (`omg-tui`) is frozen** (decided in batch 15): it builds and is
+  covered by workspace checks, but new features land in CLI/PWA first
+  and parity is not maintained. See [../CONTRIBUTING.md](../CONTRIBUTING.md)
+  and README Limitations.
+
 ## Verification levels (use exactly these words)
 
 - **live-verified** — exercised on real hardware; name model, connection
@@ -65,9 +87,13 @@ behavior live-verified until a hardware session on that family happens
   [archive/ADR-full-desired-state-config.md](archive/ADR-full-desired-state-config.md),
   [archive/rust-cli-config-migration-spec.md](archive/rust-cli-config-migration-spec.md),
   [archive/next-features.md](archive/next-features.md).
+  Superseded vendor bundles live in
+  [archive/vendor/](archive/vendor/README.md) (he-webapp v1 + its
+  2025-11 Wayback snapshot; provenance only, issue #25).
 - `docs/research/` is evidence, not spec: vendor-bundle mirrors
-  (`research/khub-webapp/`, `research/he-webapp/`) are read-only
-  provenance — never edit, move or delete them. Research notes
+  (`research/khub-webapp/`, `research/he-webapp/v2/`) are read-only
+  provenance — never edit or delete them; superseded bundles are moved
+  to `archive/vendor/` with a provenance note instead of deleted. Research notes
   ([research/keylux-lessons.md](research/keylux-lessons.md),
   [research/khub916-notes.md](research/khub916-notes.md),
   [research/aula-hub-teardown.md](research/aula-hub-teardown.md),
