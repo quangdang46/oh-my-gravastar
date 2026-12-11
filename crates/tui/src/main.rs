@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Stdout};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -62,17 +63,48 @@ KEYS (inside the TUI):
     q           quit
 ";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Run,
+    Demo,
+    Help,
+}
+
+/// Strict argv: exactly `[--demo]`, `[--help|-h]`, or nothing. Unknown
+/// flags, positionals, duplicates and combos are all rejected (never
+/// silently ignored / masked by --help).
+fn parse_args(args: &[String]) -> Result<Mode, String> {
+    match args {
+        [] => Ok(Mode::Run),
+        [a] if a == "--demo" => Ok(Mode::Demo),
+        [a] if a == "--help" || a == "-h" => Ok(Mode::Help),
+        [a, ..] => Err(format!("unknown argument: {a}")),
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("omg-tui: unknown argument (non-UTF8); try --help");
+                return ExitCode::from(2);
+            }
+        }
     }
-    let demo = args.iter().any(|a| a == "--demo");
-    if args.iter().any(|a| a.starts_with('-') && a != "--demo") {
-        eprintln!("unknown argument; try --help");
-        return ExitCode::from(2);
-    }
+    let demo = match parse_args(&args) {
+        Ok(Mode::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Mode::Demo) => true,
+        Ok(Mode::Run) => false,
+        Err(e) => {
+            eprintln!("omg-tui: {e}; try --help");
+            return ExitCode::from(2);
+        }
+    };
 
     let devices = if demo {
         demo_devices()
@@ -282,8 +314,64 @@ impl Screen {
 
 /// A pending write awaiting the in-TUI y/n confirm (docs/plan.md §2).
 enum Pending {
-    /// HE actuation point edit: full read-modify-write `KeyPerf` packet.
-    HePerf { row: u8, col: u8, perf: he::KeyPerf },
+    /// HE actuation point edit *intent* only — never the full record.
+    /// The write path re-reads the record and applies just this field
+    /// to the fresh values, so a concurrent external change to any
+    /// other field is not clobbered by a stale snapshot (§Safety 8).
+    HePerf {
+        row: u8,
+        col: u8,
+        rt: bool,
+        expected_old: f32,
+        new: f32,
+    },
+}
+
+/// Every distance field must be finite before it can be staged or
+/// written: NaN would encode as 0 µm and inf as 65535 µm in proto-he's
+/// `um()` — a silent destructive write. Returns the offending field.
+fn validate_perf(p: &he::KeyPerf) -> Result<(), &'static str> {
+    for (name, v) in [
+        ("normal_press", p.normal_press),
+        ("normal_release", p.normal_release),
+        ("rt_first_touch", p.rt_first_touch),
+        ("rt_press", p.rt_press),
+        ("rt_release", p.rt_release),
+        ("press_deadzone", p.press_deadzone),
+        ("release_deadzone", p.release_deadzone),
+    ] {
+        if !v.is_finite() {
+            return Err(name);
+        }
+    }
+    Ok(())
+}
+
+/// Merge a staged intent onto a *freshly read* record. Aborts (Err with
+/// the current primary value) when the primary field moved since the
+/// confirm was staged; otherwise returns the fresh record with only the
+/// primary field replaced.
+fn merge_staged(
+    fresh: he::KeyPerf,
+    rt: bool,
+    expected_old: f32,
+    new: f32,
+) -> Result<he::KeyPerf, f32> {
+    let current = if rt {
+        fresh.rt_first_touch
+    } else {
+        fresh.normal_press
+    };
+    if !current.is_finite() || (current - expected_old).abs() > 0.0005 {
+        return Err(current);
+    }
+    let mut p = fresh;
+    if rt {
+        p.rt_first_touch = new;
+    } else {
+        p.normal_press = new;
+    }
+    Ok(p)
 }
 
 struct Confirm {
@@ -434,22 +522,69 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        if self.demo {
+            self.status = "demo mode — synthetic devices, not refreshed".into();
+            return;
+        }
+        // Re-enumerate first, on every screen: loaders resolve devices
+        // from this list, so a replugged/new device must be visible
+        // without restarting the TUI.
+        match find_devices() {
+            Ok(d) => self.apply_refresh(d),
+            Err(e) => {
+                self.status = format!("device enumeration failed: {e:#} (keeping previous list)");
+            }
+        }
+    }
+
+    /// Apply a fresh enumeration and reload the current screen from it.
+    /// Split from `refresh` so the list-replacement/status logic is
+    /// testable without HID.
+    fn apply_refresh(&mut self, devices: Vec<DeviceInfo>) {
+        self.devices = devices;
+        // Loaded sessions may point at vanished paths; drop them so the
+        // next screen entry reopens against the fresh list.
+        self.kb = None;
+        self.mouse = None;
+        self.spark = None;
+        self.kh916 = None;
         match self.screen {
-            Screen::Devices => {}
+            Screen::Devices => {
+                self.status = format!("Devices refreshed ({} found)", self.devices.len());
+            }
             Screen::Keyboard => {
                 self.kb = Some(self.load_kb());
+                self.status = match self.kb.as_ref().and_then(|k| k.error.as_ref()) {
+                    Some(e) => format!("Keyboard refresh failed: {e}"),
+                    None => "Keyboard refreshed".into(),
+                };
             }
             Screen::Mouse => {
                 self.mouse = Some(self.load_mouse());
+                self.status = match self.mouse.as_ref().and_then(|m| m.error.as_ref()) {
+                    Some(e) => format!("Mouse refresh failed: {e}"),
+                    None => "Mouse refreshed".into(),
+                };
             }
             Screen::Spark => {
                 self.spark = Some(self.load_spark());
+                self.status = match self.spark.as_ref() {
+                    Some(st) if st.travel.is_some() => "SparkPlayJoy refreshed".into(),
+                    Some(st) => format!(
+                        "SparkPlayJoy refresh failed: {}",
+                        st.error.as_deref().unwrap_or("no travel data")
+                    ),
+                    None => "SparkPlayJoy refresh failed".into(),
+                };
             }
             Screen::Kh916 => {
                 self.kh916 = Some(self.load_khub916());
+                self.status = match self.kh916.as_ref().and_then(|k| k.error.as_ref()) {
+                    Some(e) => format!("K1/K98 refresh failed: {e}"),
+                    None => "K1/K98 refreshed".into(),
+                };
             }
         }
-        self.status = format!("{} refreshed", self.screen.label());
     }
 
     // ── device loaders ────────────────────────────────────────────────
@@ -737,10 +872,23 @@ impl App {
             };
             (k.row, k.col, k.label.clone())
         };
-        let Some(perf) = self.kb.as_mut().and_then(|k| k.selected_perf()) else {
-            self.status = "could not read key perf".into();
-            return;
+        // Re-read before staging: the confirm must describe the value
+        // currently on the device, not a cached snapshot.
+        let perf = match self.kb.as_mut().map(|k| k.fresh_perf(row, col)) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                self.status = format!("could not read key perf: {e}");
+                return;
+            }
+            None => {
+                self.status = "could not read key perf: no keyboard session".into();
+                return;
+            }
         };
+        if let Err(field) = validate_perf(&perf) {
+            self.status = format!("refusing to edit: {field} is not finite");
+            return;
+        }
         let max_travel = omg_model::max_travel(perf.axis_v2_id);
         // The mode's primary actuation field, same rule as `omg kb perf set`.
         let rt = perf.mode == he::MODE_RAPID;
@@ -750,16 +898,14 @@ impl App {
             perf.normal_press
         };
         let step = self.kb.as_ref().map(|k| k.step_mm).unwrap_or(0.1);
-        let new = (old + delta * step).clamp(step, max_travel);
-        if (new - old).abs() < 0.0005 {
-            self.status = format!("actuation already at limit ({old:.3} mm)");
+        if !step.is_finite() || step <= 0.0 || !max_travel.is_finite() || max_travel < step {
+            self.status = "refusing to edit: invalid step/max travel".into();
             return;
         }
-        let mut p = perf;
-        if rt {
-            p.rt_first_touch = new;
-        } else {
-            p.normal_press = new;
+        let new = (old + delta * step).clamp(step, max_travel);
+        if !new.is_finite() || (new - old).abs() < 0.0005 {
+            self.status = format!("actuation already at limit ({old:.3} mm)");
+            return;
         }
         let field = if rt { "rt_first_touch" } else { "normal_press" };
         self.confirm = Some(Confirm {
@@ -775,18 +921,60 @@ impl App {
                     .map(|k| k.device_label.as_str())
                     .unwrap_or("")
             ),
-            pending: Pending::HePerf { row, col, perf: p },
+            pending: Pending::HePerf {
+                row,
+                col,
+                rt,
+                expected_old: old,
+                new,
+            },
         });
     }
 
-    /// Execute the confirmed write: send, read back, verify (plan.md §2.3).
+    /// Execute the confirmed write: re-read, merge intent onto the
+    /// fresh record, send, read back, verify (plan.md §2.3, §Safety 8).
     fn run_confirm(&mut self) {
         let Some(c) = self.confirm.take() else { return };
-        let Pending::HePerf { row, col, perf } = c.pending;
+        let Pending::HePerf {
+            row,
+            col,
+            rt,
+            expected_old,
+            new,
+        } = c.pending;
         let Some(kb) = self.kb.as_mut() else {
             self.status = "no keyboard session".into();
             return;
         };
+        // Re-read immediately before writing; abort if the primary
+        // field moved since staging instead of overwriting it.
+        let fresh = match kb.fresh_perf(row, col) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("r{row} c{col}: re-read before write failed: {e}");
+                return;
+            }
+        };
+        if let Err(field) = validate_perf(&fresh) {
+            self.status = format!("refusing to write: {field} is not finite");
+            return;
+        }
+        let perf = match merge_staged(fresh, rt, expected_old, new) {
+            Ok(p) => p,
+            Err(current) => {
+                self.status = format!(
+                    "r{row} c{col}: changed since confirm ({expected_old:.3} -> {current:.3} mm) — press +/- again"
+                );
+                return;
+            }
+        };
+        if let Err(field) = validate_perf(&perf) {
+            self.status = format!("refusing to write: {field} is not finite");
+            return;
+        }
+        // Exact change is already on screen (confirm modal summary);
+        // echo it in status before sending.
+        self.status = format!("writing: {}", c.summary);
         let Some(dev) = kb.kb.as_mut() else {
             self.status = "no keyboard session".into();
             return;
@@ -960,8 +1148,38 @@ impl App {
 
 // ── event loop ─────────────────────────────────────────────────────────
 
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Restore the terminal exactly once (idempotent: panic hook + guard
+/// Drop may both fire). Inert outside `run()`.
+fn restore_terminal() {
+    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        disable_raw_mode().ok();
+        io::stdout().execute(LeaveAlternateScreen).ok();
+        io::stdout().execute(crossterm::cursor::Show).ok();
+    }
+}
+
+/// RAII terminal guard: restores raw mode / alternate screen / cursor
+/// on every exit path — normal, `?` early return, and panic unwind.
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
 fn run(app: &mut App) -> Result<()> {
+    // Panic hook restores *before* the default hook prints, so the
+    // panic message lands on the normal screen, not the alt screen.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
     enable_raw_mode().context("enable raw mode")?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    let guard = TerminalGuard;
     let mut stdout = io::stdout();
     stdout
         .execute(EnterAlternateScreen)
@@ -970,10 +1188,7 @@ fn run(app: &mut App) -> Result<()> {
     let mut terminal = Terminal::new(backend).context("init terminal")?;
 
     let result = event_loop(&mut terminal, app);
-
-    disable_raw_mode().ok();
-    terminal.backend_mut().execute(LeaveAlternateScreen).ok();
-    terminal.show_cursor().ok();
+    drop(guard); // restore before main prints any error
     result
 }
 
@@ -1155,7 +1370,17 @@ fn draw_devices(f: &mut Frame, area: Rect, app: &App) {
 }
 
 impl KbScreen {
-    /// Perf of the selected key: cache first, then one HID read.
+    /// Always re-read perf from the device (and refresh the display
+    /// cache). The stage/write paths must use this, never the cache:
+    /// a cached full record written back clobbers concurrent changes.
+    fn fresh_perf(&mut self, row: u8, col: u8) -> Result<he::KeyPerf, String> {
+        let dev = self.kb.as_mut().ok_or("no keyboard session")?;
+        let p = dev.key_perf(row, col).map_err(|e| format!("{e:#}"))?;
+        self.perf_cache.insert((row, col), p);
+        Ok(p)
+    }
+
+    /// Perf of the selected key for *display*: cache first, then HID.
     fn selected_perf(&mut self) -> Option<he::KeyPerf> {
         let k = self.layout.get(self.selected)?;
         let key = (k.row, k.col);
@@ -1544,7 +1769,7 @@ struct HeatMap<'a> {
 
 impl Widget for HeatMap<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width < spj::COLS as u16 || area.height < spj::ROWS as u16 {
+        if area.width < (spj::COLS * 2) as u16 || area.height < spj::ROWS as u16 {
             return;
         }
         // Two terminal cells per matrix cell keeps the aspect roughly square.
@@ -1627,7 +1852,7 @@ fn draw_spark(f: &mut Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "6x21 live travel (µm → colour) · r refresh · serial never shown",
+        "6x21 travel snapshot (µm → colour) · r refresh · serial never shown",
         Style::default().fg(Color::DarkGray),
     )));
     f.render_widget(
@@ -1642,7 +1867,7 @@ fn draw_spark(f: &mut Frame, area: Rect, app: &mut App) {
     if let (Some(t), Some(s)) = (&st.travel, &st.scale) {
         let map_area = Rect {
             x: cols[0].x,
-            y: cols[0].y + 8,
+            y: cols[0].y.saturating_add(8.min(cols[0].height)),
             width: cols[0].width,
             height: cols[0].height.saturating_sub(8),
         };
@@ -1957,7 +2182,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm) {
-    let w = (c.summary.len() as u16 + 8).clamp(40, area.width.saturating_sub(4));
+    let avail = area.width.saturating_sub(4);
+    let want = (c.summary.len().saturating_add(8)).min(u16::MAX as usize) as u16;
+    let w = want.clamp(40.min(avail), avail);
     let h = 5.min(area.height);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
@@ -2009,5 +2236,131 @@ mod tests {
             let mut terminal = Terminal::new(backend).expect("test backend");
             terminal.draw(|f| draw(f, &mut app)).expect("draw");
         }
+    }
+
+    #[test]
+    fn parse_args_strict() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&v(&[])), Ok(Mode::Run));
+        assert_eq!(parse_args(&v(&["--demo"])), Ok(Mode::Demo));
+        assert_eq!(parse_args(&v(&["--help"])), Ok(Mode::Help));
+        assert_eq!(parse_args(&v(&["-h"])), Ok(Mode::Help));
+        for bad in [
+            vec!["foo"],
+            vec!["--demo", "foo"],
+            vec!["--bogus"],
+            vec!["--"],
+            vec!["--demo", "--demo"],
+            vec!["--help", "--bogus"],
+        ] {
+            assert!(parse_args(&v(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn perf() -> he::KeyPerf {
+        he::KeyPerf {
+            mode: he::MODE_RAPID,
+            normal_press: 1.0,
+            normal_release: 1.1,
+            rt_first_touch: 0.5,
+            rt_press: 0.2,
+            rt_release: 0.2,
+            press_deadzone: 0.1,
+            release_deadzone: 0.1,
+            axis: 1,
+            calibrate: 2,
+            axis_v2_id: 3,
+            axis_range_max: 4,
+            axis_coefficient: 5,
+        }
+    }
+
+    #[test]
+    fn merge_staged_preserves_fresh_fields_and_aborts_on_move() {
+        // Fresh record changed in a non-primary field since staging:
+        // merge must keep the fresh value, not the staged snapshot.
+        let mut fresh = perf();
+        fresh.normal_press = 2.5;
+        let merged = merge_staged(fresh, true, 0.5, 0.6).unwrap();
+        assert_eq!(merged.rt_first_touch, 0.6);
+        assert_eq!(merged.normal_press, 2.5);
+        // Primary moved since staging: abort, report current.
+        let mut moved = perf();
+        moved.rt_first_touch = 0.9;
+        assert_eq!(merge_staged(moved, true, 0.5, 0.6), Err(0.9));
+        // Fixed mode targets normal_press.
+        let merged = merge_staged(perf(), false, 1.0, 1.4).unwrap();
+        assert_eq!(merged.normal_press, 1.4);
+        assert_eq!(merged.rt_first_touch, 0.5);
+    }
+
+    #[test]
+    fn validate_perf_rejects_nan_and_inf_in_every_field() {
+        assert!(validate_perf(&perf()).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..7 {
+                let mut p = perf();
+                match i {
+                    0 => p.normal_press = bad,
+                    1 => p.normal_release = bad,
+                    2 => p.rt_first_touch = bad,
+                    3 => p.rt_press = bad,
+                    4 => p.rt_release = bad,
+                    5 => p.press_deadzone = bad,
+                    _ => p.release_deadzone = bad,
+                }
+                assert!(validate_perf(&p).is_err(), "field {i} = {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_terminal_sweep_never_panics() {
+        for w in [0u16, 1, 4, 10, 20, 39, 43, 44, 45, 80] {
+            for h in [0u16, 1, 5, 10, 36] {
+                for screen in Screen::ALL {
+                    let mut app = App::new(demo_devices(), true);
+                    app.enter(screen);
+                    app.help = true;
+                    app.confirm = Some(Confirm {
+                        summary: "r1 c2 'A': normal_press 1.000 -> 1.100 mm".into(),
+                        pending: Pending::HePerf {
+                            row: 1,
+                            col: 2,
+                            rt: false,
+                            expected_old: 1.0,
+                            new: 1.1,
+                        },
+                    });
+                    let backend = ratatui::backend::TestBackend::new(w.max(1), h.max(1));
+                    let mut terminal = Terminal::new(backend).expect("test backend");
+                    terminal.draw(|f| draw(f, &mut app)).expect("draw");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_refresh_replaces_devices_and_reports_count() {
+        let mut app = App::new(demo_devices(), false);
+        app.enter(Screen::Devices);
+        app.apply_refresh(Vec::new());
+        assert!(app.devices.is_empty());
+        assert_eq!(app.status, "Devices refreshed (0 found)");
+        // Demo refresh is a no-op with an honest status.
+        let mut demo = App::new(demo_devices(), true);
+        let n = demo.devices.len();
+        demo.refresh();
+        assert_eq!(demo.devices.len(), n);
+        assert!(demo.status.contains("not refreshed"));
+    }
+
+    #[test]
+    fn restore_terminal_is_idempotent() {
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        restore_terminal();
+        assert!(!TERMINAL_ACTIVE.load(Ordering::SeqCst));
+        restore_terminal();
+        assert!(!TERMINAL_ACTIVE.load(Ordering::SeqCst));
     }
 }

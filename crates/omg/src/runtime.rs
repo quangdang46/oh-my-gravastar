@@ -72,8 +72,8 @@ pub fn run(cli: &Cli, command: &RuntimeCommands) -> Result<ExitCode> {
             print_json(&schema_doc())?;
             Ok(ExitCode::SUCCESS)
         }
-        RuntimeCommands::Status => cmd_status(),
-        RuntimeCommands::Stop => cmd_stop(),
+        RuntimeCommands::Status => cmd_status(cli),
+        RuntimeCommands::Stop => cmd_stop(cli),
         RuntimeCommands::Start {
             file,
             duration,
@@ -378,6 +378,13 @@ fn parse_session(v: &Value) -> Result<Session> {
                 Some(x) => bail!("duration_s must be positive seconds, got {x}"),
                 None => None,
             };
+            // Speed range is engine-dependent and enforced here, at
+            // parse time — not after --yes + lock acquisition.
+            let speed = if engine == "legacy" {
+                req_f32("speed", d.speed, 1.0, 0.05, 10.0)?
+            } else {
+                req_f32("speed", d.speed, 1.0, 0.25, 3.0)?
+            };
             let args = MusicArgs {
                 source,
                 fps,
@@ -391,7 +398,7 @@ fn parse_session(v: &Value) -> Result<Session> {
                 pixel_order,
                 engine,
                 palette,
-                speed: req_f32("speed", d.speed, 1.0, 0.05, 10.0)?,
+                speed,
                 color: d.color,
                 duration: duration_s,
             };
@@ -883,50 +890,73 @@ fn run_music_session(
     Ok((run.code, run.report))
 }
 
-fn cmd_status() -> Result<ExitCode> {
+fn cmd_status(cli: &Cli) -> Result<ExitCode> {
     if let Some((pid, info)) = active_session() {
-        print_json(&json!({
-            "kind": "omg.runtime.status",
-            "status": "running",
-            "pid": pid,
-            "session": info.get("session").cloned().unwrap_or(Value::Null),
-            "started_at": info.get("started_at").cloned().unwrap_or(Value::Null),
-        }))?;
+        if cli.json {
+            print_json(&json!({
+                "kind": "omg.runtime.status",
+                "status": "running",
+                "pid": pid,
+                "session": info.get("session").cloned().unwrap_or(Value::Null),
+                "started_at": info.get("started_at").cloned().unwrap_or(Value::Null),
+            }))?;
+        } else {
+            println!(
+                "runtime: running (pid {pid}, session {}, started {})",
+                info.get("session").cloned().unwrap_or(Value::Null),
+                info.get("started_at").cloned().unwrap_or(Value::Null)
+            );
+        }
     } else {
         let last = std::fs::read_to_string(last_path())
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        print_json(&json!({
-            "kind": "omg.runtime.status",
-            "status": "stopped",
-            "last": last.unwrap_or(Value::Null),
-        }))?;
+        if cli.json {
+            print_json(&json!({
+                "kind": "omg.runtime.status",
+                "status": "stopped",
+                "last": last.unwrap_or(Value::Null),
+            }))?;
+        } else {
+            match &last {
+                Some(l) => println!("runtime: stopped (last: {l})"),
+                None => println!("runtime: stopped"),
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_stop() -> Result<ExitCode> {
+fn cmd_stop(cli: &Cli) -> Result<ExitCode> {
     if let Some((pid, info)) = active_session() {
         state::ensure_state_dir(&state_dir())?;
         // Bind the stop-request to this session's token so it can
         // never stop a later session.
         let token = info["token"].as_str().unwrap_or("");
         state::atomic_write(&stop_path(), token.as_bytes())?;
-        print_json(&json!({
-            "kind": "omg.runtime.stop",
-            "status": "stopping",
-            "pid": pid,
-            "session": info.get("session").cloned().unwrap_or(Value::Null),
-            "note": "the session polls this file each frame, restores lighting, then exits",
-        }))?;
+        if cli.json {
+            print_json(&json!({
+                "kind": "omg.runtime.stop",
+                "status": "stopping",
+                "pid": pid,
+                "session": info.get("session").cloned().unwrap_or(Value::Null),
+                "note": "the session polls this file each frame, restores lighting, then exits",
+            }))?;
+        } else {
+            println!("runtime: stopping (pid {pid}) — session restores lighting, then exits");
+        }
     } else {
         // No live session (active_session already token-cleared any
         // stale files); never remove files we cannot attribute.
-        print_json(&json!({
-            "kind": "omg.runtime.stop",
-            "status": "stopped",
-            "note": "no active runtime session",
-        }))?;
+        if cli.json {
+            print_json(&json!({
+                "kind": "omg.runtime.stop",
+                "status": "stopped",
+                "note": "no active runtime session",
+            }))?;
+        } else {
+            println!("runtime: stopped (no active runtime session)");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -954,7 +984,7 @@ fn schema_doc() -> Value {
         "spec": "docs/specs/rust-cli-config-migration-spec.md §3.2/§4.4; docs/specs/ADR-full-desired-state-config.md §4/§8",
         "capability": {
             "device": "khub916 wired keyboard (K1 Pro family) — the only live-verified cmd-8 target",
-            "transport": "cmd-8 GIF frames, 378-byte reports (planar by default)",
+            "transport": "cmd-8 GIF frames, 378-byte reports (interleaved by default, live-verified; planar selectable)",
             "max_fps": 30,
             "default_fps": 10,
             "risk": "L2 runtime write — requires --yes; lighting snapshot restored on exit/Ctrl-C/stop-request",
@@ -1066,6 +1096,22 @@ pub(crate) fn run_pixelart_session(
         );
     }
     crate::kb916_light::validate_duration(duration)?;
+    // Same bounds the runtime parser enforces, checked here too so
+    // the direct CLI path cannot pass NaN/negative speed or an
+    // empty/oversized canvas into the stream.
+    if !p.spec.speed.is_finite() || !(0.1..=120.0).contains(&p.spec.speed) {
+        bail!(
+            "pixel-art speed must be in 0.1..=120.0 cells/sec, got {}",
+            p.spec.speed
+        );
+    }
+    if !(1..=64).contains(&p.spec.cols) || !(1..=16).contains(&p.spec.rows) {
+        bail!(
+            "pixel-art canvas cols must be 1..=64 and rows 1..=16, got {}x{}",
+            p.spec.cols,
+            p.spec.rows
+        );
+    }
 
     // Rebuild the spec (PixelArtSpec is not Clone; fields are cheap).
     let mut art = PixelArt::new(pixelart_spec_clone(&p.spec));

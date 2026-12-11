@@ -41,6 +41,9 @@ export const vi: Strings = {
     'Đã kết nối — chỉ đọc. Bàn phím hoạt động để xem; mọi thay đổi ' +
     'đều tắt cho đến khi bạn cho phép trong phiên này.',
   'shell.editBanner.button': 'Bật chỉnh sửa',
+  'shell.updateAvailable': 'Có phiên bản mới.',
+  'shell.updateReload': 'Tải lại',
+  'shell.updateLater': 'Để sau',
   'shell.langLabel': 'Ngôn ngữ',
 
   // Connection phases

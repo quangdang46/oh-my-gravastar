@@ -343,10 +343,10 @@ pub(crate) fn check_keymap_args(layer: u8, system: u8) -> Result<()> {
     Ok(())
 }
 
-/// Keymap arg byte for the cmd-131/3 table access:
-/// `layer & 3 | (system & 1) << 2`.
-pub(crate) fn keymap_arg(layer: u8, system: u8) -> u8 {
-    (layer & 3) | ((system & 1) << 2)
+/// Keymap arg byte for the cmd-131/3 table access. Fail-closed:
+/// out-of-range layer/system is an error, never masked.
+pub(crate) fn keymap_arg(layer: u8, system: u8) -> Result<u8> {
+    omg_proto_khub916::keymap_arg(layer, system)
 }
 
 // ── Rollback snapshots ─────────────────────────────────────────────────
@@ -361,7 +361,7 @@ pub(crate) fn keymap_arg(layer: u8, system: u8) -> u8 {
 /// Full-table keymap snapshot for one (layer, system) arg.
 fn keymap_snapshot(kb: &mut omg_proto_khub916::Khub916, layer: u8, system: u8) -> Result<Value> {
     check_keymap_args(layer, system)?;
-    let values = kb.key_values(keymap_arg(layer, system))?;
+    let values = kb.key_values(keymap_arg(layer, system)?)?;
     Ok(json!({"kind":"khub916-keymap","args":[{
         "layer": layer, "system": system, "values": values,
     }]}))
@@ -794,7 +794,7 @@ pub fn run(cli: &Cli, command: &Kb916Macro) -> Result<ExitCode> {
                     bail!("macro index {slot} does not fit the tag-3 u8 field");
                 }
                 check_keymap_args(*layer, *system)?;
-                let arg = keymap_arg(*layer, *system);
+                let arg = keymap_arg(*layer, *system)?;
                 let values = kb.key_values(arg)?;
                 if *k >= values.len() {
                     bail!(

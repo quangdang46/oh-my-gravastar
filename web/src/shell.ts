@@ -144,6 +144,7 @@ export function mountShell(root: HTMLElement): void {
     mark,
     el('span', 'brand-name', t('app.name')),
     el('span', 'brand-sub', t('app.tagline')),
+    el('span', 'brand-version', `v${__BUILD_VERSION__}`),
   );
   const actions = el('div', 'topbar-actions');
   // Connection phase chip — the state machine's user-facing label

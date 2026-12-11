@@ -948,6 +948,14 @@ impl HeKeyboard {
 
     /// The keyboard restarts afterwards and may drop off the bus before answering.
     pub fn set_report_rate(&mut self, id: u8) -> Result<()> {
+        // Ids index REPORT_RATES (0 = 8K, valid); anything past the
+        // table is an undocumented firmware op — reject, never send.
+        // (Mouse set_report_rate(0) is a different API: Hz, 0 invalid.)
+        ensure!(
+            (id as usize) < REPORT_RATES.len(),
+            "report rate id {id} out of range (0..={})",
+            REPORT_RATES.len() - 1
+        );
         match self.request(&[GLOBAL, REPORT_RATE, WRITE, id], 800, 4) {
             Err(e) if e.is::<NoAnswer>() => Ok(()),
             other => other.map(|_| ()),
@@ -1030,6 +1038,18 @@ impl HeKeyboard {
 
     pub fn set_key_perf(&mut self, row: u8, col: u8, p: &KeyPerf) -> Result<()> {
         ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
+        // Fail closed: NaN would encode as 0 µm, inf as 65535 µm.
+        for (name, v) in [
+            ("normal_press", p.normal_press),
+            ("normal_release", p.normal_release),
+            ("rt_first_touch", p.rt_first_touch),
+            ("rt_press", p.rt_press),
+            ("rt_release", p.rt_release),
+            ("press_deadzone", p.press_deadzone),
+            ("release_deadzone", p.release_deadzone),
+        ] {
+            ensure!(v.is_finite(), "key perf {name} is not finite ({v})");
+        }
         let pkt = key_perf_packet(row, col, p);
         self.req(&pkt, pkt.len()).map(|_| ())
     }
@@ -1180,8 +1200,15 @@ impl HeKeyboard {
     }
 
     pub fn set_palette(&mut self, area: u8, colors: &[Rgb]) -> Result<()> {
+        // Exact 8: fewer would send a short packet, more would be
+        // silently truncated — both rejected before any byte is sent.
+        ensure!(
+            colors.len() == 8,
+            "palette needs exactly 8 colours, got {}",
+            colors.len()
+        );
         let mut pkt = vec![LIGHTING, WRITE, area, 1];
-        for c in colors.iter().take(8) {
+        for c in colors {
             pkt.extend_from_slice(&[c.b, c.g, c.r, 0]);
         }
         self.req(&pkt, pkt.len()).map(|_| ())
@@ -1864,6 +1891,19 @@ mod tests {
             }
         );
         assert_eq!(shared.borrow().written.len(), 1);
+    }
+
+    #[test]
+    fn palette_and_report_rate_reject_without_sending() {
+        let link = MockLink::new(vec![]);
+        let shared = link.shared();
+        let mut kb = HeKeyboard::new(Box::new(link));
+        let c = Rgb { r: 1, g: 2, b: 3 };
+        assert!(kb.set_palette(0, &[c; 7]).is_err());
+        assert!(kb.set_palette(0, &[c; 9]).is_err());
+        assert!(kb.set_report_rate(7).is_err());
+        assert!(kb.set_report_rate(255).is_err());
+        assert!(shared.borrow().written.is_empty());
     }
 
     #[test]

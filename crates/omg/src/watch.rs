@@ -63,23 +63,44 @@ impl WatchRules {
             .with_context(|| format!("cannot read rules file '{path}'"))?;
         let rules: Self = serde_json::from_str(&text)
             .with_context(|| format!("'{path}' is not valid rules JSON"))?;
-        for (i, r) in rules.rules.iter().enumerate() {
+        rules.validate()?;
+        Ok(rules)
+    }
+
+    /// Reject rules that can never be right: no matcher at all, or an
+    /// empty/whitespace pattern (`contains("")` matches every app).
+    pub fn validate(&self) -> Result<()> {
+        for (i, r) in self.rules.iter().enumerate() {
             if r.app.is_none() && r.bundle.is_none() {
                 bail!("rules[{i}] needs at least one of 'app' or 'bundle'");
             }
+            for (field, pat) in [("app", &r.app), ("bundle", &r.bundle)] {
+                if let Some(pat) = pat {
+                    if pat.trim().is_empty() {
+                        bail!("rules[{i}].{field} pattern is empty (would match every app)");
+                    }
+                }
+            }
         }
-        Ok(rules)
+        Ok(())
     }
 
     /// First matching rule's profile index, if any.
     pub fn profile_for(&self, app: &ForegroundApp) -> Option<u8> {
         self.rules.iter().find_map(|r| {
             let app_ok = match &r.app {
-                Some(pat) => app.name.to_lowercase().contains(&pat.to_lowercase()),
+                // Empty pattern never matches (contains("") is always
+                // true); validate() rejects it at load, this guards
+                // programmatically built rules too.
+                Some(pat) => {
+                    !pat.trim().is_empty() && app.name.to_lowercase().contains(&pat.to_lowercase())
+                }
                 None => true,
             };
             let bundle_ok = match (&r.bundle, &app.bundle_id) {
-                (Some(pat), Some(id)) => id.to_lowercase().contains(&pat.to_lowercase()),
+                (Some(pat), Some(id)) => {
+                    !pat.trim().is_empty() && id.to_lowercase().contains(&pat.to_lowercase())
+                }
                 (Some(_), None) => false,
                 (None, _) => true,
             };
@@ -89,6 +110,62 @@ impl WatchRules {
                 None
             }
         })
+    }
+}
+
+/// Dedup + retry state for the watch loop (pure, testable).
+///
+/// A key is only recorded as "done" after its event *succeeded*
+/// (report emitted, or profile switch applied+verified). A failed
+/// switch / OS query leaves the key unrecorded so the next poll
+/// retries it, with exponential backoff instead of dying or spinning.
+#[derive(Clone, Debug, Default)]
+pub struct WatchTracker {
+    last_success: Option<(String, Option<String>, Option<u8>)>,
+    failures: u32,
+}
+
+impl WatchTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Should this (app, profile) key be processed now?
+    pub fn should_process(&self, key: &(String, Option<String>, Option<u8>)) -> bool {
+        self.last_success.as_ref() != Some(key)
+    }
+
+    /// Record success: dedup this key from now on, reset backoff.
+    pub fn record_success(&mut self, key: (String, Option<String>, Option<u8>)) {
+        self.last_success = Some(key);
+        self.failures = 0;
+    }
+
+    /// Record a transient failure (switch or OS query); returns the
+    /// backoff to sleep before the next poll: `period * 2^failures`,
+    /// capped at 30 s. The key is NOT deduped — it will retry.
+    pub fn record_failure(&mut self, period: Duration) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let shift = self.failures.min(6);
+        let scaled = period.saturating_mul(1u32 << shift);
+        scaled.min(Duration::from_secs(30)).max(period)
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// Refuse early on unsupported platforms (so the retry loop below
+/// only ever retries *transient* macOS errors, not a missing feature).
+pub fn ensure_supported() -> Result<()> {
+    match std::env::consts::OS {
+        "macos" => Ok(()),
+        other => bail!(
+            "profile watch does not support '{other}' yet — \
+             macOS is implemented (System Events); Linux/Windows detection \
+             is documented future work"
+        ),
     }
 }
 
@@ -214,5 +291,42 @@ mod tests {
         assert!(parsed.is_ok());
         let rules = parsed.unwrap();
         assert!(rules.rules[0].app.is_none() && rules.rules[0].bundle.is_none());
+        assert!(rules.validate().is_err());
+    }
+
+    #[test]
+    fn empty_pattern_rejected_and_never_matches() {
+        for json in [
+            r#"{"rules":[{"app":"","profile":0}]}"#,
+            r#"{"rules":[{"app":"  ","profile":0}]}"#,
+            r#"{"rules":[{"bundle":"","profile":0}]}"#,
+        ] {
+            let r = rules(json);
+            assert!(r.validate().is_err(), "{json}");
+            assert_eq!(r.profile_for(&app("Anything", Some("x.y"))), None);
+        }
+    }
+
+    #[test]
+    fn tracker_dedups_only_on_success_with_backoff() {
+        let period = Duration::from_millis(500);
+        let key = ("Safari".to_string(), None, Some(1u8));
+        let mut t = WatchTracker::new();
+        assert!(t.should_process(&key));
+        // Failure: not deduped, backoff grows and caps.
+        assert_eq!(t.record_failure(period), Duration::from_millis(1000));
+        assert!(t.should_process(&key), "failed key must retry");
+        assert_eq!(t.record_failure(period), Duration::from_millis(2000));
+        for _ in 0..10 {
+            t.record_failure(period);
+        }
+        assert_eq!(t.record_failure(period), Duration::from_secs(30));
+        // Success: deduped, backoff reset.
+        t.record_success(key.clone());
+        assert!(!t.should_process(&key));
+        assert_eq!(t.failures(), 0);
+        assert_eq!(t.record_failure(period), Duration::from_millis(1000));
+        // A different key still processes.
+        assert!(t.should_process(&("Terminal".to_string(), None, Some(0))));
     }
 }

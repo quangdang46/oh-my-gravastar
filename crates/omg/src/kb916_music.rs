@@ -1,8 +1,8 @@
 //! `omg kb916 light music` — music-reactive cmd-8 frame streaming.
 //!
 //! Pipeline (omg-music crate): audio source (`--source system|mic`) →
-//! windowed FFT bands + beat → spectrum-frame renderer → 378-byte planar
-//! frames → `write_gif_frame` at `--fps`. Same safety contract as
+//! windowed FFT bands + beat → spectrum-frame renderer → 378-byte
+//! interleaved (default, live-verified) frames → `write_gif_frame` at `--fps`. Same safety contract as
 //! `light stream`: `--yes` gate before any device access, profile +
 //! cmd-138 light-data snapshot, verified restore on exit/Ctrl-C/error.
 //!

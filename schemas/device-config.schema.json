@@ -247,18 +247,18 @@
     },
     "hexColor": {
       "type": "string",
-      "pattern": "^#[0-9a-fA-F]{6}$"
+      "pattern": "^#[0-9a-fA-F]{6}(?![\\s\\S])"
     },
     "khubColor": {
       "description": "lighting-schema.md color grammar: \"#rrggbb\", \"rrggbb\", \"r,g,b\" (channels 0-255, spaces tolerated — pm::Rgb::parse trims) or {r,g,b}.",
       "anyOf": [
         {
           "type": "string",
-          "pattern": "^#?[0-9a-fA-F]{6}$"
+          "pattern": "^#?[0-9a-fA-F]{6}(?![\\s\\S])"
         },
         {
           "type": "string",
-          "pattern": "^\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*,\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*,\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*$"
+          "pattern": "^\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*,\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*,\\s*(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\s*(?![\\s\\S])"
         },
         {
           "type": "object",
@@ -291,7 +291,7 @@
     "khubKeyValue": {
       "description": "omg kb916 set key grammar (parse_kb916_key_value): none | empty | - | 0x hex (<=0xFFFFFFFF) | decimal 0..=4294967295. Regex enforces the u32 range exactly.",
       "type": "string",
-      "pattern": "^(none|empty|-|0[xX][0-9a-fA-F]{1,8}|(0|[1-9][0-9]{0,8}|[12][0-9]{9}|3[0-9]{9}|4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[01][0-9]{2}|42949672([0-8][0-9]|9[0-5])))$"
+      "pattern": "^(none|empty|-|0[xX][0-9a-fA-F]{1,8}|(0|[1-9][0-9]{0,8}|[12][0-9]{9}|3[0-9]{9}|4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[01][0-9]{2}|42949672([0-8][0-9]|9[0-5])))(?![\\s\\S])"
     },
     "keymapSlot": {
       "type": "integer",
@@ -326,6 +326,7 @@
         "entries": {
           "type": "array",
           "minItems": 1,
+          "maxItems": 128,
           "items": {
             "type": "object",
             "required": [
@@ -346,6 +347,7 @@
         "values": {
           "type": "array",
           "minItems": 1,
+          "maxItems": 128,
           "items": {
             "$ref": "#/$defs/khubKeyValue"
           }
@@ -826,7 +828,7 @@
           "then": {
             "properties": {
               "param": {
-                "pattern": "^(0[xX][0-9a-fA-F]{1,4}|(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])|left|right|middle|back|forward)$"
+                "pattern": "^(0[xX][0-9a-fA-F]{1,4}|(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])|left|right|middle|back|forward)(?![\\s\\S])"
               }
             }
           }
@@ -850,7 +852,7 @@
           "then": {
             "properties": {
               "param": {
-                "pattern": "^(0[xX][0-9a-fA-F]{1,4}|(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))$"
+                "pattern": "^(0[xX][0-9a-fA-F]{1,4}|(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))(?![\\s\\S])"
               }
             }
           }
@@ -1219,7 +1221,8 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 255
             },
             {
               "const": "next"
@@ -1227,11 +1230,16 @@
           ]
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 255,
+          "not": {
+            "pattern": "\\u0000"
+          }
         },
         "steps": {
           "type": "array",
           "minItems": 1,
+          "maxItems": 126,
           "items": {
             "$ref": "#/$defs/macroStep"
           }
@@ -1555,7 +1563,7 @@
     "macroKeyString": {
       "description": "macro step key (parse_key): vendor MACRO_KEY_TABLE name case-insensitive (usage<=255; Fn/counter excluded), 0x hex <=0xFF, or decimal 0..=255.",
       "type": "string",
-      "pattern": "^(0[xX][0-9a-fA-F]{1,2}|(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])|[eE][sS][cC]|[bB][aA][cC][kK][qQ][uU][oO][tT][eE]|[tT][aA][bB]|[cC][aA][pP][sS][lL][oO][cC][kK]|[sS][hH][iI][fF][tT][lL][eE][fF][tT]|[cC][oO][nN][tT][rR][oO][lL][lL][eE][fF][tT]|[dD][iI][gG][iI][tT]1|[kK][eE][yY][qQ]|[kK][eE][yY][aA]|[kK][eE][yY][zZ]|[mM][eE][tT][aA][lL][eE][fF][tT]|[fF]1|[dD][iI][gG][iI][tT]2|[kK][eE][yY][wW]|[kK][eE][yY][sS]|[kK][eE][yY][xX]|[aA][lL][tT][lL][eE][fF][tT]|[fF]2|[dD][iI][gG][iI][tT]3|[kK][eE][yY][eE]|[kK][eE][yY][dD]|[kK][eE][yY][cC]|[fF]3|[dD][iI][gG][iI][tT]4|[kK][eE][yY][rR]|[kK][eE][yY][fF]|[kK][eE][yY][vV]|[fF]4|[dD][iI][gG][iI][tT]5|[kK][eE][yY][tT]|[kK][eE][yY][gG]|[kK][eE][yY][bB]|[sS][pP][aA][cC][eE]|[fF]5|[dD][iI][gG][iI][tT]6|[kK][eE][yY][yY]|[kK][eE][yY][hH]|[kK][eE][yY][nN]|[fF]6|[dD][iI][gG][iI][tT]7|[kK][eE][yY][uU]|[kK][eE][yY][jJ]|[kK][eE][yY][mM]|[fF]7|[dD][iI][gG][iI][tT]8|[kK][eE][yY][iI]|[kK][eE][yY][kK]|[cC][oO][mM][mM][aA]|[aA][lL][tT][rR][iI][gG][hH][tT]|[fF]8|[dD][iI][gG][iI][tT]9|[kK][eE][yY][oO]|[kK][eE][yY][lL]|[pP][eE][rR][iI][oO][dD]|[fF]9|[dD][iI][gG][iI][tT]0|[kK][eE][yY][pP]|[sS][eE][mM][iI][cC][oO][lL][oO][nN]|[sS][lL][aA][sS][hH]|[cC][oO][nN][tT][eE][xX][tT][mM][eE][nN][uU]|[fF]10|[mM][iI][nN][uU][sS]|[bB][rR][aA][cC][kK][eE][tT][lL][eE][fF][tT]|[qQ][uU][oO][tT][eE]|[fF]11|[eE][qQ][uU][aA][lL]|[bB][rR][aA][cC][kK][eE][tT][rR][iI][gG][hH][tT]|[eE][nN][tT][eE][rR]|[sS][hH][iI][fF][tT][rR][iI][gG][hH][tT]|[cC][oO][nN][tT][rR][oO][lL][rR][iI][gG][hH][tT]|[fF]12|[bB][aA][cC][kK]|[bB][aA][cC][kK][sS][lL][aA][sS][hH]|[pP][rR][iI][nN][tT]|[iI][nN][sS][eE][rR][tT]|[dD][eE][lL][eE][tT][eE]|[aA][rR][rR][oO][wW][lL][eE][fF][tT]|[sS][cC][rR][oO][lL][lL][lL][oO][cC][kK]|[hH][oO][mM][eE]|[eE][nN][dD]|[aA][rR][rR][oO][wW][uU][pP]|[aA][rR][rR][oO][wW][dD][oO][wW][nN]|[pP][aA][uU][sS][eE]|[pP][aA][gG][eE][uU][pP]|[pP][aA][gG][eE][dD][oO][wW][nN]|[aA][rR][rR][oO][wW][rR][iI][gG][hH][tT]|[nN][uU][mM][lL][oO][cC][kK]|[nN][uU][mM][pP][aA][dD]7|[nN][uU][mM][pP][aA][dD]4|[nN][uU][mM][pP][aA][dD]1|[nN][uU][mM][pP][aA][dD]0|[nN][uU][mM][pP][aA][dD][dD][iI][vV][iI][dD][eE]|[nN][uU][mM][pP][aA][dD]8|[nN][uU][mM][pP][aA][dD]5|[nN][uU][mM][pP][aA][dD]2|[nN][uU][mM][pP][aA][dD][mM][uU][lL][tT][iI][pP][lL][yY]|[nN][uU][mM][pP][aA][dD]9|[nN][uU][mM][pP][aA][dD]6|[nN][uU][mM][pP][aA][dD]3|[nN][uU][mM][pP][aA][dD][dD][eE][cC][iI][mM][aA][lL]|[nN][uU][mM][pP][aA][dD][sS][uU][bB][tT][rR][aA][cC][tT]|[nN][uU][mM][pP][aA][dD][aA][dD][dD]|[nN][uU][mM][pP][aA][dD][eE][nN][tT][eE][rR]|[mM][oO][uU][sS][eE][lL][eE][fF][tT]|[mM][oO][uU][sS][eE][mM][iI][dD][dD][lL][eE]|[mM][oO][uU][sS][eE][rR][iI][gG][hH][tT]|[mM][oO][uU][sS][eE][bB][aA][cC][kK]|[mM][oO][uU][sS][eE][fF][oO][rR][wW][aA][rR][dD])$"
+      "pattern": "^(0[xX][0-9a-fA-F]{1,2}|(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])|[eE][sS][cC]|[bB][aA][cC][kK][qQ][uU][oO][tT][eE]|[tT][aA][bB]|[cC][aA][pP][sS][lL][oO][cC][kK]|[sS][hH][iI][fF][tT][lL][eE][fF][tT]|[cC][oO][nN][tT][rR][oO][lL][lL][eE][fF][tT]|[dD][iI][gG][iI][tT]1|[kK][eE][yY][qQ]|[kK][eE][yY][aA]|[kK][eE][yY][zZ]|[mM][eE][tT][aA][lL][eE][fF][tT]|[fF]1|[dD][iI][gG][iI][tT]2|[kK][eE][yY][wW]|[kK][eE][yY][sS]|[kK][eE][yY][xX]|[aA][lL][tT][lL][eE][fF][tT]|[fF]2|[dD][iI][gG][iI][tT]3|[kK][eE][yY][eE]|[kK][eE][yY][dD]|[kK][eE][yY][cC]|[fF]3|[dD][iI][gG][iI][tT]4|[kK][eE][yY][rR]|[kK][eE][yY][fF]|[kK][eE][yY][vV]|[fF]4|[dD][iI][gG][iI][tT]5|[kK][eE][yY][tT]|[kK][eE][yY][gG]|[kK][eE][yY][bB]|[sS][pP][aA][cC][eE]|[fF]5|[dD][iI][gG][iI][tT]6|[kK][eE][yY][yY]|[kK][eE][yY][hH]|[kK][eE][yY][nN]|[fF]6|[dD][iI][gG][iI][tT]7|[kK][eE][yY][uU]|[kK][eE][yY][jJ]|[kK][eE][yY][mM]|[fF]7|[dD][iI][gG][iI][tT]8|[kK][eE][yY][iI]|[kK][eE][yY][kK]|[cC][oO][mM][mM][aA]|[aA][lL][tT][rR][iI][gG][hH][tT]|[fF]8|[dD][iI][gG][iI][tT]9|[kK][eE][yY][oO]|[kK][eE][yY][lL]|[pP][eE][rR][iI][oO][dD]|[fF]9|[dD][iI][gG][iI][tT]0|[kK][eE][yY][pP]|[sS][eE][mM][iI][cC][oO][lL][oO][nN]|[sS][lL][aA][sS][hH]|[cC][oO][nN][tT][eE][xX][tT][mM][eE][nN][uU]|[fF]10|[mM][iI][nN][uU][sS]|[bB][rR][aA][cC][kK][eE][tT][lL][eE][fF][tT]|[qQ][uU][oO][tT][eE]|[fF]11|[eE][qQ][uU][aA][lL]|[bB][rR][aA][cC][kK][eE][tT][rR][iI][gG][hH][tT]|[eE][nN][tT][eE][rR]|[sS][hH][iI][fF][tT][rR][iI][gG][hH][tT]|[cC][oO][nN][tT][rR][oO][lL][rR][iI][gG][hH][tT]|[fF]12|[bB][aA][cC][kK]|[bB][aA][cC][kK][sS][lL][aA][sS][hH]|[pP][rR][iI][nN][tT]|[iI][nN][sS][eE][rR][tT]|[dD][eE][lL][eE][tT][eE]|[aA][rR][rR][oO][wW][lL][eE][fF][tT]|[sS][cC][rR][oO][lL][lL][lL][oO][cC][kK]|[hH][oO][mM][eE]|[eE][nN][dD]|[aA][rR][rR][oO][wW][uU][pP]|[aA][rR][rR][oO][wW][dD][oO][wW][nN]|[pP][aA][uU][sS][eE]|[pP][aA][gG][eE][uU][pP]|[pP][aA][gG][eE][dD][oO][wW][nN]|[aA][rR][rR][oO][wW][rR][iI][gG][hH][tT]|[nN][uU][mM][lL][oO][cC][kK]|[nN][uU][mM][pP][aA][dD]7|[nN][uU][mM][pP][aA][dD]4|[nN][uU][mM][pP][aA][dD]1|[nN][uU][mM][pP][aA][dD]0|[nN][uU][mM][pP][aA][dD][dD][iI][vV][iI][dD][eE]|[nN][uU][mM][pP][aA][dD]8|[nN][uU][mM][pP][aA][dD]5|[nN][uU][mM][pP][aA][dD]2|[nN][uU][mM][pP][aA][dD][mM][uU][lL][tT][iI][pP][lL][yY]|[nN][uU][mM][pP][aA][dD]9|[nN][uU][mM][pP][aA][dD]6|[nN][uU][mM][pP][aA][dD]3|[nN][uU][mM][pP][aA][dD][dD][eE][cC][iI][mM][aA][lL]|[nN][uU][mM][pP][aA][dD][sS][uU][bB][tT][rR][aA][cC][tT]|[nN][uU][mM][pP][aA][dD][aA][dD][dD]|[nN][uU][mM][pP][aA][dD][eE][nN][tT][eE][rR]|[mM][oO][uU][sS][eE][lL][eE][fF][tT]|[mM][oO][uU][sS][eE][mM][iI][dD][dD][lL][eE]|[mM][oO][uU][sS][eE][rR][iI][gG][hH][tT]|[mM][oO][uU][sS][eE][bB][aA][cC][kK]|[mM][oO][uU][sS][eE][fF][oO][rR][wW][aA][rR][dD])(?![\\s\\S])"
     }
   }
 }

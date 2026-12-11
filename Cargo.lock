@@ -1921,6 +1921,7 @@ dependencies = [
  "anyhow",
  "omg-hid",
  "omg-model",
+ "proptest",
  "serde",
  "serde_json",
 ]

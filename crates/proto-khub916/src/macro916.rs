@@ -475,7 +475,13 @@ fn encode_step(step: &MacroStep) -> Result<[u8; 4]> {
         );
     }
     let nibble = match step.kind {
-        StepKind::Other(n) => n,
+        StepKind::Other(n) => {
+            // Raw nibble field is 4 bits; >15 would be masked/truncated.
+            if n > 15 {
+                bail!("macro step Other kind {n} out of range (0..=15)");
+            }
+            n
+        }
         k => {
             let base = k.base().expect("Other handled above");
             base + step.action * 8
@@ -820,6 +826,17 @@ mod tests {
             steps: vec![],
         };
         assert!(build_macro_region(&[long]).is_err());
+        // Other(n>15) would mask into the 4-bit nibble — rejected.
+        let other = MacroEntry {
+            name: "o".into(),
+            steps: vec![step(0, 0, 1, StepKind::Other(16))],
+        };
+        assert!(build_macro_region(&[other]).is_err());
+        let other15 = MacroEntry {
+            name: "o".into(),
+            steps: vec![step(0, 0, 1, StepKind::Other(15))],
+        };
+        assert!(build_macro_region(&[other15]).is_ok());
     }
 
     #[test]

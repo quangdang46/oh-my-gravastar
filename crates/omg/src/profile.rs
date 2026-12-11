@@ -1086,7 +1086,14 @@ pub fn he_plan(kb: &mut he::HeKeyboard, state: &Value) -> Result<(Vec<HeWrite>, 
                             }
                         }
                     }
-                    if ok && p.len() == 8 {
+                    if ok && p.len() != 8 {
+                        notes.push(format!(
+                            "lighting area {area}: palette has {} colours (need exactly 8); palette skipped",
+                            p.len()
+                        ));
+                        ok = false;
+                    }
+                    if ok {
                         Some(p)
                     } else {
                         None
