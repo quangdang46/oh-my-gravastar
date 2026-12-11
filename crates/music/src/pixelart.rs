@@ -392,20 +392,6 @@ impl PixelArt {
         self.rebuild_row_map();
     }
 
-    /// Replace the text (convenience for [`ArtSource::Text`]).
-    pub fn set_text(&mut self, text: &str) {
-        self.set_art(ArtSource::Text(text.to_string()));
-    }
-
-    /// Replace the bitmap (convenience for [`ArtSource::Bitmap`]).
-    pub fn set_bitmap(&mut self, width: usize, height: usize, pixels: Vec<u8>) {
-        self.set_art(ArtSource::Bitmap {
-            width,
-            height,
-            pixels,
-        });
-    }
-
     /// Change the canvas size; remaps rows and (for [`MapMode::Keys`])
     /// re-buckets slots. `cols`/`rows` are clamped to ≥1.
     pub fn set_canvas(&mut self, cols: usize, rows: usize) {
@@ -449,11 +435,6 @@ impl PixelArt {
     /// Canvas dimensions `(cols, rows)` in strip cells.
     pub fn canvas(&self) -> (usize, usize) {
         (self.cols, self.rows)
-    }
-
-    /// Art strip dimensions `(width, height)` in cells.
-    pub fn art_size(&self) -> (usize, usize) {
-        (self.art_w, self.art_h)
     }
 
     /// Current scroll window position in strip cells (diagnostics).

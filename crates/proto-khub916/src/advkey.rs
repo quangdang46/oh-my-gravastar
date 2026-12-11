@@ -51,8 +51,8 @@ pub const ADV_BLOB_BYTES: usize = 512;
 pub const SOCD_REGION_BYTES: usize = 200;
 /// MT region: blob[200..400], 8-byte slots (25 slots).
 pub const MT_REGION_BYTES: usize = 200;
-/// TGL region: blob[400..512], 4-byte slots (28 slots).
-pub const TGL_REGION_BYTES: usize = 112;
+/// TGL region is blob[400..512], 4-byte slots (28 slots); its size is
+/// `ADV_BLOB_BYTES - SOCD_REGION_BYTES - MT_REGION_BYTES`.
 /// Slot size for SOCD and MT entries (two u32 key values).
 pub const HISTORY_SLOT_BYTES: usize = 8;
 /// Slot size for TGL entries (one u32 key value).

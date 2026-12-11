@@ -99,9 +99,10 @@ enum Commands {
         command: KbCommands,
     },
     /// GravaStar K1/K98 series keyboards (khub916 wired feature-report
-    /// protocol, docs/protocol-khub916.md). Screen reads/plans are wired;
-    /// screen writes, the wireless 916_wireLess transport and all other
-    /// writes are not.
+    /// protocol, docs/protocol-khub916.md). Reads and selected writes
+    /// (keymap, profile, lighting, macros, adv keys) are implemented
+    /// behind `--yes` with read-back verify; screen writes and the
+    /// wireless 916_wireLess transport are not exposed for normal use.
     Kb916 {
         #[command(subcommand)]
         command: Kb916Commands,

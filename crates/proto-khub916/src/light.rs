@@ -523,20 +523,7 @@ impl Khub916 {
     }
 }
 
-// ── Custom per-key colours (cmd 134/6) — thin helpers over the existing
-//    verified read/write so lighting callers share one entry point ──────
-
-/// Convert the cmd-134 plane decode into the cmd-6 write input.
-pub fn custom_colors_to_rgb(colors: &[crate::LightColor]) -> Vec<crate::Rgb> {
-    colors
-        .iter()
-        .map(|c| crate::Rgb {
-            r: c.r,
-            g: c.g,
-            b: c.b,
-        })
-        .collect()
-}
+// ── Custom per-key colours (cmd 134/6) ────────────────────────────────
 
 /// Number of custom-light slots (126; `pos = 8 + index*4`).
 pub const CUSTOM_LIGHT_SLOTS: usize = CUSTOM_LIGHT_ENTRIES;

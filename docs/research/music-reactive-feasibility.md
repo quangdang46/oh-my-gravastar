@@ -156,7 +156,7 @@ all CPU-trivial at 30–60 fps frame rates.
 ## 6. Blocking unknown → TEST-001 result (2026-11-24, K1 Pro wired)
 
 **TEST-001 partially done.** `omg kb916 light stream` +
-`crates/proto-khub916/examples/gif_probe.rs` now implement and live-probe
+the since-removed `gif_probe` example implemented and live-probed
 the vendor cmd-8 path (`Ht.setGifLight`: flat stream → 378-byte chunks →
 `[8,0,0,1,0,122,1]` + data at offset 7, fire-and-forget, ~30 ms cadence).
 

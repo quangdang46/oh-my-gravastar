@@ -25,6 +25,11 @@ pub(crate) fn root_command() -> Command {
 pub(crate) fn command_paths() -> Vec<Vec<String>> {
     fn walk(cmd: &Command, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
         for sub in cmd.get_subcommands() {
+            // Clap's auto-generated `help` pseudo-commands are not
+            // executable leaves and must not pollute the agent contract.
+            if sub.get_name() == "help" {
+                continue;
+            }
             prefix.push(sub.get_name().to_string());
             if sub.get_subcommands().next().is_none() {
                 out.push(prefix.clone());
@@ -43,6 +48,9 @@ pub(crate) fn command_paths() -> Vec<Vec<String>> {
 /// Resolve a command path (e.g. `["kb916","set","key"]`) to its clap
 /// `Command`. Returns `None` for unknown paths and non-leaf commands.
 fn find_command(path: &[String]) -> Option<Command> {
+    if path.iter().any(|seg| seg == "help") {
+        return None;
+    }
     let mut cmd = root_command();
     for seg in path {
         cmd = cmd.find_subcommand(seg)?.clone();
@@ -73,21 +81,35 @@ pub(crate) fn has_native_dry_run(path: &[String]) -> bool {
 
 // ── per-command metadata clap cannot express ──────────────────────────
 
-/// Device/protocol family a command path drives, derived from the top
-/// segment. `all_supported` means it iterates whatever is connected.
-fn device_family(path0: &str) -> &'static str {
-    match path0 {
-        "kb" => "he_keyboard_v2",
-        "kb916" => "khub916",
-        "mouse" => "compx_mouse",
-        "profile" | "devices" | "diagnose" | "probe" | "device" | "config" => "all_supported",
-        "cli-schema" => "none",
+/// Device/protocol family a command path drives. `all_supported` means
+/// it iterates whatever is connected; `none` means offline/no device.
+/// Every real top-level command is mapped — the test below asserts no
+/// leaf resolves to `unknown`, so a new command group must be added here.
+fn device_family(path: &[String]) -> &'static str {
+    let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+    match segs.as_slice() {
+        ["kb", ..] => "he_keyboard_v2",
+        ["kb916", ..] | ["runtime", ..] => "khub916",
+        ["mouse", ..] => "compx_mouse",
+        // Desired-state config reads/writes the khub916 wired path;
+        // schema/validate are offline.
+        ["config", "schema"] | ["config", "validate"] => "none",
+        ["config", ..] => "khub916",
+        // Foreground profile switching drives the HE keyboard only.
+        ["profile", "watch"] => "he_keyboard_v2",
+        ["profile", ..]
+        | ["devices"]
+        | ["diagnose"]
+        | ["probe"]
+        | ["device", ..]
+        | ["plan", ..] => "all_supported",
+        ["cli-schema"] => "none",
         _ => "unknown",
     }
 }
 
-/// Overrides for the JSON output description where the command `about`
-/// text is not a sufficient contract. Keyed by full command path.
+/// JSON output description for every leaf command. Keyed by full
+/// command path; the test below asserts complete coverage.
 const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     (
         &["devices"],
@@ -107,11 +129,11 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb", "layout"],
-        "{device,layout:{…key slots with labels…}}",
+        "{device,layer:0,keys:[{row,col,x,y,size,w,h,keycode,label}]}",
     ),
     (
         &["kb", "keys", "get"],
-        "{device,keys:{…keycodes…}}",
+        "--row --col: {device,layer,row,col,keycode,label}; --row: {device,layer,row,keys:[{col,code,label}]}; else {device,layer,rows:[{row,keys:[{col,code,label}]}]}",
     ),
     (
         &["kb916", "info"],
@@ -119,7 +141,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb916", "keys"],
-        "{device,layer,system,keymap:[u32…]}",
+        "{device,arg,layer,system,count,keys:[{index,value,label,decoded}]}",
     ),
     (
         &["kb916", "doctor", "fn"],
@@ -135,7 +157,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["profile", "export"],
-        "writes a profile JSON file (schema v1) to the given path",
+        "stdout {file,devices:[{protocol,vid_pid,profiles,error,note}]} and writes profile JSON file (schema v1); human text only when no device",
     ),
     (
         &["profile", "import"],
@@ -143,19 +165,19 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["device", "list"],
-        "{families:[{kind,label,protocol,transport,wired,match:{…},capabilities:{…}}]}",
+        "{schema_version,kind:omg.device.catalog,source,families:[{kind,kind_label,protocol,transport,wired,wireless,match,capabilities}]}",
     ),
     (
         &["device", "inspect"],
-        "{devices:[{device,kind_label,protocol:{…probe…},capabilities:{…}}]}",
+        "{devices:[{device:{path,vid_pid,kind,kind_label,protocol,product,manufacturer,usage_page,usage},capabilities,probe:{device,kind_label,protocol}}]}",
     ),
     (
         &["device", "capabilities"],
-        "{devices:[{device,kind_label,protocol,capabilities:{…}}]}",
+        "{devices:[{device:{path,vid_pid,kind,kind_label,protocol,product,manufacturer,usage_page,usage},capabilities}]}",
     ),
     (
         &["device", "status"],
-        "{connected:bool,count,devices:[{path,vid_pid,kind,kind_label,product,manufacturer}]}",
+        "{connected,count,devices:[{path,vid_pid,kind,kind_label,protocol,product,manufacturer,usage_page,usage}]}",
     ),
     (
         &["kb916", "light", "effect", "validate"],
@@ -174,8 +196,408 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
         "{device,event:effect_play_done,name,frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
     ),
     (
+        &["kb", "keys", "set"],
+        "{device,…,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["kb", "keys", "set-row"],
+        "{device,…,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["kb", "keys", "default"],
+        "{device,system,func,row,keys:[{col,code,label}]} — factory-default keymap read (no write)",
+    ),
+    (
+        &["kb", "hk", "get"],
+        "{device,row,col,requested_mode,config:{…}}",
+    ),
+    (
+        &["kb", "hk", "set"],
+        "{device,row,col,change,expected,echoes,actual,verified} — requires --yes",
+    ),
+    (
+        &["kb", "macro", "list"],
+        "{device,space,macros:[{id,valid,act_num,rep_num,mode}|{id,error}]}",
+    ),
+    (
+        &["kb", "macro", "get"],
+        "{device,macro,pages:[{offset,actions:[{status,delay,keycode,label}]}],truncated}",
+    ),
+    (
+        &["kb", "macro", "set"],
+        "{device,…,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["kb", "live"],
+        "{device,row,keys:[{col,travel_mm,actuated}]} — one live travel sample (streams with --watch)",
+    ),
+    (
+        &["kb", "profile", "get"],
+        "{device,count,active,name:null,name_supported:false}",
+    ),
+    (
+        &["kb", "profile", "set"],
+        "{device,profile,verified} — requires --yes",
+    ),
+    (
+        &["kb", "polling", "get"],
+        "{device,current_id,current,supported_ids,supported}",
+    ),
+    (
+        &["kb", "polling", "set"],
+        "{device,rate,verified} — keyboard restarts; verified may be null/unverified; requires --yes",
+    ),
+    (
+        &["kb", "os", "get"],
+        "{device,os,os_id}",
+    ),
+    (
+        &["kb", "os", "set"],
+        "{device,…,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["kb", "perf", "get"],
+        "{device,row,col,perf:{mode,actuation/deadzone fields,max_travel_mm,…}}",
+    ),
+    (
+        &["kb", "perf", "set"],
+        "{device,row,col,change,expected:{perf},actual:{perf},verified} — requires --yes",
+    ),
+    (
+        &["kb", "perf", "set-all"],
+        "{device,keys,written,verified:<count>,failures:[{row,col,stage,error}],mode,actuation} — requires --yes",
+    ),
+    (
+        &["kb", "light", "get"],
+        "{device,area,lighting:{on,mode,brightness,speed,direction,color_index},palette:[#rrggbb]}",
+    ),
+    (
+        &["kb", "light", "set"],
+        "{device,area,before,expected,actual,verified} — requires --yes",
+    ),
+    (
+        &["kb", "light", "palette", "get"],
+        "{device,area,palette:[{hex,r,g,b}]}",
+    ),
+    (
+        &["kb", "light", "palette", "set"],
+        "{device,area,change,expected:[#rrggbb],actual:[#rrggbb],verified} — requires --yes",
+    ),
+    (
+        &["kb", "lighting-areas"],
+        "{device,areas:[{index,effects}]}",
+    ),
+    (
+        &["kb", "rt-precision"],
+        "{device,rt_precision_mm}",
+    ),
+    (
+        &["kb", "light-sleep", "get"],
+        "{device,light_sleep_minutes}",
+    ),
+    (
+        &["kb", "light-sleep", "set"],
+        "{device,…,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["kb", "calibration", "start"],
+        "{device,change,sent:true,verified:null} — device operation; requires --yes",
+    ),
+    (
+        &["kb", "calibration", "stop"],
+        "{device,change,sent:true,verified:null} — device operation; requires --yes",
+    ),
+    (
+        &["kb", "travel-matrix"],
+        "{device,board_id,exact_known_board,scale,travel_matrix_um} — SparkPlayJoy read-only; --watch streams JSONL",
+    ),
+    (
+        &["kb916", "profile", "get"],
+        "{device,profile:{bytes,light_mode,sleep_seconds,hex}}",
+    ),
+    (
+        &["kb916", "power"],
+        "{device,power:{percent,flags}}",
+    ),
+    (
+        &["kb916", "light-colors", "get"],
+        "{device,count,colors:[{index,pos,r,g,b,hex}]}",
+    ),
+    (
+        &["kb916", "light-data"],
+        "{device,bytes,hex} — raw per-mode light colour blob",
+    ),
+    (
+        &["kb916", "macro", "list"],
+        "{device,region_bytes,free_bytes,count,macros:[{index,name,steps}]}",
+    ),
+    (
+        &["kb916", "macro", "get"],
+        "{index,name,steps:[{action,delay_ms,key,usage,kind}]} — no device field",
+    ),
+    (
+        &["kb916", "macro", "set"],
+        "{device,change,command,verified} — requires --yes; with --key a second bind report doc follows",
+    ),
+    (
+        &["kb916", "macro", "bind"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "macro", "delete"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "macro", "unbind"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "screen", "info"],
+        "{device,info,catalog_topology,screen_interfaces,wire_format,readback,hardware_verified:false} — read-only",
+    ),
+    (
+        &["kb916", "screen", "plan"],
+        "{plan:{width,height,frames,interval_ms,frame_bytes,chunks_per_frame,total_chunks,limits,hardware_verified:false},screen_interfaces} — offline, no write",
+    ),
+    (
+        &["kb916", "screen", "push"],
+        "{error:{code:unsupported,message}} — refused, exit 3 (no read-back path)",
+    ),
+    (
+        &["kb916", "screen", "clock"],
+        "{error:{code:unsupported,message}} — refused, exit 3 (no read-back path)",
+    ),
+    (
+        &["kb916", "light", "get"],
+        "{device,light:{mode,mode_name,speed,brightness,color_model,…}|null,light_data:{bytes,groups,…},custom_colors:{count,non_black,colors},modes:[…]}",
+    ),
+    (
+        &["kb916", "light", "apply"],
+        "{device,change:{mode,speed,brightness,color_model,custom_colors,group_color},steps:[{step,command,verified}],verified} — requires --yes",
+    ),
+    (
+        &["kb916", "light", "stream"],
+        "{device,event:stream_done,frames_sent,elapsed_s,stopped_by,stream_error,restore:[{step,command,verified}],restored} — cmd-8, fps<=30, requires --yes",
+    ),
+    (
+        &["kb916", "light", "gif"],
+        "{device,event:stream_done,source:{file,clip},frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+    ),
+    (
+        &["kb916", "light", "music"],
+        "{device,event:music_done,source,audio,sample_rate,frames_sent,analyses,beats,bpm,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+    ),
+    (
+        &["kb916", "light", "pixel-art"],
+        "{device,event:pixelart_done,frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, requires --yes",
+    ),
+    (
+        &["kb916", "adv", "list"],
+        "{device,blob_bytes,history:{socd,mt,tgl},bindings:[{index,pos,kind,slot,value,detail,payload}]}",
+    ),
+    (
+        &["kb916", "adv", "get"],
+        "{index,pos,kind,slot,value,detail,payload} — no device field",
+    ),
+    (
+        &["kb916", "adv", "set", "mt"],
+        "{device,change,writes:[{command,verified},{command,verified}]} — no top-level verified; requires --yes",
+    ),
+    (
+        &["kb916", "adv", "set", "socd"],
+        "{device,change,writes:[{command,verified},{command,verified}]} — no top-level verified; requires --yes",
+    ),
+    (
+        &["kb916", "adv", "set", "tgl"],
+        "{device,change,writes:[{command,verified},{command,verified}]} — no top-level verified; requires --yes",
+    ),
+    (
+        &["kb916", "reset"],
+        "{device,event:reset_sent,kind,verified:false,note} — fire-and-forget, requires --yes",
+    ),
+    (
+        &["kb916", "wireless"],
+        "{error:{code:unsupported,message}} — refused, exit 3; transport code-verified only",
+    ),
+    (
+        &["kb916", "set", "key"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "set", "keymap"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "set", "sleep"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "set", "light-mode"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["kb916", "set", "light-color"],
+        "{device,change,command,verified} — read-back verified; requires --yes",
+    ),
+    (
+        &["mouse", "battery"],
+        "{device,battery:{percent,charging,…}}",
+    ),
+    (
+        &["mouse", "fw"],
+        "{device,mouse_firmware,receiver_firmware} — receiver null when wired",
+    ),
+    (
+        &["profile", "watch"],
+        "JSONL events: {event:watching,mode,profiles?} then {event:app,name,bundle_id,profile,…applied/verified} per foreground-app change; --apply requires --yes (HE only, macOS)",
+    ),
+    (
+        &["config", "schema"],
+        "JSON Schema (Draft 2020-12) document for desired-state config — offline",
+    ),
+    (
+        &["config", "validate"],
+        "{file,valid,errors:[…]} — offline; exit 1 when invalid; note: human valid line precedes JSON on stdout",
+    ),
+    (
+        &["config", "apply"],
+        "dry-run {file,dry_run,device,plan_hash,sections:[{section,status,detail}]}; applied {file,applied,id,device,plan_hash,status,results:[{section,status,detail}]} — write requires --yes --approve <plan_hash>",
+    ),
+    (
+        &["config", "get"],
+        "{schema_version:1,device:{protocol,vid,pid,usage_page},keymap[,settings][,lighting][,macros]} — always JSON, read from connected khub916",
+    ),
+    (
+        &["config", "diff"],
+        "JSON array of leaf diffs [{path,doc,device}] — desired vs live khub916 state; exit 1 on differences",
+    ),
+    (
+        &["config", "verify"],
+        "{file,schema_valid,converged,diffs:[{path,doc,device}],not_applied:[{section,reason}]} — exit 0 only when converged",
+    ),
+    (
+        &["config", "rollback"],
+        "human-only output (no JSON): without --yes prints rollback plan; with --yes restores pre-apply snapshot and journals {id,status,results} to file",
+    ),
+    (
+        &["plan", "create"],
+        "{id,path,valid,steps:[{index,op,status,…}],summary,note}",
+    ),
+    (
+        &["plan", "inspect"],
+        "{kind:omg.plan,schema,id,created_at,name,device,source,status,plan,validation[,journal][,snapshots]} — always JSON",
+    ),
+    (
+        &["plan", "validate"],
+        "{id,ok,summary,steps:[{index,op,status,…}]} — includes device checks",
+    ),
+    (
+        &["plan", "apply"],
+        "dry-run {dry_run,id,steps:[{step,op,risk,writes,status,device,sections,argv}],note}; applied {id,status,steps,landed,journal,snapshots,note} — requires --yes",
+    ),
+    (
+        &["plan", "rollback"],
+        "dry-run {dry_run,id,rollback:[{restore,argv}|{skipped,reason}]}; applied {id,status:rolled-back|rollback-partial,results,note} — requires --yes",
+    ),
+    (
+        &["runtime", "schema"],
+        "{kind:omg.runtime.schema,version,classification,spec,capability,lifecycle,sessions:[{kind,description,fields,example}],notes} — always JSON, offline",
+    ),
+    (
+        &["runtime", "start"],
+        "without --yes: {kind:omg.runtime.plan,started:false,approval_required,writes,target,risk,duration_s,session}; with --yes: session report {device,event,frames_sent,restore,restored,…}",
+    ),
+    (
+        &["runtime", "status"],
+        "{kind:omg.runtime.status,status:running|stopped,pid,session,started_at|last}",
+    ),
+    (
+        &["runtime", "stop"],
+        "{kind:omg.runtime.stop,status:stopping|stopped,pid,session,note}",
+    ),
+    (
+        &["mouse", "set", "polling"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "dpi"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "dpi-color"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "stages"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "stage"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "lod"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "debounce"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "motion-sync"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "angle-snap"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "ripple"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light-off-moving"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "sleep"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "sensor-mode"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "button"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "on"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "off"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "mode"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "color"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "speed"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["mouse", "set", "light", "brightness"],
+        "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
         &["cli-schema"],
-        "{commands:[{command,writes,device}]} index, or a per-command schema doc",
+        "no path: {schema_version,kind:omg.schema.index,commands:[{command,writes,device}]}; with path: {schema_version,kind:omg.command,command,description,writes,requires_yes,device,args,output,exit_codes} — always JSON",
     ),
 ];
 
@@ -371,10 +793,12 @@ pub(crate) fn command_schema(path: &[String]) -> Option<Value> {
         "description": about,
         "writes": writes,
         "requires_yes": writes,
-        "device": device_family(path.first().map(String::as_str).unwrap_or("")),
+        "device": device_family(path),
         "args": args,
         "output": {
-            "json": true,
+            // `config rollback` is human-only today; every other leaf
+            // emits JSON with --json (some always).
+            "json": path != ["config", "rollback"],
             "description": output_note(path).unwrap_or("JSON object; see `omg <command> --json`"),
         },
         "exit_codes": { "0": "ok", "1": "error", "2": "no device", "3": "unsupported" },
@@ -396,7 +820,7 @@ pub(crate) fn schema_index() -> Value {
             json!({
                 "command": p.join(" "),
                 "writes": is_write_path(p),
-                "device": device_family(p.first().map(String::as_str).unwrap_or("")),
+                "device": device_family(p),
             })
         })
         .collect();
@@ -537,6 +961,38 @@ mod tests {
             assert!(
                 find_command(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_some(),
                 "output note path {} does not resolve",
+                p.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn every_leaf_has_family_and_output_note() {
+        for p in command_paths() {
+            assert!(
+                !p.iter().any(|seg| seg == "help"),
+                "help pseudo-command leaked: {}",
+                p.join(" ")
+            );
+            assert_ne!(
+                device_family(&p),
+                "unknown",
+                "no device family for {}",
+                p.join(" ")
+            );
+            assert!(
+                output_note(&p).is_some(),
+                "no output note for {}",
+                p.join(" ")
+            );
+            let doc = command_schema(&p).unwrap();
+            assert_ne!(doc["device"], "unknown", "{}", p.join(" "));
+            assert!(
+                !doc["output"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("JSON object; see"),
+                "generic output fallback for {}",
                 p.join(" ")
             );
         }

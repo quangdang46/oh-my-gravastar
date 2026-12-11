@@ -8,7 +8,7 @@ each sent fire-and-forget and confirmed by read-back, 2026-11-24); the wireless
 "916_wireLess" transport is code-verified only (no device attached).
 
 Vendor JS engine classes (all in `index-M8-m9qFR.js`, deobfuscated copy at
-`index-M8-m9qFR.deob.js` — generated locally, not committed):
+`docs/research/khub-webapp/index-M8-m9qFR.deob.js`, committed):
 
 | protocolKey | class | transport | used by |
 |---|---|---|---|
@@ -480,11 +480,12 @@ each becomes one packet `[8,0,0,1,0,122,1]` + data at offset 7, zero-padded
 to the 519-byte feature report, sent fire-and-forget through the same
 ~30 ms command queue as every other write. **No** chunk index, frame
 count, checksum or `5A A5` marker — the device consumes the stream
-continuously. 378 B = 126 keys × 3; the planar `[R×126][G×126][B×126]`
-order of cmd 6 is the working assumption (interleaved RGB not excluded).
+continuously. 378 B = 126 keys × 3. (At probe time the planar cmd-6 order
+was the working assumption; per-LED interleaved RGB was later live-verified
+and is what `omg kb916 light stream` sends.)
 
-Live findings (`omg-proto-khub916/examples/gif_probe.rs`,
-`omg kb916 light stream`):
+Live findings (originally probed with a since-removed `gif_probe`
+example; use `omg kb916 light stream --yes`):
 
 - `feature_exchange` on a cmd-8 packet **is answered**: the device echoes
   the 7-byte header and returns a 385-byte reply = header + 378-byte
@@ -495,10 +496,9 @@ Live findings (`omg-proto-khub916/examples/gif_probe.rs`,
 - Sustained `feature_write` streams of 378-byte frames at 30 fps and
   50 fps completed without transport errors (fire-and-forget, so no
   device NAK is observable either way).
-- Whether the streamed bytes actually drive the LEDs could not be
-  confirmed programmatically — no read-back path exists for cmd 8 and
-  visual confirmation needs eyes on the keyboard. Open item tracked in
-  `docs/research/music-reactive-feasibility.md` §6 (TEST-001).
+- LED response was visually confirmed 2026-11-24 (streamed frames animate
+  the backlight; `docs/research/music-reactive-feasibility.md` §6,
+  TEST-001). No programmatic read-back exists for cmd 8.
 
 ### SOCD / MT / TGL (cmd 146/18) [code-verified; reads + keymap write live-verified on K1 Pro; cmd 18 did not persist on K1 Pro — see docs/advkeys-schema.md]
 

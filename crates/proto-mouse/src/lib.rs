@@ -107,17 +107,6 @@ pub const REPORT_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 /// Sleep timeouts in units of 10 s.
 pub const SLEEP_TIMES: [u8; 8] = [1, 3, 6, 12, 18, 30, 60, 90];
 
-/// Which light controls apply per mode: (colour, brightness, speed).
-pub fn light_controls(mode: u8) -> (bool, bool, bool) {
-    match mode {
-        1 | 4 | 5 => (false, true, true),
-        2 => (true, true, true),
-        3 => (true, true, false),
-        6 => (false, true, false),
-        _ => (false, false, false),
-    }
-}
-
 pub const BUTTON_DISABLED: u8 = 0;
 pub const BUTTON_MOUSE: u8 = 1;
 pub const BUTTON_DPI: u8 = 2;
