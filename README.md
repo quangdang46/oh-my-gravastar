@@ -127,7 +127,18 @@ omg profile export backup.json             # export connected device settings
 
 ## Install and build
 
-The repository does not ship an install script or prebuilt binary. Install from a checkout with Rust 1.85 or newer:
+Release archives for Linux, macOS and Windows (plus a Windows
+per-user installer) are built by the tag-driven release workflow and
+attached to draft GitHub Releases with `SHA256SUMS-*.txt` checksums;
+binaries are currently unsigned, so verify the checksum. Each archive
+contains the `omg` binary, license, this README, platform notes, the
+Linux udev rules, examples, shell completions and man pages.
+
+Nix/NixOS: `nix build`, `nix run . -- --help`, or enable the module
+(`programs.oh-my-gravastar.enable = true;`) for the CLI + udev rules.
+The flake has no committed `flake.lock` yet and is build-unverified.
+
+Or install from a checkout with Rust 1.85 or newer:
 
 ```sh
 git clone https://github.com/quangdang46/oh-my-gravastar.git
@@ -168,6 +179,13 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | `omg plan` | Create, validate, apply, and roll back multi-step plans |
 | `omg cli-schema` | Print the JSON schema for a command's arguments and output |
 | `omg device` | Inspect device catalogs, capabilities, and connection status |
+| `omg completions <shell>` | Print shell completions (bash/zsh/fish/powershell/elvish), offline |
+| `omg man [--output DIR]` | Print or write man pages generated from the CLI, offline |
+| `omg mcp-manifest` | Print the MCP-style tool manifest generated from `cli-schema`, offline |
+
+Global stream safety flags: `--flash-limit <units/s>` caps
+whole-board mean-luminance slew on cmd-8 streams (photosensitivity
+guard), and `--reduced-motion` is the conservative preset.
 | `omg runtime` | Start or stop supported live lighting sessions |
 
 ### Device selection
@@ -278,7 +296,7 @@ The workspace keeps device discovery separate from protocol commands. Protocol c
 | `omg-model` | Key labels, layouts, and model data |
 | `omg-music` | Audio analysis and lighting frames for the CLI runtime |
 | `omg` | CLI, JSON output, plans, profiles, and device workflows |
-| `omg-tui` | Separate terminal interface crate; parity with the CLI is not complete |
+| `omg-tui` | Separate terminal interface crate; **frozen**, not at CLI parity (see Limitations) |
 | `web/` | Vite/WebHID PWA with confirmation and snapshot safeguards |
 
 The dependency direction is `omg` → protocol/model crates → `omg-hid`. The HID crate does not issue protocol commands. See [AGENTS.md](AGENTS.md) for the full layout and rules.
@@ -336,7 +354,10 @@ even when nothing matches.
 - HE keyboard and Compx mouse paths need live hardware verification on their target devices.
 - SparkPlayJoy support is read-only; live verification on a V75-family board is pending.
 - Profile import support differs by protocol. khub916 wired import is section-wise: system keymap args 4-7 are never written (a differing system layer reports partial), a non-`--full` export cannot restore light data/macros/adv history, and cmd-18 adv-history persistence is unconfirmed on K1 Pro, so an unverified adv section reports partial. khub916 wireless/screen and SparkPlayJoy entries are skipped.
-- `omg-tui` is a separate, incomplete interface. Agent workflows should use the CLI.
+- `omg-tui` is frozen: it builds and is covered by workspace checks,
+  but new features land in the CLI/PWA first and parity is not
+  maintained. Agent workflows should use the CLI. See
+  [CONTRIBUTING.md](CONTRIBUTING.md) for the TUI decision.
 - The WebHID PWA requires browser support and does not replace native HID permissions.
 
 Hardware claims in this README distinguish code-verified, synthetic-tested, and live-verified behavior. Consult the linked protocol documents for evidence details.

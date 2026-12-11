@@ -1,0 +1,25 @@
+# Weekly dependency update PRs. Grouped minor/patch so the queue stays
+# reviewable; majors arrive individually. Cargo updates must keep the
+# workspace MSRV (Rust 1.85, see the `msrv` CI job) — a dependency that
+# raises its rust-version above 1.85 will fail that job and should be
+# held until the MSRV itself is deliberately bumped.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

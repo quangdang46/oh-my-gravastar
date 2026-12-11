@@ -47,7 +47,7 @@ pub(crate) fn command_paths() -> Vec<Vec<String>> {
 
 /// Resolve a command path (e.g. `["kb916","set","key"]`) to its clap
 /// `Command`. Returns `None` for unknown paths and non-leaf commands.
-fn find_command(path: &[String]) -> Option<Command> {
+pub(crate) fn find_command(path: &[String]) -> Option<Command> {
     if path.iter().any(|seg| seg == "help") {
         return None;
     }
@@ -86,6 +86,11 @@ pub(crate) fn has_native_dry_run(path: &[String]) -> bool {
 /// stop-request. `diagnose` only mutates with `--output`, which the
 /// caller checks in argv (see `is_state_write_path`).
 pub(crate) fn is_state_write_path(path: &[String]) -> bool {
+    if path == ["man"] {
+        // Only --output writes; classified as state-write so the
+        // global --dry-run previews instead of writing pages.
+        return true;
+    }
     matches!(
         path,
         [a, b] if (a == "profile" && b == "export")
@@ -124,7 +129,7 @@ fn device_family(path: &[String]) -> &'static str {
         | ["probe"]
         | ["device", ..]
         | ["plan", ..] => "all_supported",
-        ["cli-schema"] => "none",
+        ["cli-schema"] | ["completions"] | ["man"] | ["mcp-manifest"] => "none",
         _ => "unknown",
     }
 }
@@ -214,7 +219,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb916", "light", "effect", "play"],
-        "{device,event:effect_play_done,name,frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
+        "{device,event:effect_play_done,name,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
     ),
     (
         &["kb", "keys", "set"],
@@ -398,19 +403,19 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb916", "light", "stream"],
-        "{device,event:stream_done,frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore:[{step,command,verified}],restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:stream_done,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,restore:[{step,command,verified}],restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "gif"],
-        "{device,event:stream_done,source:{file,clip},frames_sent,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:stream_done,source:{file,clip},frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "music"],
-        "{device,event:music_done,source,audio,sample_rate,frames_sent,frames_suppressed,analyses,beats,bpm,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
+        "{device,event:music_done,source,audio,sample_rate,frames_sent,frames_suppressed,frames_flash_limited,analyses,beats,bpm,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, fps<=30, requires --yes",
     ),
     (
         &["kb916", "light", "pixel-art"],
-        "{device,event:pixelart_done,frames_sent,frames_suppressed,frames_suppressed,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, requires --yes",
+        "{device,event:pixelart_done,frames_sent,frames_suppressed,frames_flash_limited,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8, requires --yes",
     ),
     (
         &["kb916", "adv", "list"],
@@ -615,6 +620,18 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     (
         &["mouse", "set", "light", "brightness"],
         "{device,change,expected,actual,verified} — read-back verified write report; requires --yes",
+    ),
+    (
+        &["completions"],
+        "shell completion script on stdout (bash|elvish|fish|powershell|zsh) — offline, not JSON",
+    ),
+    (
+        &["man"],
+        "roff man page on stdout, or with --output DIR one .1 page per command written into DIR — offline",
+    ),
+    (
+        &["mcp-manifest"],
+        "{schema_version,kind:omg.mcp.manifest,server,tools:[{name,command,description,inputSchema,annotations:{readOnlyHint,destructiveHint},approval}]} — always JSON, offline",
     ),
     (
         &["cli-schema"],
@@ -873,6 +890,88 @@ pub(crate) fn path_suggestions(path: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// MCP-style tool manifest generated from the same clap tree +
+/// metadata tables as `cli-schema`, so it cannot drift from the CLI.
+/// Read-only tools are marked `readOnlyHint`; device writes are
+/// `destructiveHint` and carry the approval contract an MCP host must
+/// enforce before invoking them (the CLI itself still refuses writes
+/// without `--yes`, and `config apply` additionally needs the dry-run
+/// plan hash — the manifest never weakens that).
+pub(crate) fn mcp_manifest() -> Value {
+    let tools: Vec<Value> = command_paths()
+        .iter()
+        .map(|p| {
+            let doc = command_schema(p).expect("every leaf has a schema");
+            let writes = doc["writes"].as_bool().unwrap_or(false);
+            let state_write = doc["state_write"].as_bool().unwrap_or(false);
+            let mut properties = serde_json::Map::new();
+            let mut required: Vec<Value> = Vec::new();
+            if let Some(args) = doc["args"].as_array() {
+                for a in args {
+                    let name = a["name"].as_str().unwrap_or_default().to_string();
+                    let mut prop = json!({ "type": a["type"] });
+                    if let Some(d) = a.get("description") {
+                        prop["description"] = d.clone();
+                    }
+                    if let Some(e) = a.get("enum") {
+                        prop["enum"] = e.clone();
+                    }
+                    if let Some(n) = a.get("note") {
+                        prop["description"] = json!(format!(
+                            "{} ({})",
+                            prop["description"].as_str().unwrap_or_default(),
+                            n.as_str().unwrap_or_default()
+                        ));
+                    }
+                    properties.insert(name.clone(), prop);
+                    if a["required"].as_bool().unwrap_or(false) {
+                        required.push(json!(name));
+                    }
+                }
+            }
+            let approval = if writes {
+                "device write: host must obtain explicit user approval, then pass --yes; config apply also requires --approve <plan_hash> from a dry run"
+            } else if state_write {
+                "local state write: no device mutation; host approval recommended"
+            } else {
+                "read-only: no approval required"
+            };
+            json!({
+                "name": format!("omg_{}", p.join("_").replace('-', "_")),
+                "command": p.join(" "),
+                "description": doc["description"],
+                "device": doc["device"],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": false,
+                },
+                "output": doc["output"],
+                "exit_codes": doc["exit_codes"],
+                "annotations": {
+                    "readOnlyHint": !writes && !state_write,
+                    "destructiveHint": writes,
+                    "idempotentHint": !writes && !state_write,
+                    "openWorldHint": doc["device"] != "none",
+                },
+                "approval": approval,
+            })
+        })
+        .collect();
+    json!({
+        "schema_version": 1,
+        "kind": "omg.mcp.manifest",
+        "server": {
+            "name": "oh-my-gravastar",
+            "command": "omg",
+            "version": env!("CARGO_PKG_VERSION"),
+            "note": "Generated by `omg mcp-manifest` from cli-schema; do not hand-edit. Invoke tools as `omg <command> --json <args>`. Writes still require --yes (and config apply --approve <plan_hash>) at the CLI layer.",
+        },
+        "tools": tools,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,5 +1151,23 @@ mod tests {
         let cmds = idx["commands"].as_array().unwrap();
         assert_eq!(cmds.len(), command_paths().len());
         assert!(cmds.iter().any(|c| c["command"] == "kb916 set key"));
+    }
+
+    #[test]
+    fn mcp_manifest_matches_committed_copy() {
+        // docs/mcp-manifest.json is generated, never hand-edited:
+        // regenerate with `omg mcp-manifest > docs/mcp-manifest.json`.
+        let committed: Value =
+            serde_json::from_str(include_str!("../../../docs/mcp-manifest.json"))
+                .expect("docs/mcp-manifest.json parses");
+        assert_eq!(committed, mcp_manifest());
+        let tools = committed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), command_paths().len());
+        for t in tools {
+            let read_only = t["annotations"]["readOnlyHint"].as_bool().unwrap();
+            if read_only {
+                assert_eq!(t["annotations"]["destructiveHint"], false);
+            }
+        }
     }
 }

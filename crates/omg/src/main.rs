@@ -23,6 +23,7 @@ use serde_json::json;
 
 mod config;
 mod device;
+mod flash_limit;
 mod k1pro_layout;
 mod kb916_adv;
 mod kb916_doctor;
@@ -71,8 +72,29 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) allow_unknown_model: bool,
 
+    /// Photosensitivity guard for cmd-8 LED streams: cap whole-board
+    /// mean-luminance slew to this many units/second (0.0 black to
+    /// 1.0 white). Frames that would flash faster are interpolated
+    /// toward the previous frame. Applies to light stream/gif/music/
+    /// effect play and runtime sessions.
+    #[arg(long, global = true, value_name = "UNITS_PER_SEC")]
+    pub(crate) flash_limit: Option<f32>,
+
+    /// Conservative flash-limit preset (0.35 mean-luminance
+    /// units/second) for cmd-8 LED streams. An explicit
+    /// `--flash-limit` overrides this preset.
+    #[arg(long, global = true)]
+    pub(crate) reduced_motion: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    /// Resolved flash-limiter rate for stream paths (validated).
+    pub(crate) fn flash_rate(&self) -> Result<Option<f32>> {
+        flash_limit::resolve_rate(self.flash_limit, self.reduced_motion)
+    }
 }
 
 #[derive(Subcommand)]
@@ -170,6 +192,25 @@ enum Commands {
         #[command(subcommand)]
         command: runtime::RuntimeCommands,
     },
+    /// Print shell completions for `omg` to stdout (offline).
+    /// Example: `omg completions bash > ~/.local/share/bash-completion/completions/omg`
+    Completions {
+        /// Shell to generate completions for.
+        shell: clap_complete::Shell,
+    },
+    /// Generate man pages from the CLI definition (offline). Without
+    /// `--output`, the top-level `omg(1)` page is printed to stdout;
+    /// with `--output DIR`, one page per command is written into DIR.
+    Man {
+        /// Directory to write `omg.1`, `omg-<subcommand>.1`, … into.
+        #[arg(long, value_name = "DIR")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Print an MCP-style tool manifest generated from `cli-schema`
+    /// (offline, always JSON): one tool per leaf command, read-only
+    /// operations marked, writes carrying their `--yes` approval
+    /// semantics. The committed copy is docs/mcp-manifest.json.
+    McpManifest,
 }
 
 #[derive(Subcommand)]
@@ -489,6 +530,9 @@ fn cmd_dry_run(cli: &Cli, path: &[String]) -> Result<ExitCode> {
 }
 
 fn run(cli: &Cli) -> Result<ExitCode> {
+    // Validate the flash-limit flags before any device access, even
+    // on read-only commands, so a typo fails fast instead of mid-stream.
+    cli.flash_rate()?;
     if cli.dry_run {
         if let Some(path) = argv_command_path() {
             // diagnose is read-only until --output asks it to write a file.
@@ -540,6 +584,12 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Commands::Config { command } => config::run(cli, command),
         Commands::Plan { command } => plan::cmd_plan(cli, command),
         Commands::Runtime { command } => runtime::run(cli, command),
+        Commands::Completions { shell } => cmd_completions(*shell),
+        Commands::Man { output } => cmd_man(output.as_deref()),
+        Commands::McpManifest => {
+            print_json(&schema::mcp_manifest())?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -724,6 +774,57 @@ fn no_device() -> ExitCode {
 }
 
 // ── devices ────────────────────────────────────────────────────────────
+
+/// Write to stdout tolerating a closed pipe (`omg completions bash |
+/// head`) instead of panicking inside the generator.
+fn write_stdout(bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    match std::io::stdout().write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn cmd_completions(shell: clap_complete::Shell) -> Result<ExitCode> {
+    let mut cmd = schema::root_command();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "omg", &mut buf);
+    write_stdout(&buf)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_man(output: Option<&std::path::Path>) -> Result<ExitCode> {
+    match output {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            // Root page + one page per leaf command. (clap_mangen's
+            // generate_to also emits a page for every nested `help`
+            // pseudo-command — hundreds of junk pages.)
+            let mut pages: Vec<(String, clap::Command)> =
+                vec![("omg".to_string(), schema::root_command())];
+            for path in schema::command_paths() {
+                if let Some(cmd) = schema::find_command(&path) {
+                    pages.push((format!("omg-{}", path.join("-")), cmd));
+                }
+            }
+            for (name, cmd) in pages {
+                let man = clap_mangen::Man::new(cmd).title(&name);
+                let mut buf = Vec::new();
+                man.render(&mut buf)?;
+                std::fs::write(dir.join(format!("{name}.1")), buf)?;
+            }
+            println!("man pages written to {}", dir.display());
+        }
+        None => {
+            let man = clap_mangen::Man::new(schema::root_command());
+            let mut buf = Vec::new();
+            man.render(&mut buf)?;
+            write_stdout(&buf)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
 fn cmd_devices(cli: &Cli) -> Result<ExitCode> {
     let devices = find_devices()?;

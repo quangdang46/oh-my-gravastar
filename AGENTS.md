@@ -116,6 +116,12 @@ nothing internal and must never send protocol commands.
   completeness while missing a tag sends the next implementer straight
   into §Safety 7.
 
+## TUI status
+
+`omg-tui` is frozen: keep it building under workspace checks, but do
+not add features there or claim CLI parity. New surfaces land in the
+CLI (and WebHID PWA) first; see CONTRIBUTING.md.
+
 ## Checks
 
 Lean checks only — do not add heavy CI locally:

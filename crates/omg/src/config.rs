@@ -3725,6 +3725,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn committed_examples_validate() {
+        // examples/ are documentation that must stay runnable:
+        // desired-state against the device-config schema, lighting
+        // against the light-apply parser, composition against the
+        // effect parser (also covered in kb916_light tests).
+        let doc: Value =
+            serde_json::from_str(include_str!("../../../examples/desired-state.json")).unwrap();
+        assert!(
+            structural_errors(&doc).is_empty(),
+            "{:?}",
+            structural_errors(&doc)
+        );
+    }
+
+    #[test]
     fn get_macro_step_key_kind_roundtrips() {
         let s = macro916::MacroStep {
             action: 0,

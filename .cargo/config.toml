@@ -1,0 +1,7 @@
+# Keep dependency resolution honest about the workspace MSRV
+# (rust-version = "1.85" in Cargo.toml): when updating, prefer the
+# newest versions that still build on Rust 1.85 instead of silently
+# raising the effective MSRV through the lockfile. The `msrv` CI job
+# enforces this.
+[resolver]
+incompatible-rust-versions = "fallback"
