@@ -5,11 +5,15 @@ form lives at `schemas/device-config.schema.json` (JSON Schema Draft
 2020-12, exercised by `schemas/test_schema.py`, mirrored into CI) and the
 Rust CLI now consumes it: `omg config schema` prints the artifact,
 `omg config validate <file>` runs offline structural validation with all
-errors + JSON paths, `omg config get [--layer N] [--system N]` dumps the
-connected khub916 device's current state as a schema-valid document
-(the `keymap` section is the single `(layer, system)` table selected by
-the flags; macro entries containing opaque `StepKind::Other` steps and
-out-of-schema-range light fields are omitted with a stderr warning),
+errors + JSON paths, `omg config get [--layer N] [--system N]` dumps a connected
+config-capable device's current state (khub916 / compx / he-v2;
+`--device` selects when several families are present) as a schema-valid
+document (khub916 `keymap` is the single `(layer, system)` table
+selected by the flags, plus decodable `advanced_keys`; compx emits
+settings/lighting replace form; he-v2 emits settings incl. perf
+overrides + lighting areas/palette. Unrepresentable live values —
+opaque macro steps, out-of-schema fields, orphan adv bindings — are
+omitted with a warning, never clamped or guessed),
 `omg config diff <file>` prints leaf `{path, doc, device}` differences
 against live state (exit 1 on any diff), `omg config verify <file>`
 adds the apply-coverage report (`not_applied` sections apply cannot
@@ -17,16 +21,25 @@ lower) and exits 0 only
 when the device already matches, and `omg config apply <file>
 [--dry-run|--yes]` binds the device, runs layer-2 semantic checks
 (slot conflicts, opaque-step preservation, capability gating) and
-prints a per-section plan. **Apply coverage today:** compx `settings`/`lighting` `replace`,
-khub916 `keymap` patch/replace, `macros`, `lighting`, and `settings.sleep_seconds`.
-Everything else is reported `not_applied` with an explicit reason — a
-schema-valid document is never reported as apply-able. The Web validator
-(AJV) and the remaining section lowerings are still pending. JSON Schema
+prints a per-section plan. **CLI apply coverage today:** compx
+`settings`/`lighting` patch (read-merge overlay, merged result
+identity-validated) + replace, khub916 `keymap` patch/replace,
+`macros`, `lighting`, `settings.sleep_seconds`, `advanced_keys`
+(chained planners, idempotent; cmd-18 history persistence unconfirmed,
+bead dd0 — unverified reports `applied_unverified`), and he-v2
+`settings` (polling/os/sleep/perf) + `lighting` through
+`he_plan`/`he_apply`. he-v2 `keymap` remains `not_applied` (proto row
+writes hardware-unverified). Everything else is reported `not_applied`
+with an explicit reason — a schema-valid document is never reported as
+apply-able. Web Custom config lowers the khub916 subset incl.
+`advanced_keys`; compx/he-v2 report `not_applied` there (no such
+session in Custom config; use the CLI). JSON Schema
 validity is **structural only**: protocol /
 capability gating, base-read checks, keymap-slot conflict detection and
 read-back verify are the apply engine's job (layer 2, §8) and are *not*
-expressible here — e.g. an HE `keymap` document or a Compx `patch` can be
-schema-valid while being unappliable today. This is P0 groundwork
+expressible here — e.g. an HE `keymap` document can be schema-valid
+while being unappliable, and a Compx `patch` is appliable in the CLI
+but not in Web Custom config. This is P0 groundwork
 referenced from `docs/cli-flag-inventory.md`; it generalizes three formats
 that **do** exist and are shipped, rather than
 inventing a config shape from nothing:
@@ -163,11 +176,11 @@ before sending it (layer 2, §8).
 
 | Section | khub916 | he-v2 | compx | sparkplayjoy |
 |---|---|---|---|---|
-| `keymap` | patch + replace (§3) | replace shape defined, **no write path** — apply always rejects until `HeWrite::Keymap` exists | rejected (unknown property) | rejected |
-| `lighting` | patch only, no `mode` (§4 — it *is* `lighting-schema.md`) | patch only, no `mode` | patch + replace (`mode` required); **patch is schema-valid but apply-rejected** until a read-merge path exists (§10.4) | rejected |
+| `keymap` | patch + replace (§3) | replace shape defined, **config lowering not implemented** — proto row writes exist but are hardware-unverified with no whole-table preservation proof; apply reports `not_applied` | rejected (unknown property) | rejected |
+| `lighting` | patch only, no `mode` (§4 — it *is* `lighting-schema.md`) | patch only, no `mode` — CLI lowers via `he_plan`/`he_apply` (web: `not_applied`, no HE session) | patch + replace (`mode` required); CLI patch read-merges onto live light (web: `not_applied`, no Compx session) | rejected |
 | `macros` | patch only, no `mode` (§5; no `delete` in v1) | rejected | rejected | rejected |
 | `advanced_keys` | patch only, no `mode` (§6) | rejected — HE `hk` modes are a separate future `hk` section (D6) | rejected | rejected |
-| `settings` | patch only, no `mode` (§7 — one field today) | patch only, no `mode` | patch + replace (`mode` required); **patch is schema-valid but apply-rejected** until a read-merge path exists (§10.4) | rejected |
+| `settings` | patch only, no `mode` (§7 — one field today) | patch only, no `mode` — CLI lowers polling/os/sleep/perf (web: `not_applied`) | patch + replace (`mode` required); CLI patch read-merges + validates merged result (web: `not_applied`) | rejected |
 
 "patch only, no `mode`" means the section object has no `mode` key at all —
 writing one is an unknown-property error (D1/D8). "patch + replace" means
@@ -193,17 +206,23 @@ Replaceability rationale (D3):
   protocol has **no delete** (vendor has none either — `kb916_adv.rs`
   header), and the history blob is written whole via cmd 18. "Replace"
   would silently leave stale history slots behind.
-- **he-v2 `keymap`** — no `HeWrite::Keymap` variant exists; `he_plan`
-  explicitly notes "the proto has no keymap write API (03 02/03 04 are
-  documented but unimplemented)". The section shape mirrors `profile
-  export`'s `keymap` array so `config export`/`validate` can round-trip
-  it, but every apply attempt is rejected at layer 2.
-- **compx** — `mouse_config_from_json` is all-or-nothing today, so
-  `settings`/`lighting` `replace` maps 1:1 onto shipped code. `patch` is
-  defined in the schema but **not implementable yet**: there is no
-  partial-config path and no read-merge in `mouse_config_from_json` — the
-  engine must read `mouse_state().config` and merge before this is usable
-  (open question §10.4).
+- **he-v2 `keymap`** — proto row-write APIs exist but are
+  hardware-unverified and lack a whole-table preservation proof for
+  desired-state config, so config lowering stays `not_applied`. The
+  section shape mirrors `profile export`'s `keymap` array for
+  validate/diff round-trips.
+- **he-v2 `settings`/`lighting`** — CLI lowers through
+  `profile::he_plan`/`he_apply`: perf default+overrides expand over
+  physical slots (switch echo fields carried, ranges validated),
+  lighting read-merges per area, palette replaces only at exactly 8.
+  Any plan note aborts the section before writes; polling restart may
+  report unverified. Web has no HE session in Custom config.
+- **compx** — CLI `patch` read-merges onto the live config/light
+  (`mouse_settings_overlay` / `mouse_lighting_overlay`, strict
+  narrowing, no silent defaults), identity-validates the merged
+  result (`mouse_validate`: stage bounds, active DPI on-grid) before
+  any write, and verifies read-back. `replace` requires every field.
+  Web has no Compx mouse session in Custom config.
 - **sparkplayjoy** — read-only protocol (`SPARK_WRITE_SKIP`); any section
   is rejected.
 - **khub916 wireless** (`DeviceKind::Khub916Wireless`) — `kb916_session`
@@ -404,11 +423,8 @@ Generalizes the `light` object inside `mouse_config_from_json`. `mode` is
   object. `speed`/`brightness` are 1–9 here (the `mouse set light`
   writable range); note `mouse_validate` in `profile.rs` accepts 0–9 —
   the stricter CLI range is what the schema encodes.
-- `mode: "patch"` — every sub-field optional. **Schema-valid but
-  apply-rejected today**: the shipped parser has no partial form; the
-  engine must read `mouse_state().config` and merge first (open question
-  §10.4). JSON Schema validity must never be read as apply-ability — the
-  capability gate (§8, layer 2) is what rejects it.
+- `mode: "patch"` — every sub-field optional; CLI read-merges onto
+  the live light and verifies read-back (web: `not_applied`).
 - The effect-mode field is named `mode_id` (u8, `0..=6` per
   `MouseLight::Mode`) to avoid colliding with the section's own required
   `mode` (D1) — same `*_id` convention `profile.rs::perf_json` already
@@ -520,10 +536,15 @@ needs the tag). Per-key field names:
   `last|key-a|key-b|cancel` — same set as `parse_direction`).
 - `tgl`: `key`, `toggle`.
 
-Each entry lowers to one `advkey::plan_*` + the vendor's two writes
+Entries are planned chained in memory (`advkey::plan_*` over a
+double-read-validated history blob + guarded arg-0 keymap; opaque or
+already-bound targets abort before any write), already-converged
+entries are no-ops, and the batch lands as ONE vendor write pair
 (keymap arg 0 via `write_key_configuration`, then history blob via
-`write_adv_key_config`), both read-back verified — exactly what
-`kb916 adv set` does today.
+`write_adv_key_config`). `config get` decodes representable bindings
+back into this section (unrepresentable ones stay raw in `keymap` with
+a warning). Web Custom config mirrors this lowering, with an
+`advkey` snapshot section for rollback.
 
 Caveats the apply preview must surface (not just doc comments, per
 `docs/SAFETY-SPEC.md` §2):
@@ -679,13 +700,12 @@ Field names otherwise match the shipped Rust struct on purpose. `mode` is
   `current_stage` 0–7, `debounce` 0–15, `sleep` ∈ `pm::SLEEP_TIMES`
   raw values {1,3,6,12,18,30,60,90} (a wire byte, **not** the seconds
   list `mouse set sleep` takes), `sensor_mode` ∈ {0,1}, `lod` validated
-  against the sensor's table (layer 2). `current_stage < stage_count` is
-  **not** an invariant the shipped code enforces — `mouse_validate` only
-  bounds each field independently — so the schema does not express it
-  either; whether it *should* be one is an engine decision (§10).
-- `mode: "patch"` — any subset of the fields. Same caveat as mouse
-  lighting: not implementable until the engine gains a read-merge path
-  (§10.4).
+  against the sensor's table (layer 2). `current_stage < stage_count`
+  and active-stage DPI on the 50-step grid within sensor max **are**
+  enforced by `mouse_validate` on the merged result (layer 2), though
+  the schema cannot express them.
+- `mode: "patch"` — any subset of the fields; CLI read-merges onto
+  the live config and validates the merged whole before writing.
 - `button.kind` uses the same string tokens as `mouse set button`
   (`disabled|mouse|dpi|shortcut|macro`), not the raw `pm::BUTTON_*`
   byte constants — keeps the config human-writable. `param` is optional;
@@ -764,19 +784,27 @@ there's a specific document shape to apply it to:
   rejection) so the checks cannot drift apart. The capability gate is
   pinned the same way for the khub916 subset via
   `schemas/fixtures/plan-cases.json` (consumed by `plan_sections` tests
-  and `planConfigSections` smoke); compx expectations legitimately
-  differ — the web app has no Compx write path. The Web
-  guided apply (`web/src/config-apply.ts` + the Custom config page)
-  lowers the same khub916 subset through the safety transaction layer
-  (confirm = approval, SnapshotStore restore point, journal,
-  stop-on-first-failure); compx/he-v2 sections report `not_applied`
-  there exactly as the CLI does.
-- ~~No `omg config` command~~ — shipped as `omg config schema|validate|apply`
+  and `planConfigSections` smoke); compx/he-v2 expectations
+  legitimately differ — the CLI lowers them, the web app has no
+  Compx/HE session in Custom config and reports `not_applied` with
+  that reason. The Web guided apply (`web/src/config-apply.ts` + the
+  Custom config page) lowers the khub916 subset incl. `advanced_keys`
+  through the safety transaction layer (confirm = approval,
+  SnapshotStore restore point incl. `advkey` history section, journal,
+  stop-on-first-failure).
+- ~~No `omg config` command~~ — shipped as `omg config
+  schema|validate|get|diff|verify|apply|rollback`
   (`crates/omg/src/config.rs`). Apply lowering exists for: compx
-  `settings`/`lighting` `replace`, khub916 `keymap` patch/replace,
-  `macros` (with the `StepKind::Other` fail-closed guard and post-write
-  entry comparison), `macros[].bind`, `lighting` (via the verified
-  `kb916 light apply` sequence), and `settings.sleep_seconds`.
+  `settings`/`lighting` patch (read-merge) + replace, khub916
+  `keymap` patch/replace, `macros` (with the `StepKind::Other`
+  fail-closed guard and post-write entry comparison), `macros[].bind`,
+  `lighting` (via the verified `kb916 light apply` sequence),
+  `settings.sleep_seconds`, `advanced_keys` (idempotent; cmd-18
+  unverified honesty), and he-v2 `settings`/`lighting`/perf.
+  `get`/`diff`/`verify` dispatch by the doc's protocol
+  (khub916/compx/he-v2) and refuse vid/pid mismatch; diff is a literal
+  leaf comparison against the replace/override form `get` emits, so a
+  semantically-converged patch doc may still diff.
   Every other section reports `not_applied` with an explicit reason.
   `apply --yes` captures a read-only snapshot of every section BEFORE
   the first write and persists it as `<id>.snapshots.json` — if the
@@ -824,8 +852,7 @@ there's a specific document shape to apply it to:
 3. HE `hk` section shape — separate section name (`hk`) chosen by D6, but
    per-mode field details (`--kcs`/`--trps`/`--dbs`/`--time`/`--delay`/
    `--row2`/`--col2` across 7 modes) need their own pass.
-4. Mouse `patch` mode — schema defines it, but the apply engine needs a
-   read-merge path (`mouse_state().config` → merge → `mouse_config_from_json`
-   shape) before patch applies can be honest. Until then layer 2 rejects
-   `mode: "patch"` for `compx` lighting/settings.
+4. ~~Mouse `patch` mode~~ — done in the CLI (read-merge overlay +
+   merged validation + verified read-back). Web Custom config still
+   has no Compx session, so compx sections report `not_applied` there.
 5. Whether `omg plan` wraps or is superseded by this envelope (§9).

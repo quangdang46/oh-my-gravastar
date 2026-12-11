@@ -137,7 +137,7 @@ export interface SetAdvOp extends AgentOpBase {
   direction?: number;
 }
 
-export const SNAPSHOT_SECTION_NAMES = ['keymap', 'lighting', 'macro', 'profile'] as const;
+export const SNAPSHOT_SECTION_NAMES = ['keymap', 'lighting', 'macro', 'profile', 'advkey'] as const;
 
 export interface RestoreSnapshotOp extends AgentOpBase {
   op: 'restore_snapshot';

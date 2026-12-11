@@ -44,10 +44,10 @@ function check(name: string, cond: boolean, extra = ''): void {
   check('khub916 keymap patch planned', p[0]!.status === 'planned');
 }
 {
-  const p = planConfigSections(doc({ lighting: {}, advanced_keys: {} }));
+  const p = planConfigSections(doc({ lighting: {}, advanced_keys: [{ kind: 'tgl', key: 1, toggle: 2 }] }));
   check(
-    'khub916 lighting planned, advanced_keys not_applied',
-    p[0]!.status === 'planned' && p[1]!.status === 'not_applied' && /not yet wired/.test(p[1]!.detail),
+    'khub916 lighting + advanced_keys planned',
+    p[0]!.status === 'planned' && p[1]!.status === 'planned',
   );
 }
 {
@@ -57,8 +57,8 @@ function check(name: string, cond: boolean, extra = ''): void {
     settings: { mode: 'patch' },
   });
   check(
-    'compx patch rejected',
-    p[0]!.status === 'not_applied' && /read-merge/.test(p[0]!.detail),
+    'compx patch web not_applied (CLI read-merge)',
+    p[0]!.status === 'not_applied' && /no Compx mouse session/.test(p[0]!.detail) && /omg config apply/.test(p[0]!.detail),
   );
 }
 {
@@ -71,7 +71,19 @@ function check(name: string, cond: boolean, extra = ''): void {
     });
     if (p[0]!.status !== 'not_applied') gated = false;
   }
-  check('he-v2 and sparkplayjoy gated', gated);
+  check('he-v2 and sparkplayjoy gated in web', gated);
+  const he = planConfigSections({
+    schema_version: 1,
+    device: { protocol: 'he-v2', vid: 1, pid: 2 },
+    settings: {}, lighting: {}, keymap: { mode: 'replace' },
+  });
+  check(
+    'he-v2 web reasons split (CLI lowers settings/lighting, keymap unwired)',
+    he.every((x) => x.status === 'not_applied') &&
+      /no HE session/.test(he.find((x) => x.name === 'settings')!.detail) &&
+      /hardware-unverified/.test(he.find((x) => x.name === 'keymap')!.detail),
+    JSON.stringify(he),
+  );
 }
 
 // ── configSemanticErrors ──
@@ -122,11 +134,13 @@ interface MockSession extends ConfigSession {
     writeKeymap: unknown[][];
     writeMacroRegion: number;
     writeProfile: number;
+    writeKeyConfiguration: number[][];
+    writeAdvKeyConfig: number;
   };
 }
 
 function mockSession(over: Partial<ConfigSession> = {}): MockSession {
-  const calls = { writeKeymap: [] as unknown[][], writeMacroRegion: 0, writeProfile: 0 };
+  const calls = { writeKeymap: [] as unknown[][], writeMacroRegion: 0, writeProfile: 0, writeKeyConfiguration: [] as number[][], writeAdvKeyConfig: 0 };
   return {
     calls,
     keyValues: async () => Array.from({ length: 126 }, (_, i) => [4, 5, 6][i] ?? 0),
@@ -148,6 +162,15 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
     customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
     writeCustomLightColors: async () => ({ verified: true }),
     writeLightData: async () => ({ verified: true }),
+    advKeyConfig: async () => new Uint8Array(512),
+    writeKeyConfiguration: async (v: readonly number[]) => {
+      calls.writeKeyConfiguration.push([...v]);
+      return { verified: true };
+    },
+    writeAdvKeyConfig: async () => {
+      calls.writeAdvKeyConfig++;
+      return { verified: true };
+    },
     ...over,
   };
 }
@@ -229,6 +252,50 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
   check('sleep writes profile blob', s.calls.writeProfile === 1);
 }
 
+{
+  // advanced_keys → one adv_write op; vendor pair cmd3 keymap + cmd18 history.
+  const s = mockSession();
+  const ops = configToOps(
+    doc({ advanced_keys: [{ kind: 'mt', key: 1, tap: '0x00070005', hold: '0x00070006', time_ms: 200 }] }),
+    s,
+  );
+  check('advanced_keys → one adv_write op', ops.length === 1 && ops[0]!.type === 'adv_write' && ops[0]!.section === 'advanced_keys');
+  const out = (await ops[0]!.apply()) as { verified?: boolean };
+  check(
+    'adv apply writes keymap+history pair',
+    out.verified === true && s.calls.writeKeyConfiguration.length === 1 && s.calls.writeAdvKeyConfig === 1 &&
+      (s.calls.writeKeyConfiguration[0]![1]! >>> 24) === 0x21,
+    JSON.stringify(s.calls),
+  );
+  const missing = missingSnapshotSections(ops, { sections: { keymap: { '0': [1] } } });
+  check('adv op needs keymap+advkey snapshot', missing.join(',') === 'advkey', missing.join(','));
+}
+{
+  // Converged adv doc is a no-op: feed back the planned state.
+  let blob = new Uint8Array(512);
+  let km: number[] = [];
+  const s = mockSession({
+    advKeyConfig: async () => blob.slice(),
+    writeKeyConfiguration: async (v: readonly number[]) => { km = [...v]; s.calls.writeKeyConfiguration.push([...v]); return { verified: true }; },
+    writeAdvKeyConfig: async (b: Uint8Array) => { blob = b.slice(); s.calls.writeAdvKeyConfig++; return { verified: true }; },
+    keyValues: async () => (km.length ? km.slice() : Array.from({ length: 126 }, (_, i) => [4, 5, 6][i] ?? 0)),
+  });
+  const d = doc({ advanced_keys: [{ kind: 'socd', key_a: 1, key_b: 2, direction: 'last' }] });
+  await configToOps(d, s)[0]!.apply();
+  const writesAfterFirst = s.calls.writeKeyConfiguration.length + s.calls.writeAdvKeyConfig;
+  const out = (await configToOps(d, s)[0]!.apply()) as { verified?: boolean };
+  check(
+    'converged advanced_keys writes nothing',
+    out.verified === true && s.calls.writeKeyConfiguration.length + s.calls.writeAdvKeyConfig === writesAfterFirst,
+  );
+}
+{
+  // Unverified cmd-18 history is returned honestly (transaction stops).
+  const s = mockSession({ writeAdvKeyConfig: async () => ({ verified: false }) });
+  const ops = configToOps(doc({ advanced_keys: [{ kind: 'tgl', key: 1, toggle: 2 }] }), s);
+  const out = (await ops[0]!.apply()) as { verified?: boolean };
+  check('unverified adv history reported, not success', out.verified === false);
+}
 {
   const ops = configToOps(
     {

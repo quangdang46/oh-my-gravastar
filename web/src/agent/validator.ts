@@ -82,7 +82,7 @@ function opCapabilities(op: AgentOp): CapabilityKey[] {
       // write — no dedicated matrix key; policy still gates them L2.
       return [];
     case 'restore_snapshot':
-      return (op.sections ?? ['keymap', 'lighting', 'macro', 'profile']).flatMap((s) => {
+      return (op.sections ?? ['keymap', 'lighting', 'macro', 'profile', 'advkey']).flatMap((s) => {
         if (s === 'keymap') return ['keymap' as CapabilityKey];
         if (s === 'lighting') return ['lighting_effects' as CapabilityKey];
         if (s === 'macro') return ['macro' as CapabilityKey];
@@ -311,7 +311,7 @@ function conflictChecks(
       plan.ops.forEach((pop, i) => {
         if (pop.op.op !== 'restore_snapshot') return;
         const who = `op '${pop.op.id ?? `${pop.op.op}#${i}`}'`;
-        for (const s of pop.op.sections ?? ['keymap', 'lighting', 'macro', 'profile']) {
+        for (const s of pop.op.sections ?? ['keymap', 'lighting', 'macro', 'profile', 'advkey']) {
           const prev = seen.get(s);
           if (prev) {
             warnings.push(

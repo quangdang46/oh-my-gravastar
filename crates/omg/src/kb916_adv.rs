@@ -143,7 +143,7 @@ fn read_state(kb: &mut omg_proto_khub916::Khub916) -> Result<(Vec<u8>, Vec<u32>)
 /// Two disagreeing reads abort; stable content (even mid-window stable
 /// garbage) cannot be distinguished here, hence the double-read is the
 /// documented ceiling of this gate until bead dd0 resolves cmd-18.
-fn read_validated_blob(kb: &mut omg_proto_khub916::Khub916) -> Result<Vec<u8>> {
+pub(crate) fn read_validated_blob(kb: &mut omg_proto_khub916::Khub916) -> Result<Vec<u8>> {
     let first = kb.adv_key_config()?;
     advkey::validate_blob_base(&first)?;
     let second = kb.adv_key_config()?;
@@ -259,7 +259,7 @@ fn print_list_human(blob: &[u8], keymap: &[u32]) {
 
 // ── Direction parsing ────────────────────────────────────────────────────
 
-fn parse_direction(s: &str) -> Result<u8> {
+pub(crate) fn parse_direction(s: &str) -> Result<u8> {
     let t = s.trim().to_ascii_lowercase();
     match t.as_str() {
         "0" | "last" | "last-input" | "lastinputpriority" => Ok(0),

@@ -16,6 +16,7 @@ import { hexToBytes } from './validation.ts';
 import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
 import { LIGHT_DATA_BYTES, PROFILE_BYTES } from '../proto/khub916.ts';
 import { MACRO_REGION_BYTES, parseMacroRegion } from '../proto/macro916.ts';
+import { ADV_BLOB_BYTES } from '../proto/advkey916.ts';
 import {
   runTransaction,
   type PlannedOp,
@@ -48,6 +49,8 @@ export interface RestoreWriter {
   writeCustomLightColors?(colors: readonly SnapshotRgb[]): Promise<WriteOutcomeLike>;
   writeMacroRegion?(data: Uint8Array): Promise<WriteOutcomeLike>;
   writeProfile?(blob: Uint8Array): Promise<WriteOutcomeLike>;
+  writeKeyConfiguration?(values: readonly number[]): Promise<WriteOutcomeLike>;
+  writeAdvKeyConfig?(blob: Uint8Array): Promise<WriteOutcomeLike>;
 }
 
 export interface RestoreOptions extends TransactionOptions {
@@ -59,7 +62,7 @@ export interface RestoreOptions extends TransactionOptions {
   allowDifferentModel?: boolean;
   /**
    * Sections to restore; default = every section present in the
-   * snapshot. Order is fixed: keymap → lighting → macro → profile.
+   * snapshot. Order is fixed: keymap → lighting → macro → profile → advkey.
    */
   sections?: readonly SnapshotSectionName[];
 }
@@ -103,7 +106,7 @@ export function restoreSkipped(
   return out;
 }
 
-const SECTION_ORDER: readonly SnapshotSectionName[] = ['keymap', 'lighting', 'macro', 'profile'];
+const SECTION_ORDER: readonly SnapshotSectionName[] = ['keymap', 'lighting', 'macro', 'profile', 'advkey'];
 
 function needWriter<T>(fn: T | undefined, name: string): T {
   if (fn === undefined) {
@@ -256,6 +259,31 @@ export function planRestore(
       apply: async () => {
         const w = needWriter(writer.writeProfile, 'profile');
         return w.call(writer, hexExact(s.profile, PROFILE_BYTES, 'profile blob'));
+      },
+    });
+  }
+
+  if (wanted.has('advkey') && s.advkey !== undefined) {
+    // Vendor order for adv state: arg-0 keymap bindings first (cmd 3
+    // 0/2 channel), then the history blob (cmd 18). The keymap half
+    // comes from the snapshot's arg-0 table; without it the history
+    // alone cannot restore bindings, so fail honestly pre-write.
+    ops.push({
+      type: 'adv_write',
+      section: 'advkey',
+      label: 'advanced-key bindings + history blob',
+      apply: async () => {
+        const blob = hexExact(s.advkey, ADV_BLOB_BYTES, 'advanced-key history');
+        const arg0 = s.keymap?.['0'];
+        if (!arg0) {
+          throw new Error('restore: snapshot has no arg-0 keymap table for advanced-key bindings — nothing was sent');
+        }
+        const table = guardKeymapBase(arg0, { arg: 0 });
+        const writeKm = needWriter(writer.writeKeyConfiguration, 'key-configuration');
+        const km = await writeKm.call(writer, table);
+        if (km.verified === false) return km;
+        const writeBlob = needWriter(writer.writeAdvKeyConfig, 'adv-key-config');
+        return writeBlob.call(writer, blob);
       },
     });
   }

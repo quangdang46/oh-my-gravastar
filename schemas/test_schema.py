@@ -70,7 +70,7 @@ VALID = {
     "he lighting": doc(HE, lighting={
         "areas": [{"area": 0, "on": True, "mode": 2, "brightness": 50,
                    "speed": 4, "direction": "fwd", "color_index": 0,
-                   "palette": ["#ff0000"]}],
+                   "palette": ["#ff0000"] * 8}],
     }),
     "he settings + perf": doc(HE, settings={
         "polling_hz": 1000, "os": "windows", "lighting_sleep_minutes": 5,
@@ -242,6 +242,7 @@ INVALID = {
     "mouse settings patch no fields": doc(MOUSE, settings={"mode": "patch"}),
     "khub lighting keys empty": doc(KHUB, lighting={"keys": {}}),
     "he lighting area no fields": doc(HE, lighting={"areas": [{"area": 0}]}),
+    "he palette not exactly 8": doc(HE, lighting={"areas": [{"area": 0, "palette": ["#ff0000"]}]}),
 }
 
 # fix the intentional schema_version=2 case

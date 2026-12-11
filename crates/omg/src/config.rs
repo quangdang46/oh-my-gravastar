@@ -58,15 +58,13 @@ pub enum ConfigCommands {
         #[arg(long)]
         approve: Option<String>,
     },
-    /// Read the connected khub916 device's current state as a
-    /// desired-state document (the `get` half of the config loop:
-    /// get → edit → validate → apply → rollback). Emits every section
-    /// the device can represent in `device-config.schema.json`:
-    /// `settings.sleep_seconds`, `lighting` scalars, one `keymap`
-    /// table, and decodable `macros` entries. The doc format carries a
-    /// single `keymap` section, so `--layer`/`--system` select which
-    /// (layer, system) arg is dumped (default 0/0 — the main layer).
-    /// Always JSON on stdout.
+    /// Read a connected config-capable device's current state as a
+    /// desired-state document (khub916 / compx / he-v2; `--device`
+    /// selects when several families are present). Emits every section
+    /// the device can represent in `device-config.schema.json`;
+    /// unrepresentable live values are omitted with a warning, never
+    /// clamped or guessed. `--layer`/`--system` select the khub916
+    /// keymap table dumped (default 0/0). Always JSON on stdout.
     Get {
         /// Keymap layer bits 0-1 of the arg to dump (0-3).
         #[arg(long, default_value_t = 0)]
@@ -75,23 +73,25 @@ pub enum ConfigCommands {
         #[arg(long, default_value_t = 0)]
         system: u8,
     },
-    /// Diff a desired-state document against the connected khub916
-    /// device's live state (the doc `config get` would emit). Prints a
+    /// Diff a desired-state document against the live state of the
+    /// device its `device` block names (khub916 / compx / he-v2).
+    /// Prints a
     /// JSON array of leaf differences `{path, doc, device}`; exits 0
     /// when the doc matches live state, 1 when differences exist.
-    /// `--layer`/`--system` select the live keymap table, same as get.
+    /// `--layer`/`--system` select the khub916 live keymap table.
     Diff {
         /// Desired-state JSON document to compare.
         file: PathBuf,
-        /// Keymap layer bits 0-1 of the live table to compare (0-3).
+        /// khub916 keymap layer bits 0-1 of the live table to compare (0-3).
         #[arg(long, default_value_t = 0)]
         layer: u8,
-        /// Keymap system/layout bit of the live table to compare (0-1).
+        /// khub916 keymap system/layout bit of the live table to compare (0-1).
         #[arg(long, default_value_t = 0)]
         system: u8,
     },
-    /// Verify a desired-state document against the connected khub916
-    /// device: structural validation, per-section apply coverage
+    /// Verify a desired-state document against the device its
+    /// `device` block names (khub916 / compx / he-v2): structural
+    /// validation, per-section apply coverage
     /// (`not_applied` sections are reported — apply cannot lower them),
     /// and a leaf diff vs live state. Prints a JSON report; exits 0
     /// only when the device already matches every section the doc
@@ -100,10 +100,10 @@ pub enum ConfigCommands {
     Verify {
         /// Desired-state JSON document to verify.
         file: PathBuf,
-        /// Keymap layer bits 0-1 of the live table to compare (0-3).
+        /// khub916 keymap layer bits 0-1 of the live table to compare (0-3).
         #[arg(long, default_value_t = 0)]
         layer: u8,
-        /// Keymap system/layout bit of the live table to compare (0-1).
+        /// khub916 keymap system/layout bit of the live table to compare (0-1).
         #[arg(long, default_value_t = 0)]
         system: u8,
     },
@@ -221,13 +221,11 @@ fn plan_sections(doc: &Value) -> Vec<SectionPlan> {
         };
         let mode = section.get("mode").and_then(Value::as_str).unwrap_or("");
         let (ok, why) = match (protocol, key, mode) {
-            // compx: full-config replace only (patch needs read-merge).
-            ("compx", "settings", "replace") => (true, ""),
-            ("compx", "lighting", "replace") => (true, ""),
-            ("compx", _, "patch") => (
-                false,
-                "patch mode is schema-valid but apply-rejected: no read-merge path yet",
-            ),
+            // compx: patch is read-merge overlay onto the live config
+            // (mouse_settings_overlay / mouse_lighting_overlay), the
+            // merged result identity-validated before any write.
+            ("compx", "settings", "replace" | "patch") => (true, ""),
+            ("compx", "lighting", "replace" | "patch") => (true, ""),
             // khub916 wired paths.
             ("khub916", "keymap", "patch") | ("khub916", "keymap", "replace") => (true, ""),
             ("khub916", "macros", "") => (true, ""),
@@ -236,12 +234,22 @@ fn plan_sections(doc: &Value) -> Vec<SectionPlan> {
             // (docs/device-config-schema.md §4) — lowered through the same
             // verified cmd 6→4→10 sequence.
             ("khub916", "lighting", _) => (true, ""),
-            ("khub916", "advanced_keys", _) => (
+            // advanced_keys: advkey::plan_* chained in memory, then the
+            // vendor two writes (cmd 3 keymap, cmd 18 history). History
+            // persistence is unconfirmed (bead dd0) — an unverified
+            // cmd-18 read-back reports applied_unverified, never success.
+            ("khub916", "advanced_keys", _) => (true, ""),
+            // he-v2: settings (polling/os/sleep/perf) and lighting lower
+            // through profile::he_plan/he_apply (read-back verified;
+            // polling restart may report unverified). Keymap stays
+            // not_applied: proto row writes exist but are
+            // hardware-unverified with no whole-table preservation proof.
+            ("he-v2", "settings", _) | ("he-v2", "lighting", _) => (true, ""),
+            ("he-v2", "keymap", _) => (
                 false,
-                "advanced_keys apply lowering not yet wired to desired-state",
+                "he-v2 keymap config lowering not implemented (proto row writes are hardware-unverified)",
             ),
-            // he-v2: no write path exists for keymap; other sections not lowered yet.
-            ("he-v2", _, _) => (false, "he-v2 apply lowering not yet implemented"),
+            ("he-v2", _, _) => (false, "no apply path for this section/protocol"),
             // sparkplayjoy: read-only.
             ("sparkplayjoy", _, _) => (false, "sparkplayjoy is read-only"),
             _ => (false, "no apply path for this section/protocol"),
@@ -391,6 +399,49 @@ fn semantic_errors(doc: &Value) -> Result<Vec<String>> {
             }
         }
     }
+    if protocol == "he-v2" {
+        if let Some(areas) = doc
+            .get("lighting")
+            .and_then(|l| l.get("areas"))
+            .and_then(Value::as_array)
+        {
+            let mut seen = BTreeSet::new();
+            for a in areas {
+                let area = a["area"].as_u64().unwrap_or(u64::MAX);
+                if !seen.insert(area) {
+                    errs.push(format!("lighting: duplicate area {area}"));
+                }
+                if let Some(pal) = a.get("palette").and_then(Value::as_array) {
+                    if pal.len() != 8 {
+                        errs.push(format!(
+                            "lighting area {area}: palette has {} colours (need exactly 8)",
+                            pal.len()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(overrides) = doc
+            .get("settings")
+            .and_then(|st| st.get("perf"))
+            .and_then(|pf| pf.get("overrides"))
+            .and_then(Value::as_array)
+        {
+            let mut seen = BTreeSet::new();
+            for o in overrides {
+                let key = (
+                    o["row"].as_u64().unwrap_or(u64::MAX),
+                    o["col"].as_u64().unwrap_or(u64::MAX),
+                );
+                if !seen.insert(key) {
+                    errs.push(format!(
+                        "settings.perf: duplicate override row {} col {}",
+                        key.0, key.1
+                    ));
+                }
+            }
+        }
+    }
     if protocol == "sparkplayjoy"
         && doc.as_object().is_some_and(|o| {
             ["keymap", "lighting", "settings", "macros", "advanced_keys"]
@@ -434,11 +485,18 @@ fn mouse_settings_overlay(
     set!(angle_snap, bool);
     set!(ripple, bool);
     set!(light_off_moving, bool);
+    // Fail-closed narrowing: a mistyped/oversized number is an error,
+    // never a truncated or zeroed field (§Safety 6/7).
+    let narrow_usize = |key: &str, v: &Value| -> Result<usize> {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("settings.{key}: not a non-negative integer"))
+    };
     if let Some(v) = s.get("stage_count") {
-        want.stage_count = v.as_u64().unwrap_or(0) as usize;
+        want.stage_count = narrow_usize("stage_count", v)?;
     }
     if let Some(v) = s.get("current_stage") {
-        want.current_stage = v.as_u64().unwrap_or(0) as usize;
+        want.current_stage = narrow_usize("current_stage", v)?;
     }
     if let Some(dpi) = s.get("dpi").and_then(Value::as_array) {
         if dpi.len() > want.dpi.len() {
@@ -449,7 +507,10 @@ fn mouse_settings_overlay(
             );
         }
         for (i, v) in dpi.iter().enumerate() {
-            want.dpi[i] = v.as_u64().unwrap_or(0) as u32;
+            want.dpi[i] = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| anyhow::anyhow!("settings.dpi[{i}]: not a u32"))?;
         }
     }
     if let Some(colors) = s.get("dpi_colors").and_then(Value::as_array) {
@@ -461,15 +522,21 @@ fn mouse_settings_overlay(
             );
         }
         for (i, v) in colors.iter().enumerate() {
-            want.dpi_colors[i] = hex_color(v.as_str().unwrap_or("#000000"))?;
+            want.dpi_colors[i] = hex_color(
+                v.as_str()
+                    .ok_or_else(|| anyhow::anyhow!("settings.dpi_colors[{i}]: not a string"))?,
+            )?;
         }
     }
     if let Some(buttons) = s.get("buttons").and_then(Value::as_array) {
-        for (i, b) in buttons
-            .iter()
-            .enumerate()
-            .take(omg_proto_mouse::BUTTON_SLOTS)
-        {
+        if buttons.len() > omg_proto_mouse::BUTTON_SLOTS {
+            bail!(
+                "settings.buttons has {} entries, max {}",
+                buttons.len(),
+                omg_proto_mouse::BUTTON_SLOTS
+            );
+        }
+        for (i, b) in buttons.iter().enumerate() {
             let kind = b["kind"].as_str().unwrap_or("disabled");
             let param = b.get("param").and_then(Value::as_str);
             let (k, p) = crate::parse_button(kind, param)
@@ -506,6 +573,58 @@ fn mouse_lighting_to_light(l: &Value) -> Result<omg_proto_mouse::Light> {
             .map(|n| u8::try_from(n).unwrap_or(u8::MAX))
             .unwrap_or(1),
     })
+}
+
+/// Overlay a compx `lighting` section onto the live light record.
+/// Patch: absent fields keep the live value. Replace: schema requires
+/// every field, and a missing one is an error here too (no defaults).
+fn mouse_lighting_overlay(
+    cur: &omg_proto_mouse::Light,
+    l: &Value,
+) -> Result<omg_proto_mouse::Light> {
+    if l["mode"].as_str() == Some("replace") {
+        for k in ["on", "mode_id", "color", "speed", "brightness"] {
+            if l.get(k).is_none() {
+                bail!("lighting replace: missing '{k}'");
+            }
+        }
+        return mouse_lighting_to_light(l);
+    }
+    let mut want = *cur;
+    if let Some(v) = l.get("on") {
+        want.on = v
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("lighting.on: not a bool"))?;
+    }
+    let narrow_u8 = |key: &str, v: &Value| -> Result<u8> {
+        v.as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("lighting.{key}: not a u8"))
+    };
+    if let Some(v) = l.get("mode_id") {
+        want.mode = narrow_u8("mode_id", v)?;
+    }
+    if let Some(v) = l.get("color") {
+        want.color = hex_color(
+            v.as_str()
+                .ok_or_else(|| anyhow::anyhow!("lighting.color: not a string"))?,
+        )?;
+    }
+    if let Some(v) = l.get("speed") {
+        want.speed = narrow_u8("speed", v)?;
+    }
+    if let Some(v) = l.get("brightness") {
+        want.brightness = narrow_u8("brightness", v)?;
+    }
+    if want.mode > 6 || want.speed > 9 || want.brightness > 9 {
+        bail!(
+            "lighting merged result out of range: mode {} speed {} brightness {}",
+            want.mode,
+            want.speed,
+            want.brightness
+        );
+    }
+    Ok(want)
 }
 
 // ── khub916 lowering ───────────────────────────────────────────────────
@@ -801,6 +920,535 @@ fn apply_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> R
     Ok(changes)
 }
 
+/// Parse one `advanced_keys` entry into (kind, slots, planner inputs),
+/// strictly: mistyped fields are errors, never defaults.
+enum AdvEntry {
+    Mt {
+        key: usize,
+        tap: u32,
+        hold: u32,
+        time: u16,
+    },
+    Socd {
+        key_a: usize,
+        key_b: usize,
+        direction: u8,
+    },
+    Tgl {
+        key: usize,
+        toggle: usize,
+    },
+}
+
+fn parse_adv_entry(i: usize, e: &Value) -> Result<AdvEntry> {
+    let slot = |field: &str| -> Result<usize> {
+        e[field]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("advanced_keys[{i}].{field}: not a slot index"))
+    };
+    match e["kind"].as_str().unwrap_or("") {
+        "mt" => {
+            let time_ms = e["time_ms"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("advanced_keys[{i}].time_ms: not an integer"))?;
+            if time_ms > 1000 || time_ms % 10 != 0 {
+                bail!("advanced_keys[{i}].time_ms {time_ms} must be 0..=1000 in 10 ms steps");
+            }
+            Ok(AdvEntry::Mt {
+                key: slot("key")?,
+                tap: parse_kb916_key_value(e["tap"].as_str().unwrap_or(""))?,
+                hold: parse_kb916_key_value(e["hold"].as_str().unwrap_or(""))?,
+                time: (time_ms / 10) as u16,
+            })
+        }
+        "socd" => {
+            let direction = match &e["direction"] {
+                Value::Number(n) => n
+                    .as_u64()
+                    .and_then(|d| u8::try_from(d).ok())
+                    .filter(|d| *d <= 3)
+                    .ok_or_else(|| anyhow::anyhow!("advanced_keys[{i}].direction: want 0..=3"))?,
+                Value::String(t) => crate::kb916_adv::parse_direction(t)?,
+                _ => bail!("advanced_keys[{i}].direction: want 0..=3 or a direction name"),
+            };
+            Ok(AdvEntry::Socd {
+                key_a: slot("key_a")?,
+                key_b: slot("key_b")?,
+                direction,
+            })
+        }
+        "tgl" => Ok(AdvEntry::Tgl {
+            key: slot("key")?,
+            toggle: slot("toggle")?,
+        }),
+        other => bail!("advanced_keys[{i}].kind '{other}' is not mt/socd/tgl"),
+    }
+}
+
+/// Is this entry already exactly bound on the device? Desired-state
+/// apply must be idempotent: re-applying a converged doc (e.g. one
+/// `config get` emitted) is a no-op, not a check_bindable failure.
+fn adv_already_applied(blob: &[u8], keymap: &[u32], entry: &AdvEntry) -> bool {
+    use omg_proto_khub916::advkey::{self, AdvDetail, AdvKind};
+    let bindings = advkey::scan_adv_bindings(keymap);
+    let at = |idx: usize, kind: AdvKind| bindings.iter().find(|b| b.index == idx && b.kind == kind);
+    match entry {
+        AdvEntry::Mt {
+            key,
+            tap,
+            hold,
+            time,
+        } => match at(*key, AdvKind::Mt) {
+            Some(b) if b.detail == AdvDetail::Mt { time: *time } => {
+                advkey::binding_payload(blob, b).as_deref() == Some(&[*tap, *hold][..])
+            }
+            _ => false,
+        },
+        AdvEntry::Socd {
+            key_a,
+            key_b,
+            direction,
+        } => {
+            let a = at(*key_a, AdvKind::Socd);
+            let b = at(*key_b, AdvKind::Socd);
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    a.slot == b.slot
+                        && a.detail
+                            == AdvDetail::Socd {
+                                direction: *direction,
+                                key_b: false,
+                            }
+                        && b.detail
+                            == AdvDetail::Socd {
+                                direction: *direction,
+                                key_b: true,
+                            }
+                }
+                _ => false,
+            }
+        }
+        AdvEntry::Tgl { key, toggle } => match at(*key, AdvKind::Tgl) {
+            Some(b) => keymap.get(*toggle).is_some_and(|want| {
+                advkey::binding_payload(blob, b).as_deref() == Some(&[*want][..])
+            }),
+            _ => false,
+        },
+    }
+}
+
+/// Apply `advanced_keys`: double-read-validated history base +
+/// cross-checked arg-0 keymap base (§Safety 6), every entry planned
+/// in memory first (opaque/already-bound targets abort before any
+/// write, §Safety 7), then ONE vendor write pair — cmd 3 keymap,
+/// cmd 18 history. Returns (lines, verified); cmd-18 persistence is
+/// unconfirmed on K1 Pro (bead dd0), so an unverified history
+/// read-back is reported honestly as unverified, never success.
+fn apply_khub_adv(
+    kb: &mut omg_proto_khub916::Khub916,
+    entries: &[Value],
+) -> Result<(Vec<String>, bool)> {
+    use omg_proto_khub916::advkey;
+    let parsed: Vec<AdvEntry> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| parse_adv_entry(i, e))
+        .collect::<Result<Vec<_>>>()?;
+    let mut blob = crate::kb916_adv::read_validated_blob(kb)?;
+    let mut keymap = kb.key_values(0)?;
+    let reference = kb.key_values(1)?;
+    advkey::validate_keymap_base(&keymap, (!reference.is_empty()).then_some(reference.len()))?;
+
+    let mut lines = Vec::new();
+    let mut changed = false;
+    for (i, entry) in parsed.iter().enumerate() {
+        if adv_already_applied(&blob, &keymap, entry) {
+            lines.push(format!("advanced_keys[{i}]: already applied (no-op)"));
+            continue;
+        }
+        let plan = match entry {
+            AdvEntry::Mt {
+                key,
+                tap,
+                hold,
+                time,
+            } => advkey::plan_mt(&blob, &keymap, *key, *tap, *hold, *time)?,
+            AdvEntry::Socd {
+                key_a,
+                key_b,
+                direction,
+            } => advkey::plan_socd(&blob, &keymap, *key_a, *key_b, *direction)?,
+            AdvEntry::Tgl { key, toggle } => advkey::plan_tgl(&blob, &keymap, *key, *toggle)?,
+        };
+        blob = plan.blob.to_vec();
+        keymap = plan.keymap;
+        changed = true;
+        lines.push(format!("advanced_keys[{i}]: planned"));
+    }
+    if !changed {
+        lines.push("advanced_keys: converged, nothing written".into());
+        return Ok((lines, true));
+    }
+    let km = kb.write_key_configuration(&keymap)?;
+    let hist = kb.write_adv_key_config(&blob)?;
+    lines.push(format!(
+        "keymap write cmd {} verified={}; history write cmd {} verified={}",
+        km.command, km.verified, hist.command, hist.verified
+    ));
+    if !hist.verified {
+        lines.push(
+            "history read-back unconfirmed (cmd-18 persistence unconfirmed, bead dd0) — \
+             treat bindings as not applied until `omg kb916 adv list` confirms"
+                .into(),
+        );
+    }
+    Ok((lines, km.verified && hist.verified))
+}
+
+/// Decode live adv bindings into schema `advanced_keys` entries.
+/// Returns (entries, warnings, represented keymap slots). Bindings the
+/// schema cannot represent faithfully (orphan SOCD half, missing
+/// payload, MT time out of range, TGL toggle value matching zero or
+/// several slots) are omitted with a warning — never guessed (§Safety
+/// 7); their raw binding values stay in the keymap section instead.
+fn advanced_keys_section_json(
+    blob: &[u8],
+    keymap: &[u32],
+) -> (Vec<Value>, Vec<String>, BTreeSet<usize>) {
+    use omg_proto_khub916::advkey::{self, AdvDetail, AdvKind};
+    let bindings = advkey::scan_adv_bindings(keymap);
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut represented = BTreeSet::new();
+    let mut handled_socd_slots = BTreeSet::new();
+    for b in &bindings {
+        match (b.kind, b.detail) {
+            (AdvKind::Mt, AdvDetail::Mt { time }) => match advkey::binding_payload(blob, b) {
+                Some(p) if p.len() == 2 && time <= 100 => {
+                    out.push(json!({
+                        "kind": "mt", "key": b.index,
+                        "tap": format!("0x{:08X}", p[0]),
+                        "hold": format!("0x{:08X}", p[1]),
+                        "time_ms": time as u32 * 10,
+                    }));
+                    represented.insert(b.index);
+                }
+                _ => warnings.push(format!(
+                    "mt binding at key {} has no representable payload/time — omitted",
+                    b.index
+                )),
+            },
+            (
+                AdvKind::Socd,
+                AdvDetail::Socd {
+                    direction,
+                    key_b: false,
+                },
+            ) => {
+                if !handled_socd_slots.insert(b.slot) {
+                    continue;
+                }
+                let partner = bindings.iter().find(|o| {
+                    o.kind == AdvKind::Socd
+                        && o.slot == b.slot
+                        && o.detail
+                            == AdvDetail::Socd {
+                                direction,
+                                key_b: true,
+                            }
+                });
+                match partner {
+                    Some(o) if direction <= 3 => {
+                        out.push(json!({
+                            "kind": "socd", "key_a": b.index, "key_b": o.index,
+                            "direction": direction,
+                        }));
+                        represented.insert(b.index);
+                        represented.insert(o.index);
+                    }
+                    _ => warnings.push(format!(
+                        "socd binding at key {} has no matching key-b half — omitted",
+                        b.index
+                    )),
+                }
+            }
+            (AdvKind::Socd, AdvDetail::Socd { key_b: true, .. }) => {
+                // Emitted (or warned) from the key-a half; a lone key-b
+                // half is unrepresentable.
+                let has_a = bindings.iter().any(|o| {
+                    o.kind == AdvKind::Socd
+                        && o.slot == b.slot
+                        && matches!(o.detail, AdvDetail::Socd { key_b: false, .. })
+                });
+                if !has_a {
+                    warnings.push(format!(
+                        "socd key-b binding at key {} has no key-a half — omitted",
+                        b.index
+                    ));
+                }
+            }
+            (AdvKind::Tgl, AdvDetail::Tgl) => {
+                let payload = advkey::binding_payload(blob, b);
+                let candidates: Vec<usize> = match &payload {
+                    Some(p) if p.len() == 1 => keymap
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, v)| {
+                            *i != b.index
+                                && **v == p[0]
+                                && advkey::decode_adv_binding(**v).is_none()
+                        })
+                        .map(|(i, _)| i)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if candidates.len() == 1 {
+                    out.push(json!({
+                        "kind": "tgl", "key": b.index, "toggle": candidates[0],
+                    }));
+                    represented.insert(b.index);
+                } else {
+                    warnings.push(format!(
+                        "tgl binding at key {}: toggle target matches {} slots — omitted",
+                        b.index,
+                        candidates.len()
+                    ));
+                }
+            }
+            _ => warnings.push(format!(
+                "adv binding at key {} has an unrepresentable detail — omitted",
+                b.index
+            )),
+        }
+    }
+    // Orphan history slots (no binding points at them) have no schema
+    // form and no delete; surface the count instead of hiding them.
+    let referenced: Vec<(AdvKind, usize)> =
+        bindings.iter().map(|b| (b.kind, b.slot as usize)).collect();
+    let orphans = advkey::history_entries(blob)
+        .iter()
+        .filter(|e| !referenced.contains(&(e.kind, e.slot)))
+        .count();
+    if orphans > 0 {
+        warnings.push(format!(
+            "{orphans} orphan adv history slot(s) have no keymap binding — not represented"
+        ));
+    }
+    (out, warnings, represented)
+}
+
+// ── he-v2 lowering ─────────────────────────────────────────────────────
+//
+// Config sections translate into the profile-export state shape and
+// run through profile::he_plan/he_apply — one verified write path for
+// both surfaces. Planning is read-only; any he_plan note (unsupported
+// polling id, unknown lighting area, invalid perf record) aborts the
+// section BEFORE writes instead of silently skipping a requested
+// field. Polling is applied last by he_apply and may legitimately
+// report unverified (keyboard restarts).
+
+fn he_perf_spec(v: &Value) -> Result<crate::PerfSpec> {
+    let f32_field = |k: &str| -> Result<Option<f32>> {
+        match v.get(k) {
+            None => Ok(None),
+            Some(x) => x
+                .as_f64()
+                .map(|n| Some(n as f32))
+                .ok_or_else(|| anyhow::anyhow!("perf.{k}: not a number")),
+        }
+    };
+    Ok(crate::PerfSpec {
+        mode: match v["mode"].as_str().unwrap_or("") {
+            "rt" => omg_proto_he::MODE_RAPID,
+            "fixed" => omg_proto_he::MODE_FIXED,
+            other => bail!("perf.mode '{other}' is not fixed/rt"),
+        },
+        actuation: f32_field("actuation_mm")?
+            .ok_or_else(|| anyhow::anyhow!("perf.actuation_mm missing"))?,
+        rt_first: f32_field("rt_first_mm")?,
+        rt_press: f32_field("rt_press_mm")?,
+        rt_release: f32_field("rt_release_mm")?,
+        dz_press: f32_field("dz_press_mm")?,
+        dz_release: f32_field("dz_release_mm")?,
+    })
+}
+
+/// Expand `settings.perf` default+overrides into profile-state perf
+/// records: every physical slot read first, spec overlaid via
+/// apply_perf_spec (switch echo fields carried, ranges validated
+/// against each switch), overrides win over default per slot.
+fn he_perf_state(kb: &mut omg_proto_he::HeKeyboard, perf: &Value) -> Result<Vec<Value>> {
+    let default = perf.get("default").map(he_perf_spec).transpose()?;
+    let mut overrides: BTreeMap<(u8, u8), crate::PerfSpec> = BTreeMap::new();
+    if let Some(list) = perf.get("overrides").and_then(Value::as_array) {
+        for o in list {
+            let row = o["row"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| anyhow::anyhow!("perf override row out of range"))?;
+            let col = o["col"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|c| *c <= 20)
+                .ok_or_else(|| anyhow::anyhow!("perf override col out of range 0..=20"))?;
+            overrides.insert((row, col), he_perf_spec(o)?);
+        }
+    }
+    let slots = kb.key_slots()?;
+    if slots.is_empty() {
+        bail!("he-v2 key slot table reads empty — refusing perf lowering");
+    }
+    let known: BTreeSet<(u8, u8)> = slots.iter().map(|s| (s.row, s.col)).collect();
+    for (row, col) in overrides.keys() {
+        if !known.contains(&(*row, *col)) {
+            bail!("perf override row {row} col {col} is not a physical key slot");
+        }
+    }
+    let mut out = Vec::new();
+    for s in &slots {
+        let spec = match overrides.get(&(s.row, s.col)).or(default.as_ref()) {
+            Some(spec) => spec,
+            None => continue,
+        };
+        let base = kb.key_perf(s.row, s.col)?;
+        let (want, _changes) = crate::apply_perf_spec(&base, spec)?;
+        out.push(json!({
+            "row": s.row, "col": s.col,
+            "perf": crate::profile::perf_json(&want),
+        }));
+    }
+    Ok(out)
+}
+
+/// Translate the he-v2 `settings` section into profile state.
+fn he_settings_state(kb: &mut omg_proto_he::HeKeyboard, st: &Value) -> Result<Value> {
+    let mut state = serde_json::Map::new();
+    if let Some(hz) = st.get("polling_hz").and_then(Value::as_u64) {
+        let id = [8000u64, 4000, 2000, 1000, 500, 250, 125]
+            .iter()
+            .position(|&r| r == hz)
+            .ok_or_else(|| anyhow::anyhow!("settings.polling_hz {hz} is not a valid rate"))?;
+        state.insert("polling".into(), json!({"current": id}));
+    }
+    if let Some(os) = st.get("os").and_then(Value::as_str) {
+        state.insert(
+            "os".into(),
+            json!({"os_id": if os == "macos" { 1 } else { 0 }}),
+        );
+    }
+    if let Some(m) = st.get("lighting_sleep_minutes") {
+        state.insert("lighting_sleep_minutes".into(), m.clone());
+    }
+    if let Some(perf) = st.get("perf") {
+        state.insert("perf".into(), Value::Array(he_perf_state(kb, perf)?));
+    }
+    Ok(Value::Object(state))
+}
+
+/// Overlay one config lighting area onto the live base/palette.
+fn he_lighting_overlay(
+    cur: &omg_proto_he::LightingBase,
+    a: &Value,
+) -> Result<omg_proto_he::LightingBase> {
+    let mut want = *cur;
+    if let Some(v) = a.get("on") {
+        want.on = v
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("lighting.on: not a bool"))?;
+    }
+    let narrow = |k: &str, v: &Value| -> Result<u8> {
+        v.as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("lighting.{k}: not a u8"))
+    };
+    if let Some(v) = a.get("mode") {
+        want.mode = narrow("mode", v)?;
+    }
+    if let Some(v) = a.get("brightness") {
+        want.brightness = narrow("brightness", v)?;
+    }
+    if let Some(v) = a.get("speed") {
+        want.speed = narrow("speed", v)?;
+    }
+    if let Some(v) = a.get("color_index") {
+        want.color_index = narrow("color_index", v)?;
+    }
+    if let Some(v) = a.get("direction").and_then(Value::as_str) {
+        want.direction = match v {
+            "fwd" => 0,
+            "back" => 1,
+            other => bail!("lighting.direction '{other}' is not fwd/back"),
+        };
+    }
+    if want.brightness > 100 || want.speed > 100 || want.color_index > 7 {
+        bail!("lighting merged result out of range (brightness/speed 0..=100, color_index 0..=7)");
+    }
+    Ok(want)
+}
+
+/// Translate the he-v2 `lighting` section into profile state
+/// (read-merge per area; palette replace only, exactly 8 colours).
+fn he_lighting_state(kb: &mut omg_proto_he::HeKeyboard, lighting: &Value) -> Result<Value> {
+    let known: Vec<u8> = kb.lighting_areas()?.iter().map(|a| a.index).collect();
+    let mut areas = Vec::new();
+    for a in lighting["areas"].as_array().cloned().unwrap_or_default() {
+        let area = a["area"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("lighting area out of range"))?;
+        if !known.contains(&area) {
+            bail!("lighting area {area} not present on this keyboard (known: {known:?})");
+        }
+        let cur = kb.lighting(area)?;
+        let want = he_lighting_overlay(&cur, &a)?;
+        let palette = match a.get("palette") {
+            Some(p) => {
+                let cols = p
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("lighting palette: not an array"))?;
+                if cols.len() != 8 {
+                    bail!(
+                        "lighting area {area}: palette has {} colours (need exactly 8)",
+                        cols.len()
+                    );
+                }
+                cols.clone()
+            }
+            None => kb
+                .palette(area)?
+                .iter()
+                .map(|c| json!(crate::profile::rgb_hex(c)))
+                .collect(),
+        };
+        areas.push(json!({
+            "area": area,
+            "lighting": crate::profile::light_json(&want),
+            "palette": palette,
+        }));
+    }
+    Ok(json!({"lighting": areas}))
+}
+
+/// Plan + apply one he-v2 section state. Returns (lines, verified).
+fn apply_he_state(kb: &mut omg_proto_he::HeKeyboard, state: &Value) -> Result<(Vec<String>, bool)> {
+    let (writes, notes) = crate::profile::he_plan(kb, state)?;
+    if !notes.is_empty() {
+        // A requested field he_plan would skip is a failed section,
+        // never a silent partial — and nothing has been written yet.
+        bail!(
+            "he-v2 section cannot be fully applied: {}",
+            notes.join("; ")
+        );
+    }
+    if writes.is_empty() {
+        return Ok((vec!["already converged, nothing written".into()], true));
+    }
+    let lines = crate::profile::he_apply(kb, &writes)?;
+    let verified = lines.iter().all(|l| l.ends_with(": verified"));
+    Ok((lines, verified))
+}
+
 // ── Snapshot / journal storage ─────────────────────────────────────────
 //
 // `config apply --yes` snapshots every section BEFORE the first write,
@@ -990,6 +1638,21 @@ fn snap_khub916(kb: &mut omg_proto_khub916::Khub916, doc: &Value) -> Result<Valu
             json!({"kind":"khub916-profile","raw":hex(&p.raw)}),
         );
     }
+    if doc.get("advanced_keys").is_some() {
+        // Adv apply writes arg-0 keymap (cmd 3) + history blob
+        // (cmd 18): snapshot both, double-read validated, before any
+        // section writes (§Safety 6).
+        let blob = crate::kb916_adv::read_validated_blob(kb)?;
+        let values = kb.key_values(0)?;
+        sections.insert(
+            "advanced_keys".into(),
+            json!({
+                "kind": "khub916-advanced-keys",
+                "blob": hex(&omg_proto_khub916::advkey::normalize_blob(&blob)),
+                "values": values,
+            }),
+        );
+    }
     if doc.get("lighting").is_some() {
         // Lighting writes cmd 6 (custom colours), cmd 4 (profile) and
         // cmd 10 (light-data blob) — snapshot all three read-backs so
@@ -1017,28 +1680,65 @@ fn snap_khub916(kb: &mut omg_proto_khub916::Khub916, doc: &Value) -> Result<Valu
     Ok(Value::Object(sections))
 }
 
-/// Snapshot every compx section `apply` can execute (replace-mode
-/// settings + lighting).
+/// Snapshot every compx section `apply` can execute (settings +
+/// lighting, patch or replace — patch is read-merge, so rollback
+/// needs the same pre-write state).
 fn snap_compx(m: &mut omg_proto_mouse::CompxMouse, doc: &Value) -> Result<Value> {
     let mut sections = serde_json::Map::new();
-    if doc
-        .get("settings")
-        .is_some_and(|s| s["mode"].as_str() == Some("replace"))
-    {
+    if doc.get("settings").is_some() {
         let state = crate::profile::mouse_state(m)?;
         sections.insert(
             "settings".into(),
             json!({"kind":"compx-settings","state":state}),
         );
     }
-    if doc
-        .get("lighting")
-        .is_some_and(|l| l["mode"].as_str() == Some("replace"))
-    {
+    if doc.get("lighting").is_some() {
         let light = m.read_config()?.light;
         sections.insert(
             "lighting".into(),
             json!({"kind":"compx-lighting","light":light_snapshot(&light)}),
+        );
+    }
+    Ok(Value::Object(sections))
+}
+
+/// Snapshot he-v2 sections as profile state (the exact shape
+/// he_plan/he_apply restore from): scalars + every perf slot for
+/// settings, every area base+palette for lighting.
+fn snap_he(kb: &mut omg_proto_he::HeKeyboard, doc: &Value) -> Result<Value> {
+    let mut sections = serde_json::Map::new();
+    if doc.get("settings").is_some() {
+        let mut state = serde_json::Map::new();
+        state.insert("polling".into(), json!({"current": kb.report_rate()?}));
+        state.insert("os".into(), json!({"os_id": kb.system()?}));
+        state.insert("lighting_sleep_minutes".into(), json!(kb.lighting_sleep()?));
+        let slots = kb.key_slots()?;
+        let mut perf = Vec::new();
+        for s in &slots {
+            perf.push(json!({
+                "row": s.row, "col": s.col,
+                "perf": crate::profile::perf_json(&kb.key_perf(s.row, s.col)?),
+            }));
+        }
+        state.insert("perf".into(), Value::Array(perf));
+        sections.insert(
+            "settings".into(),
+            json!({"kind":"he-settings","state": Value::Object(state)}),
+        );
+    }
+    if doc.get("lighting").is_some() {
+        let mut areas = Vec::new();
+        for a in kb.lighting_areas()? {
+            areas.push(json!({
+                "area": a.index,
+                "lighting": crate::profile::light_json(&kb.lighting(a.index)?),
+                "palette": kb.palette(a.index)?.iter()
+                    .map(|c| json!(crate::profile::rgb_hex(c))).collect::<Vec<_>>(),
+            }));
+        }
+        sections.insert(
+            "lighting".into(),
+            json!({"kind":"he-lighting","state": {"lighting": areas}}),
         );
     }
     Ok(Value::Object(sections))
@@ -1382,6 +2082,7 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
             enum Session {
                 Compx(omg_proto_mouse::CompxMouse),
                 Khub916(omg_proto_khub916::Khub916),
+                He(omg_proto_he::HeKeyboard),
             }
             let mut session: Option<Session> = None;
             let mut opened: Option<DeviceInfo> = None;
@@ -1413,6 +2114,19 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                             .cloned()
                             .unwrap_or_default();
                         session = Some(Session::Khub916(kb));
+                        opened = Some(d);
+                    }
+                    "he-v2" => {
+                        let (d, mut kb) = match crate::open_kb(cli)? {
+                            Some(s) => s,
+                            None => return Ok(ExitCode::from(2)),
+                        };
+                        verify_apply_device(&doc["device"], &d)?;
+                        snap_sections = snap_he(&mut kb, &doc)?
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        session = Some(Session::He(kb));
                         opened = Some(d);
                     }
                     _ => {}
@@ -1512,44 +2226,62 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
             match session.as_mut() {
                 Some(Session::Compx(m)) => {
                     if let Some(s) = doc.get("settings") {
-                        if s["mode"].as_str() == Some("replace") {
-                            section!(
-                                "settings",
-                                (|| -> SectionOut {
-                                    let state = crate::profile::mouse_state(m)?;
-                                    let cur = crate::profile::mouse_config_from_json(&state)?;
-                                    let want = mouse_settings_overlay(&cur, s)?;
-                                    crate::profile::mouse_apply(m, &want)?;
-                                    let problems = crate::profile::mouse_verify(m, &want)?;
-                                    let (status, hard) = if problems.is_empty() {
-                                        ("applied_verified", false)
-                                    } else {
-                                        ("applied_unverified", true)
-                                    };
-                                    Ok((problems, status, hard))
-                                })()
-                            );
-                        }
+                        section!(
+                            "settings",
+                            (|| -> SectionOut {
+                                // Read-merge: patch and replace both
+                                // overlay onto the live config (replace
+                                // carries every field, so the overlay
+                                // is total); the merged result is
+                                // identity-validated BEFORE any write.
+                                let cur = m.read_config()?;
+                                let want = mouse_settings_overlay(&cur, s)?;
+                                let id = m
+                                    .identity
+                                    .ok_or_else(|| anyhow::anyhow!("mouse identity unknown"))?;
+                                let problems = crate::profile::mouse_validate(&want, &id);
+                                if !problems.is_empty() {
+                                    bail!(
+                                        "settings merged result invalid: {}",
+                                        problems.join("; ")
+                                    );
+                                }
+                                let mut lines = crate::profile::mouse_changes(&cur, &want);
+                                crate::profile::mouse_apply(m, &want)?;
+                                let problems = crate::profile::mouse_verify(m, &want)?;
+                                let (status, hard) = if problems.is_empty() {
+                                    ("applied_verified", false)
+                                } else {
+                                    lines.extend(
+                                        problems.iter().map(|p| format!("unverified: {p}")),
+                                    );
+                                    ("applied_unverified", true)
+                                };
+                                Ok((lines, status, hard))
+                            })()
+                        );
                     }
                     if let Some(l) = doc.get("lighting") {
-                        if l["mode"].as_str() == Some("replace") {
-                            section!(
-                                "lighting",
-                                (|| -> SectionOut {
-                                    let light = mouse_lighting_to_light(l)?;
-                                    m.set_light(&light)?;
-                                    let after = m.read_config()?;
-                                    if after.light != light {
-                                        bail!("lighting read-back differs");
-                                    }
-                                    Ok((
-                                        vec!["read-back verified".into()],
-                                        "applied_verified",
-                                        false,
-                                    ))
-                                })()
-                            );
-                        }
+                        section!(
+                            "lighting",
+                            (|| -> SectionOut {
+                                let cur = m.read_config()?.light;
+                                let light = mouse_lighting_overlay(&cur, l)?;
+                                m.set_light(&light)?;
+                                let after = m.read_config()?;
+                                if after.light != light {
+                                    bail!("lighting read-back differs");
+                                }
+                                Ok((
+                                    vec![format!(
+                                        "light on={} mode={} speed={} brightness={} (read-back verified)",
+                                        light.on, light.mode, light.speed, light.brightness
+                                    )],
+                                    "applied_verified",
+                                    false,
+                                ))
+                            })()
+                        );
                     }
                 }
                 Some(Session::Khub916(kb)) => {
@@ -1568,6 +2300,19 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                             (|| -> SectionOut {
                                 let changes = apply_khub_macros(kb, macros)?;
                                 Ok((changes, "applied_verified", false))
+                            })()
+                        );
+                    }
+                    if let Some(adv) = doc.get("advanced_keys").and_then(Value::as_array) {
+                        section!(
+                            "advanced_keys",
+                            (|| -> SectionOut {
+                                let (lines, verified) = apply_khub_adv(kb, adv)?;
+                                if verified {
+                                    Ok((lines, "applied_verified", false))
+                                } else {
+                                    Ok((lines, "applied_unverified", true))
+                                }
                             })()
                         );
                     }
@@ -1601,6 +2346,36 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                                 })()
                             );
                         }
+                    }
+                }
+                Some(Session::He(kb)) => {
+                    if let Some(st) = doc.get("settings") {
+                        section!(
+                            "settings",
+                            (|| -> SectionOut {
+                                let state = he_settings_state(kb, st)?;
+                                let (lines, verified) = apply_he_state(kb, &state)?;
+                                if verified {
+                                    Ok((lines, "applied_verified", false))
+                                } else {
+                                    Ok((lines, "applied_unverified", true))
+                                }
+                            })()
+                        );
+                    }
+                    if let Some(l) = doc.get("lighting") {
+                        section!(
+                            "lighting",
+                            (|| -> SectionOut {
+                                let state = he_lighting_state(kb, l)?;
+                                let (lines, verified) = apply_he_state(kb, &state)?;
+                                if verified {
+                                    Ok((lines, "applied_verified", false))
+                                } else {
+                                    Ok((lines, "applied_unverified", true))
+                                }
+                            })()
+                        );
                     }
                 }
                 None => {}
@@ -1721,7 +2496,7 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
 fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
     let protocol = snaps["device"]["protocol"].as_str().unwrap_or("");
-    if !matches!(protocol, "khub916" | "compx") {
+    if !matches!(protocol, "khub916" | "compx" | "he-v2") {
         errs.push(format!("unknown rollback protocol '{protocol}'"));
     }
     if snaps["device"]["vid"].as_u64().is_none() || snaps["device"]["pid"].as_u64().is_none() {
@@ -1762,8 +2537,11 @@ fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
             ("khub916", "macros") => "khub916-macros",
             ("khub916", "settings") => "khub916-profile",
             ("khub916", "lighting") => "khub916-lighting",
+            ("khub916", "advanced_keys") => "khub916-advanced-keys",
             ("compx", "settings") => "compx-settings",
             ("compx", "lighting") => "compx-lighting",
+            ("he-v2", "settings") => "he-settings",
+            ("he-v2", "lighting") => "he-lighting",
             _ => {
                 errs.push(format!(
                     "unknown section '{name}' for protocol '{protocol}'"
@@ -1863,6 +2641,22 @@ fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
                     )),
                 }
             }
+            ("khub916", "advanced_keys") => {
+                let blob = hex_field(name, sec, "blob", &mut errs);
+                if !blob.is_empty() {
+                    if let Err(e) = omg_proto_khub916::advkey::validate_blob_base(&blob) {
+                        errs.push(format!("advanced_keys.blob: {e:#}"));
+                    }
+                }
+                match sec["values"].as_array() {
+                    Some(vals) if !vals.is_empty() && vals.len() <= 128 => {
+                        if vals.iter().any(|x| u64_in(x, u32::MAX as u64).is_none()) {
+                            errs.push("advanced_keys.values: non-u32 entry".into());
+                        }
+                    }
+                    _ => errs.push("advanced_keys.values: missing, empty or >128 entries".into()),
+                }
+            }
             ("compx", "settings") => {
                 match crate::profile::mouse_config_from_json(&sec["state"]) {
                     Ok(want) => {
@@ -1896,6 +2690,11 @@ fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
             ("compx", "lighting") => {
                 if let Err(e) = light_from_snapshot(&sec["light"]) {
                     errs.push(format!("lighting.light: {e:#}"));
+                }
+            }
+            ("he-v2", "settings") | ("he-v2", "lighting") => {
+                if !sec["state"].is_object() {
+                    errs.push(format!("{name}.state: missing state object"));
                 }
             }
             _ => unreachable!("kind gate above"),
@@ -2120,6 +2919,39 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     Err(e) => results.push(json!({"section":"settings","status":"failed","detail":format!("{e:#}")})),
                 }
             }
+            if let Some(a) = sections.get("advanced_keys") {
+                // Restore arg-0 keymap then history blob (vendor order
+                // reversed is unsafe: bindings must not point at a
+                // not-yet-restored history slot).
+                let restore = (|| -> Result<bool> {
+                    let values: Vec<u32> = a["values"]
+                        .as_array()
+                        .map(|v| {
+                            v.iter()
+                                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let km = kb.write_key_configuration(&values)?;
+                    let blob = unhex(a["blob"].as_str().unwrap_or(""))?;
+                    let blob = omg_proto_khub916::advkey::validate_blob_base(&blob)?;
+                    let hist = kb.write_adv_key_config(&blob)?;
+                    Ok(km.verified && hist.verified)
+                })();
+                match restore {
+                    Ok(true) => results.push(json!({
+                        "section":"advanced_keys","status":"rolled_back",
+                        "detail":"keymap + history restored, verified",
+                    })),
+                    Ok(false) => results.push(json!({
+                        "section":"advanced_keys","status":"failed",
+                        "detail":"history read-back unconfirmed (cmd-18 persistence, bead dd0)",
+                    })),
+                    Err(e) => results.push(json!({
+                        "section":"advanced_keys","status":"failed","detail":format!("{e:#}"),
+                    })),
+                }
+            }
             if let Some(l) = sections.get("lighting") {
                 // Restore cmd 6 → cmd 4 → cmd 10; snapshot already
                 // validated whole, so no field can be silently absent.
@@ -2227,6 +3059,42 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     Err(e) => results.push(
                         json!({"section":"lighting","status":"failed","detail":format!("{e:#}")}),
                     ),
+                }
+            }
+        }
+        "he-v2" => {
+            let (d, mut kb) = match crate::open_kb(cli)? {
+                Some(s) => s,
+                None => {
+                    results.push(json!({
+                        "section": "device", "status": "failed",
+                        "detail": "no HE keyboard detected",
+                    }));
+                    return finish(results, ExitCode::from(2));
+                }
+            };
+            if let Err(e) = verify_rollback_device(&snaps["device"], &d) {
+                results.push(json!({
+                    "section": "device", "status": "failed", "detail": format!("{e:#}"),
+                }));
+                return finish(results, ExitCode::FAILURE);
+            }
+            // Lighting first, settings (polling restart) last.
+            for name in ["lighting", "settings"] {
+                let Some(sec) = sections.get(name) else {
+                    continue;
+                };
+                match apply_he_state(&mut kb, &sec["state"]) {
+                    Ok((lines, true)) => results.push(json!({
+                        "section": name, "status": "rolled_back", "detail": lines,
+                    })),
+                    Ok((lines, false)) => results.push(json!({
+                        "section": name, "status": "failed",
+                        "detail": format!("unverified restore: {}", lines.join("; ")),
+                    })),
+                    Err(e) => results.push(json!({
+                        "section": name, "status": "failed", "detail": format!("{e:#}"),
+                    })),
                 }
             }
         }
@@ -2358,7 +3226,57 @@ fn khub916_current_doc(
 
     let arg = kb916_macro::keymap_arg(layer, system)?;
     let values = kb.key_values(arg)?;
-    sections.insert("keymap".into(), keymap_section_json(layer, system, &values));
+
+    // advanced_keys (arg 0 always): decode live bindings. When the
+    // dumped keymap IS arg 0 and entries were represented, the keymap
+    // section becomes a patch over the remaining slots — a replace
+    // table plus advanced_keys would trip the D7 slot-conflict rule
+    // and could never be applied back.
+    let mut represented = BTreeSet::new();
+    match kb.adv_key_config() {
+        Ok(blob) => match omg_proto_khub916::advkey::validate_blob_base(&blob) {
+            Ok(_) => {
+                let arg0 = if arg == 0 {
+                    values.clone()
+                } else {
+                    kb.key_values(0)?
+                };
+                let (entries, warnings, rep) = advanced_keys_section_json(&blob, &arg0);
+                for w in warnings {
+                    eprintln!("warning: {w}");
+                }
+                if !entries.is_empty() {
+                    represented = rep;
+                    sections.insert("advanced_keys".into(), Value::Array(entries));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: adv-key history base untrustworthy ({e:#}) — \
+                     advanced_keys section omitted, raw bindings stay in keymap"
+                );
+            }
+        },
+        Err(e) => {
+            eprintln!("warning: adv-key history read failed ({e:#}) — advanced_keys omitted");
+        }
+    }
+    if arg == 0 && !represented.is_empty() {
+        let entries: Vec<Value> = values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !represented.contains(i))
+            .map(|(i, v)| json!({"index": i, "value": format!("0x{v:08X}")}))
+            .collect();
+        if !entries.is_empty() {
+            sections.insert(
+                "keymap".into(),
+                json!({"layer": layer, "system": system, "mode": "patch", "entries": entries}),
+            );
+        }
+    } else {
+        sections.insert("keymap".into(), keymap_section_json(layer, system, &values));
+    }
 
     let raw = kb.macro_region()?;
     match macro916::parse_macro_region(&raw) {
@@ -2417,8 +3335,242 @@ fn khub916_current_doc(
     Ok(Ok(doc))
 }
 
+/// compx current doc: settings+lighting in replace form (patch docs
+/// diff literally against it). Sections whose live values fall outside
+/// the schema are omitted with a warning, never clamped into validity.
+fn compx_current_doc(cli: &Cli) -> Result<std::result::Result<Value, ExitCode>> {
+    let (device, mut m) = match crate::open_mouse(cli)? {
+        Some(s) => s,
+        None => return Ok(Err(ExitCode::from(2))),
+    };
+    let cfg = m.read_config()?;
+    let mut doc = json!({
+        "schema_version": 1,
+        "device": {"protocol":"compx","vid":device.vid,"pid":device.pid,
+                   "usage_page":device.usage_page},
+    });
+    let kind_name = |k: u8| match k {
+        0 => Some("disabled"),
+        1 => Some("mouse"),
+        2 => Some("dpi"),
+        5 => Some("shortcut"),
+        6 => Some("macro"),
+        _ => None,
+    };
+    if cfg.buttons.iter().all(|b| kind_name(b.kind).is_some())
+        && omg_proto_mouse::REPORT_RATES.contains(&cfg.report_rate)
+        && omg_proto_mouse::SLEEP_TIMES.contains(&cfg.sleep)
+        && (1..=8).contains(&cfg.stage_count)
+        && cfg.current_stage <= 7
+        && cfg.debounce <= 15
+        && cfg.sensor_mode <= 1
+    {
+        doc["settings"] = json!({
+            "mode": "replace",
+            "report_rate": cfg.report_rate,
+            "stage_count": cfg.stage_count,
+            "current_stage": cfg.current_stage,
+            "dpi": cfg.dpi,
+            "dpi_colors": cfg.dpi_colors.iter().map(|c| c.to_hex()).collect::<Vec<_>>(),
+            "lod": cfg.lod,
+            "debounce": cfg.debounce,
+            "motion_sync": cfg.motion_sync,
+            "sleep": cfg.sleep,
+            "angle_snap": cfg.angle_snap,
+            "ripple": cfg.ripple,
+            "light_off_moving": cfg.light_off_moving,
+            "sensor_mode": cfg.sensor_mode,
+            "buttons": cfg.buttons.iter().map(|b| json!({
+                "kind": kind_name(b.kind).unwrap(),
+                "param": format!("0x{:04X}", b.param),
+            })).collect::<Vec<_>>(),
+        });
+    } else {
+        eprintln!("warning: live mouse settings fall outside the config schema — settings omitted");
+    }
+    let l = cfg.light;
+    if l.mode <= 6 && (1..=9).contains(&l.speed) && (1..=9).contains(&l.brightness) {
+        doc["lighting"] = json!({
+            "mode": "replace", "on": l.on, "mode_id": l.mode,
+            "color": l.color.to_hex(), "speed": l.speed, "brightness": l.brightness,
+        });
+    } else {
+        eprintln!("warning: live mouse light falls outside the config schema — lighting omitted");
+    }
+    if doc.get("settings").is_none() && doc.get("lighting").is_none() {
+        bail!("compx device state cannot be represented in the config schema");
+    }
+    let errs = structural_errors(&doc);
+    if !errs.is_empty() {
+        bail!("internal: emitted compx doc failed schema validation: {errs:?}");
+    }
+    Ok(Ok(doc))
+}
+
+/// he-v2 current doc: settings (polling/os/sleep/perf overrides for
+/// every slot) + lighting areas. Out-of-schema live values are
+/// omitted per-field with warnings, never clamped.
+fn he_current_doc(cli: &Cli) -> Result<std::result::Result<Value, ExitCode>> {
+    let (device, mut kb) = match crate::open_kb(cli)? {
+        Some(s) => s,
+        None => return Ok(Err(ExitCode::from(2))),
+    };
+    let round3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
+    let mut settings = serde_json::Map::new();
+    let rate_id = kb.report_rate()?;
+    let hz = crate::profile::rate_hz(rate_id);
+    if hz > 0 {
+        settings.insert("polling_hz".into(), json!(hz));
+    } else {
+        eprintln!("warning: polling id {rate_id} unknown — polling_hz omitted");
+    }
+    match kb.system()? {
+        0 => {
+            settings.insert("os".into(), json!("windows"));
+        }
+        1 => {
+            settings.insert("os".into(), json!("macos"));
+        }
+        v => eprintln!("warning: os id {v} unknown — os omitted"),
+    }
+    let sleep = kb.lighting_sleep()?;
+    if omg_model::LIGHT_SLEEP_MINUTES.contains(&sleep) {
+        settings.insert("lighting_sleep_minutes".into(), json!(sleep));
+    } else {
+        eprintln!("warning: lighting sleep {sleep} not a schema option — omitted");
+    }
+    let slots = kb.key_slots()?;
+    let mut overrides = Vec::new();
+    for s in &slots {
+        let p = kb.key_perf(s.row, s.col)?;
+        let actuation = if p.mode == omg_proto_he::MODE_RAPID {
+            p.rt_first_touch
+        } else {
+            p.normal_press
+        };
+        if actuation <= 0.0 || p.mode > 1 {
+            eprintln!(
+                "warning: perf r{} c{} unrepresentable (mode {} actuation {actuation}) — omitted",
+                s.row, s.col, p.mode
+            );
+            continue;
+        }
+        overrides.push(json!({
+            "row": s.row, "col": s.col,
+            "mode": if p.mode == omg_proto_he::MODE_RAPID { "rt" } else { "fixed" },
+            "actuation_mm": round3(actuation),
+            "rt_first_mm": round3(p.rt_first_touch.max(0.001)),
+            "rt_press_mm": round3(p.rt_press.max(0.001)),
+            "rt_release_mm": round3(p.rt_release.max(0.001)),
+            "dz_press_mm": round3(p.press_deadzone.min(1.0)),
+            "dz_release_mm": round3(p.release_deadzone.min(1.0)),
+        }));
+    }
+    if !overrides.is_empty() {
+        settings.insert("perf".into(), json!({"overrides": overrides}));
+    }
+    let mut areas = Vec::new();
+    for a in kb.lighting_areas()? {
+        let l = kb.lighting(a.index)?;
+        let mut area = json!({"area": a.index, "on": l.on, "mode": l.mode});
+        if l.brightness <= 100 {
+            area["brightness"] = json!(l.brightness);
+        }
+        if l.speed <= 100 {
+            area["speed"] = json!(l.speed);
+        }
+        if l.color_index <= 7 {
+            area["color_index"] = json!(l.color_index);
+        }
+        area["direction"] = json!(if l.direction == 0 { "fwd" } else { "back" });
+        area["palette"] = json!(kb
+            .palette(a.index)?
+            .iter()
+            .map(crate::profile::rgb_hex)
+            .collect::<Vec<_>>());
+        areas.push(area);
+    }
+    let mut doc = json!({
+        "schema_version": 1,
+        "device": {"protocol":"he-v2","vid":device.vid,"pid":device.pid,
+                   "usage_page":device.usage_page},
+    });
+    if !settings.is_empty() {
+        doc["settings"] = Value::Object(settings);
+    }
+    if !areas.is_empty() {
+        doc["lighting"] = json!({"areas": areas});
+    }
+    if doc.get("settings").is_none() && doc.get("lighting").is_none() {
+        bail!("he-v2 device state cannot be represented in the config schema");
+    }
+    let errs = structural_errors(&doc);
+    if !errs.is_empty() {
+        bail!("internal: emitted he-v2 doc failed schema validation: {errs:?}");
+    }
+    Ok(Ok(doc))
+}
+
+/// Current doc for a protocol family (diff/verify dispatch).
+fn current_doc(
+    cli: &Cli,
+    protocol: &str,
+    layer: u8,
+    system: u8,
+) -> Result<std::result::Result<Value, ExitCode>> {
+    match protocol {
+        "khub916" => khub916_current_doc(cli, layer, system),
+        "compx" => compx_current_doc(cli),
+        "he-v2" => he_current_doc(cli),
+        other => bail!("config get/diff/verify: protocol '{other}' has no readable config state"),
+    }
+}
+
 fn cmd_get(cli: &Cli, layer: u8, system: u8) -> Result<ExitCode> {
-    match khub916_current_doc(cli, layer, system)? {
+    // Protocol selection: explicit --device wins; otherwise khub916
+    // keeps its historical default when present, else the single
+    // config-capable family connected.
+    let protocol = {
+        let devices = find_devices()?;
+        let capable: Vec<&DeviceInfo> = devices
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.kind,
+                    omg_hid::DeviceKind::Khub916Wired
+                        | omg_hid::DeviceKind::HeKeyboardV2
+                        | omg_hid::DeviceKind::CompxMouse
+                )
+            })
+            .collect();
+        if let Some(sel) = cli.device.as_deref() {
+            let hits: Vec<&&DeviceInfo> =
+                capable.iter().filter(|d| device_matches(d, sel)).collect();
+            match hits.len() {
+                0 => return Ok(ExitCode::from(2)),
+                1 => crate::profile::protocol_of(hits[0].kind),
+                n => bail!("--device '{sel}' matches {n} config-capable devices; be more specific"),
+            }
+        } else if capable
+            .iter()
+            .any(|d| d.kind == omg_hid::DeviceKind::Khub916Wired)
+        {
+            "khub916"
+        } else {
+            let mut fams: Vec<&str> = capable
+                .iter()
+                .map(|d| crate::profile::protocol_of(d.kind))
+                .collect();
+            fams.sort_unstable();
+            fams.dedup();
+            match fams.len() {
+                0 => return Ok(ExitCode::from(2)),
+                1 => fams[0],
+                _ => bail!("multiple config-capable families connected ({fams:?}); pass --device"),
+            }
+        }
+    };
+    match current_doc(cli, protocol, layer, system)? {
         Ok(doc) => {
             print_json(&doc)?;
             Ok(ExitCode::SUCCESS)
@@ -2491,7 +3643,8 @@ fn cmd_diff(cli: &Cli, file: &PathBuf, layer: u8, system: u8) -> Result<ExitCode
     }
 }
 
-/// Leaf diffs between a desired-state doc and the live khub916 doc —
+/// Leaf diffs between a desired-state doc and the live device doc
+/// (dispatched by the doc's protocol) —
 /// shared by `config diff` (prints them) and `config verify` (reports).
 /// `device`/`schema_version` are identity, not state, and are excluded.
 fn live_diffs(
@@ -2500,10 +3653,24 @@ fn live_diffs(
     layer: u8,
     system: u8,
 ) -> Result<std::result::Result<Vec<Value>, ExitCode>> {
-    let live = match khub916_current_doc(cli, layer, system)? {
+    let protocol = desired["device"]["protocol"].as_str().unwrap_or("");
+    let live = match current_doc(cli, protocol, layer, system)? {
         Ok(d) => d,
         Err(code) => return Ok(Err(code)),
     };
+    // Identity: diffing against a different unit of the same family
+    // would report fiction — refuse on vid/pid mismatch.
+    if live["device"]["vid"] != desired["device"]["vid"]
+        || live["device"]["pid"] != desired["device"]["pid"]
+    {
+        bail!(
+            "connected device {}:{} does not match the config's device block {}:{}",
+            live["device"]["vid"],
+            live["device"]["pid"],
+            desired["device"]["vid"],
+            desired["device"]["pid"]
+        );
+    }
     let strip = |v: &Value| {
         let mut o = v.as_object().cloned().unwrap_or_default();
         o.remove("device");
@@ -3139,5 +4306,185 @@ mod tests {
         let light = json!({"on": true, "mode_id": 7, "color": "#010203",
                            "speed": 1, "brightness": 1});
         assert!(light_from_snapshot(&light).is_err());
+    }
+
+    #[test]
+    fn compx_patch_plan_and_overlay_preserve_live_fields() {
+        let doc = json!({
+            "schema_version": 1,
+            "device": {"protocol":"compx","vid":0x3554,"pid":0xf54b},
+            "settings": {"mode":"patch","debounce":3},
+            "lighting": {"mode":"patch","brightness":7},
+        });
+        assert!(
+            structural_errors(&doc).is_empty(),
+            "{:?}",
+            structural_errors(&doc)
+        );
+        let plan = plan_sections(&doc);
+        assert!(
+            plan.iter().all(|p| p.status == SectionStatus::ApplyPlanned),
+            "{plan:?}"
+        );
+        let mut cur = omg_proto_mouse::MouseConfig {
+            report_rate: 1000,
+            stage_count: 4,
+            current_stage: 1,
+            dpi: [400, 800, 1600, 3200, 0, 0, 0, 0],
+            debounce: 8,
+            sleep: 6,
+            lod: 1,
+            ..Default::default()
+        };
+        cur.light = omg_proto_mouse::Light {
+            on: true,
+            mode: 2,
+            color: omg_proto_mouse::Rgb { r: 1, g: 2, b: 3 },
+            speed: 4,
+            brightness: 5,
+        };
+        let want = mouse_settings_overlay(&cur, &doc["settings"]).unwrap();
+        assert_eq!(want.debounce, 3);
+        assert_eq!(want.report_rate, 1000, "patch preserves untouched fields");
+        assert_eq!(want.dpi, cur.dpi);
+        assert_eq!(
+            want.light, cur.light,
+            "settings overlay never touches light"
+        );
+        let light = mouse_lighting_overlay(&cur.light, &doc["lighting"]).unwrap();
+        assert_eq!(light.brightness, 7);
+        assert_eq!(light.mode, 2);
+        assert_eq!(light.color, cur.light.color);
+        // Truncation/mistyping fails closed, never defaults.
+        assert!(mouse_settings_overlay(&cur, &json!({"mode":"patch","stage_count":-1})).is_err());
+        assert!(
+            mouse_settings_overlay(&cur, &json!({"mode":"patch","dpi":[99999999999u64]})).is_err()
+        );
+        assert!(mouse_lighting_overlay(&cur.light, &json!({"mode":"patch","speed":300})).is_err());
+        assert!(mouse_lighting_overlay(&cur.light, &json!({"mode":"replace","on":true})).is_err());
+    }
+
+    #[test]
+    fn advanced_keys_decode_and_idempotent() {
+        use omg_proto_khub916::advkey;
+        // Build a live state with the pure planners: MT at 5, SOCD 10/11.
+        let blob = vec![0u8; 512];
+        let mut keymap = vec![0u32; 126];
+        for (i, v) in keymap.iter_mut().enumerate() {
+            *v = 0x0007_0000 | (i as u32 + 4);
+        }
+        let plan = advkey::plan_mt(&blob, &keymap, 5, 0x00070004, 0x000700E0, 20).unwrap();
+        let plan = advkey::plan_socd(&plan.blob, &plan.keymap, 10, 11, 0).unwrap();
+        let (entries, warnings, represented) = advanced_keys_section_json(&plan.blob, &plan.keymap);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(represented.contains(&5) && represented.contains(&10) && represented.contains(&11));
+        let mt = entries.iter().find(|e| e["kind"] == "mt").unwrap();
+        assert_eq!(mt["key"], 5);
+        assert_eq!(mt["time_ms"], 200);
+        // Emitted doc is schema-valid and semantically clean with a
+        // keymap patch that excludes represented slots.
+        let doc = json!({
+            "schema_version": 1,
+            "device": {"protocol":"khub916","vid":0x258a,"pid":0x010c},
+            "advanced_keys": entries,
+        });
+        assert!(
+            structural_errors(&doc).is_empty(),
+            "{:?}",
+            structural_errors(&doc)
+        );
+        assert!(semantic_errors(&doc).unwrap().is_empty());
+        // Re-applying the same entries is a no-op (already applied).
+        for (i, e) in doc["advanced_keys"].as_array().unwrap().iter().enumerate() {
+            let parsed = parse_adv_entry(i, e).unwrap();
+            assert!(
+                adv_already_applied(&plan.blob, &plan.keymap, &parsed),
+                "{e}"
+            );
+        }
+        // A different MT time is NOT already applied.
+        let other = parse_adv_entry(
+            0,
+            &json!({"kind":"mt","key":5,"tap":"0x00070004","hold":"0x000700E0","time_ms":300}),
+        )
+        .unwrap();
+        assert!(!adv_already_applied(&plan.blob, &plan.keymap, &other));
+        // Orphan SOCD half is omitted with a warning, never guessed.
+        let mut km2 = plan.keymap.clone();
+        km2[11] = 0x0007000F;
+        let (entries2, warnings2, _) = advanced_keys_section_json(&plan.blob, &km2);
+        assert_eq!(entries2.len(), 1);
+        assert!(
+            warnings2.iter().any(|w| w.contains("socd")),
+            "{warnings2:?}"
+        );
+    }
+
+    #[test]
+    fn he_v2_plan_semantic_and_overlays() {
+        let doc = json!({
+            "schema_version": 1,
+            "device": {"protocol":"he-v2","vid":0x1ca6,"pid":0x2c08},
+            "settings": {"polling_hz": 1000, "os": "macos",
+                         "perf": {"default": {"mode":"rt","actuation_mm":1.5}}},
+            "lighting": {"areas": [{"area":0,"brightness":80,
+                "palette":["#000000","#111111","#222222","#333333",
+                           "#444444","#555555","#666666","#777777"]}]},
+        });
+        assert!(
+            structural_errors(&doc).is_empty(),
+            "{:?}",
+            structural_errors(&doc)
+        );
+        assert!(semantic_errors(&doc).unwrap().is_empty());
+        let plan = plan_sections(&doc);
+        assert!(
+            plan.iter().all(|p| p.status == SectionStatus::ApplyPlanned),
+            "{plan:?}"
+        );
+        // Keymap stays honestly not_applied.
+        let km = json!({
+            "schema_version": 1,
+            "device": {"protocol":"he-v2","vid":0x1ca6,"pid":0x2c08},
+            "keymap": {"mode":"replace","layers":[{"layer":0,"rows":[{"row":0,"codes":[4]}]}]},
+        });
+        let plan = plan_sections(&km);
+        assert_eq!(plan[0].status, SectionStatus::NotApplied);
+        assert!(plan[0].detail.contains("keymap"), "{}", plan[0].detail);
+        // Duplicate area / short palette / duplicate perf override.
+        let bad = json!({
+            "schema_version": 1,
+            "device": {"protocol":"he-v2","vid":0x1ca6,"pid":0x2c08},
+            "settings": {"perf": {"overrides": [
+                {"row":0,"col":1,"mode":"fixed","actuation_mm":2.0},
+                {"row":0,"col":1,"mode":"fixed","actuation_mm":2.5}]}},
+            "lighting": {"areas": [{"area":0,"palette":["#000000"]},
+                                   {"area":0,"on":true}]},
+        });
+        let errs = semantic_errors(&bad).unwrap().join("\n");
+        assert!(errs.contains("duplicate area 0"), "{errs}");
+        assert!(errs.contains("palette has 1"), "{errs}");
+        assert!(errs.contains("duplicate override"), "{errs}");
+        // Lighting overlay preserves untouched live fields.
+        let cur = omg_proto_he::LightingBase {
+            on: true,
+            mode: 3,
+            brightness: 50,
+            speed: 40,
+            direction: 1,
+            color_index: 2,
+        };
+        let want = he_lighting_overlay(&cur, &json!({"area":0,"brightness":80})).unwrap();
+        assert_eq!(want.brightness, 80);
+        assert_eq!(want.mode, 3);
+        assert_eq!(want.direction, 1);
+        assert!(he_lighting_overlay(&cur, &json!({"area":0,"brightness":300})).is_err());
+        // Perf spec parsing is strict.
+        let spec =
+            he_perf_spec(&json!({"mode":"rt","actuation_mm":1.25,"dz_press_mm":0.1})).unwrap();
+        assert_eq!(spec.mode, omg_proto_he::MODE_RAPID);
+        assert!(he_perf_spec(&json!({"mode":"bogus","actuation_mm":1.0})).is_err());
+        assert!(he_perf_spec(&json!({"mode":"fixed"})).is_err());
     }
 }

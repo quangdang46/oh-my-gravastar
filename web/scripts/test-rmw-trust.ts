@@ -181,6 +181,15 @@ function configSession(over: Partial<ConfigSession> = {}): {
       writes.push('writeLightData');
       return { verified: true };
     },
+    advKeyConfig: async () => new Uint8Array(512),
+    writeKeyConfiguration: async () => {
+      writes.push('writeKeyConfiguration');
+      return { verified: true };
+    },
+    writeAdvKeyConfig: async () => {
+      writes.push('writeAdvKeyConfig');
+      return { verified: true };
+    },
     ...over,
   };
   return { session, writes };

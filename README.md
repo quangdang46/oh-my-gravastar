@@ -104,7 +104,7 @@ omg kb916 info --json                      # read K1/K98 wired device informatio
 omg kb916 keys --layer 1 --json             # read a K1/K98 keymap layer
 omg kb916 light get --json                 # decode current lighting settings
 omg kb travel-matrix --json                # read the HE keyboard analog matrix
-omg config get > current.json              # export readable K1/K98 state as desired-state JSON
+omg config get > current.json              # export readable device state (khub916/compx/he-v2) as desired-state JSON
 omg config validate desired.json           # validate a desired-state file offline
 omg config apply desired.json              # print a plan and approval hash, no writes
 omg config apply desired.json --yes --approve <plan_hash>  # apply the approved plan
@@ -186,7 +186,7 @@ The `config` workflow uses [the shared device-config schema](docs/device-config-
 
 ```sh
 omg config schema                         # print the Draft 2020-12 schema
-omg config get > current.json             # read supported state from a connected K1/K98
+omg config get > current.json             # read supported state from a connected config-capable device
 omg config validate desired.json          # validate locally; no HID access
 omg config diff desired.json              # compare the document with live state
 omg config verify desired.json             # validate coverage and compare with live state
@@ -195,7 +195,7 @@ omg config apply desired.json --yes --approve <plan_hash>
 omg config rollback <snapshot-id> --yes   # restore the saved pre-apply snapshot
 ```
 
-`config apply` writes only sections with implemented support. It reports unsupported sections as `not_applied`. Before the first write, it saves a rollback snapshot. The approval hash must match the dry-run plan. `config get`, `diff`, and `verify` currently read the khub916 wired device path.
+`config apply` writes only sections with implemented support (khub916 incl. `advanced_keys`, compx settings/lighting patch+replace, he-v2 settings/lighting/perf; he-v2 keymap stays `not_applied`). It reports unsupported sections as `not_applied`. Before the first write, it saves a rollback snapshot. The approval hash must match the dry-run plan. `config get`, `diff`, and `verify` dispatch by protocol (khub916/compx/he-v2).
 
 ### Keyboard and mouse examples
 

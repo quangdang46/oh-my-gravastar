@@ -62,6 +62,7 @@ const mockSource: SnapshotSource = {
     Array.from({ length: 126 }, (_, i) => ({ r: i & 0xff, g: 0, b: 0 })),
   profile: async () => ({ raw: new Uint8Array(128).fill(7) }),
   macroRegion: async () => new Uint8Array(512),
+  advKeyConfig: async () => new Uint8Array(512),
 };
 
 /** Recording writer; `failOn` names a method that should throw. */
@@ -85,6 +86,8 @@ function mockWriter(failOn: string[] = []): {
       writeCustomLightColors: rec('writeCustomLightColors') as RestoreWriter['writeCustomLightColors'],
       writeMacroRegion: rec('writeMacroRegion') as RestoreWriter['writeMacroRegion'],
       writeProfile: rec('writeProfile') as RestoreWriter['writeProfile'],
+      writeKeyConfiguration: rec('writeKeyConfiguration') as RestoreWriter['writeKeyConfiguration'],
+      writeAdvKeyConfig: rec('writeAdvKeyConfig') as RestoreWriter['writeAdvKeyConfig'],
     },
   };
 }
@@ -372,11 +375,12 @@ section('snapshots — capture / list / get / prune');
   const store = new SnapshotStore(freshStorage());
   const snap = await snapshotBeforeWrite(store, mockSource, 'before test write');
   check('capture stores a snapshot', typeof snap.id === 'string' && snap.label === 'before test write');
-  check('capture got all four sections',
+  check('capture got all five sections',
     snap.sections.keymap !== undefined &&
       snap.sections.lighting !== undefined &&
       snap.sections.macro !== undefined &&
-      snap.sections.profile !== undefined);
+      snap.sections.profile !== undefined &&
+      snap.sections.advkey !== undefined);
   check('keymap captured trusted args 0-3 only', Object.keys(snap.sections.keymap ?? {}).join(',') === '0,1,2,3');
   check('capture reports system args 4-7 skipped', (snap.skipped ?? []).length === 4 && snap.skipped!.every((n) => n.includes('skipped')));
   check('macro stored as 1024 hex chars', (snap.sections.macro ?? '').length === 1024);
@@ -619,7 +623,7 @@ section('rollback — restore snapshot, per-section results');
   const { writer, calls } = mockWriter();
   const ops = planRestore(snap, writer);
   const plan = dryRun(ops);
-  check('planRestore covers all sections', plan.ops.length === 8, `got ${plan.ops.length}`);
+  check('planRestore covers all sections', plan.ops.length === 9, `got ${plan.ops.length}`);
   check('dryRun preview made no calls', calls.length === 0);
 }
 
@@ -648,7 +652,7 @@ section('rollbackSections — best-effort rollback of touched sections');
   const rb = await rollbackSections(snap, writer, ['keymap', 'lighting', 'macro', 'profile'], {
     approve: approveAll,
   });
-  check('all four sections rolled back', rb.rolledBack === 4 && rb.failed === 0 && rb.unavailable.length === 0);
+  check('all sections rolled back', rb.rolledBack === 4 && rb.failed === 0 && rb.unavailable.length === 0);
   check('rollback tx completed + ok', rb.tx.ok && rb.tx.completed);
   check('rollback wrote every section',
     calls.some((c) => c.name === 'writeKeymap') &&

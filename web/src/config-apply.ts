@@ -14,10 +14,12 @@
  *     first-failure, with a `SnapshotStore` restore point captured by the
  *     caller before the transaction starts.
  *
- * Only the khub916 wired subset is lowered — the same sections the Rust
- * `omg config apply` executes today (keymap patch/replace, macros +
- * binds, settings.sleep_seconds, lighting). Everything else reports
- * `not_applied` with the same reasons, never a silent skip.
+ * Only the khub916 wired subset is lowered in the web app (keymap
+ * patch/replace, macros + binds, settings.sleep_seconds, lighting,
+ * advanced_keys). Compx mouse and he-v2 sections are applied by the
+ * Rust CLI but have no session in Custom config here, so they report
+ * `not_applied` with that explicit web-specific reason — never a
+ * silent skip.
  */
 
 import type { PlannedOp, WriteOutcomeLike } from './safety/transaction.ts';
@@ -38,6 +40,14 @@ import {
   decodeKeyValue,
 } from './proto/khub916.ts';
 import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
+import {
+  bindingPayload,
+  normalizeBlob,
+  planMt,
+  planSocd,
+  planTgl,
+  scanAdvBindings,
+} from './proto/advkey916.ts';
 import {
   COLOR_MODEL,
   CUSTOM_LIGHT_SLOTS,
@@ -63,6 +73,9 @@ export interface ConfigSession {
   customLightColors(): Promise<readonly Rgb[]>;
   writeCustomLightColors(colors: readonly Rgb[]): Promise<WriteOutcomeLike>;
   writeLightData(data: Uint8Array): Promise<WriteOutcomeLike>;
+  advKeyConfig(): Promise<Uint8Array>;
+  writeKeyConfiguration(values: readonly number[]): Promise<WriteOutcomeLike>;
+  writeAdvKeyConfig(blob: Uint8Array): Promise<WriteOutcomeLike>;
 }
 
 export interface ConfigSectionPlan {
@@ -104,18 +117,23 @@ export function planConfigSections(doc: Record<string, unknown>): ConfigSectionP
         // khub916 lighting IS the `kb916 light apply` schema (always a
         // patch — `lighting.mode` inside the section is the effect id).
         ok = true;
-      } else if (key === 'advanced_keys') {
-        why = 'advanced_keys apply lowering not yet wired to desired-state';
+      } else if (key === 'advanced_keys' && Array.isArray(section)) {
+        // Chained planMt/planSocd/planTgl + vendor write pair; cmd-18
+        // history persistence unconfirmed (bead dd0) — planned is not
+        // verified, unverified stops the transaction honestly.
+        ok = true;
       } else {
         why = 'no apply path for this section/protocol';
       }
     } else if (protocol === 'compx') {
-      why =
-        modeStr === 'patch'
-          ? 'patch mode is schema-valid but apply-rejected: no read-merge path yet'
-          : 'the web app has no Compx mouse write path for desired-state docs';
+      why = 'web app has no Compx mouse session/write path in Custom config; use `omg config apply` (patch is read-merge there)';
     } else if (protocol === 'he-v2') {
-      why = 'he-v2 apply lowering not yet implemented';
+      why =
+        key === 'settings' || key === 'lighting'
+          ? 'web app has no HE session in Custom config; `omg config apply` lowers he-v2 settings/lighting/perf'
+          : key === 'keymap'
+            ? 'he-v2 keymap config lowering not implemented (proto row writes are hardware-unverified)'
+            : 'no apply path for this section/protocol';
     } else if (protocol === 'sparkplayjoy') {
       why = 'sparkplayjoy is read-only';
     }
@@ -199,6 +217,33 @@ export function configSemanticErrors(doc: Record<string, unknown>): string[] {
       }
     });
   }
+  if (protocol === 'he-v2') {
+    const lighting = doc.lighting as Record<string, unknown> | undefined;
+    if (lighting && Array.isArray(lighting.areas)) {
+      const seen = new Set<number>();
+      lighting.areas.forEach((a, i) => {
+        const rec = a as Record<string, unknown>;
+        if (typeof rec.area === 'number') {
+          if (seen.has(rec.area)) errs.push(`lighting.areas: duplicate area ${rec.area}`);
+          seen.add(rec.area);
+        }
+        if (Array.isArray(rec.palette) && rec.palette.length !== 8) {
+          errs.push(`lighting.areas[${i}].palette has ${rec.palette.length} colours, want exactly 8`);
+        }
+      });
+    }
+    const settings = doc.settings as Record<string, unknown> | undefined;
+    const perf = settings?.perf as Record<string, unknown> | undefined;
+    if (perf && Array.isArray(perf.overrides)) {
+      const seen = new Set<string>();
+      for (const o of perf.overrides) {
+        const rec = o as Record<string, unknown>;
+        const k = `${String(rec.row)},${String(rec.col)}`;
+        if (seen.has(k)) errs.push(`settings.perf.overrides: duplicate override (${k})`);
+        seen.add(k);
+      }
+    }
+  }
   // advanced_keys entries implicitly write keymap arg 0 at their slot(s)
   // (D7): mt→key, socd→key_a+key_b, tgl→key+toggle.
   if (Array.isArray(doc.advanced_keys)) {
@@ -232,6 +277,8 @@ export const NEEDED_SNAPSHOT: Record<string, SnapshotSectionName[]> = {
   // lighting writes custom colours (cmd 6), the profile blob (cmd 4)
   // and the light-data blob (cmd 10).
   lighting: ['lighting', 'profile'],
+  // advanced_keys rewrites arg-0 bindings AND the history blob.
+  advanced_keys: ['keymap', 'advkey'],
 };
 
 /** Deterministic JSON: object keys sorted recursively (arrays keep order). */
@@ -660,9 +707,126 @@ async function applyLighting(
   return last;
 }
 
+type AdvEntry =
+  | { kind: 'mt'; key: number; tap: number; hold: number; time: number }
+  | { kind: 'socd'; keyA: number; keyB: number; direction: number }
+  | { kind: 'tgl'; key: number; toggle: number };
+
+function parseDirection(v: unknown, i: number): number {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 3) return v;
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    const map: Record<string, number> = {
+      '0': 0, last: 0, 'last-input': 0, lastinputpriority: 0,
+      '1': 1, a: 1, 'key-a': 1, keya: 1, 'priority-a': 1, absoluteprioritykeyone: 1,
+      '2': 2, b: 2, 'key-b': 2, keyb: 2, 'priority-b': 2, absoluteprioritykeytwo: 2,
+      '3': 3, cancel: 3, 'all-cancel': 3, allcancel: 3,
+    };
+    if (t in map) return map[t]!;
+  }
+  throw new Error(`advanced_keys[${i}].direction: want 0..=3 or a direction name`);
+}
+
+function parseAdvEntry(e: Record<string, unknown>, i: number): AdvEntry {
+  const slot = (field: string): number => {
+    const v = e[field];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+      throw new Error(`advanced_keys[${i}].${field}: not a slot index`);
+    }
+    return v;
+  };
+  switch (e.kind) {
+    case 'mt': {
+      const timeMs = e.time_ms;
+      if (typeof timeMs !== 'number' || !Number.isInteger(timeMs) || timeMs < 0 || timeMs > 1000 || timeMs % 10 !== 0) {
+        throw new Error(`advanced_keys[${i}].time_ms must be 0..=1000 in 10 ms steps`);
+      }
+      if (typeof e.tap !== 'string' || typeof e.hold !== 'string') {
+        throw new Error(`advanced_keys[${i}].tap/hold must be key-value strings`);
+      }
+      return { kind: 'mt', key: slot('key'), tap: parseKeyValue(e.tap), hold: parseKeyValue(e.hold), time: timeMs / 10 };
+    }
+    case 'socd':
+      return { kind: 'socd', keyA: slot('key_a'), keyB: slot('key_b'), direction: parseDirection(e.direction, i) };
+    case 'tgl':
+      return { kind: 'tgl', key: slot('key'), toggle: slot('toggle') };
+    default:
+      throw new Error(`advanced_keys[${i}].kind '${String(e.kind)}' is not mt/socd/tgl`);
+  }
+}
+
+/** Idempotent desired-state check — mirrors Rust `adv_already_applied`. */
+function advAlreadyApplied(blob: Uint8Array, keymap: readonly number[], entry: AdvEntry): boolean {
+  const bindings = scanAdvBindings(keymap);
+  const at = (idx: number, kind: string) => bindings.find((b) => b.index === idx && b.kind === kind);
+  const payloadEq = (b: ReturnType<typeof at>, want: number[]): boolean => {
+    if (!b) return false;
+    const p = bindingPayload(blob, b);
+    return p !== null && p.length === want.length && p.every((v, i) => (v >>> 0) === (want[i]! >>> 0));
+  };
+  switch (entry.kind) {
+    case 'mt': {
+      const b = at(entry.key, 'mt');
+      return !!b && b.detail.kind === 'mt' && b.detail.time === entry.time && payloadEq(b, [entry.tap, entry.hold]);
+    }
+    case 'socd': {
+      const a = at(entry.keyA, 'socd');
+      const b = at(entry.keyB, 'socd');
+      return !!a && !!b && a.slot === b.slot &&
+        a.detail.kind === 'socd' && a.detail.direction === entry.direction && !a.detail.keyB &&
+        b.detail.kind === 'socd' && b.detail.direction === entry.direction && b.detail.keyB;
+    }
+    case 'tgl': {
+      const want = keymap[entry.toggle];
+      return want !== undefined && payloadEq(at(entry.key, 'tgl'), [want]);
+    }
+  }
+}
+
+/**
+ * Apply `advanced_keys` — mirrors Rust `apply_khub_adv`: parse all,
+ * double-read-validated history + guarded arg-0 keymap, plan every
+ * non-converged entry in memory (opaque/already-bound aborts pre-write),
+ * then ONE vendor write pair (cmd 3 keymap, cmd 18 history). Converged
+ * docs write nothing. Cmd-18 persistence is unconfirmed (bead dd0):
+ * an unverified history outcome is returned as-is so the transaction
+ * stops and reports applied-unverified, never success.
+ */
+async function applyAdvancedKeys(
+  session: ConfigSession,
+  entries: Record<string, unknown>[],
+): Promise<WriteOutcomeLike> {
+  const parsed = entries.map((e, i) => parseAdvEntry(e, i));
+  const first = normalizeBlob(await session.advKeyConfig());
+  const second = normalizeBlob(await session.advKeyConfig());
+  if (!first.every((b, i) => b === second[i])) {
+    throw new Error('advanced-key history reads disagree — refusing to plan on an untrusted base; nothing was sent');
+  }
+  let blob: Uint8Array = first;
+  let keymap = await guardedKeymapBase(session, 0, 0);
+  let changed = false;
+  for (const entry of parsed) {
+    if (advAlreadyApplied(blob, keymap, entry)) continue;
+    const plan =
+      entry.kind === 'mt'
+        ? planMt(blob, keymap, entry.key, entry.tap, entry.hold, entry.time)
+        : entry.kind === 'socd'
+          ? planSocd(blob, keymap, entry.keyA, entry.keyB, entry.direction)
+          : planTgl(blob, keymap, entry.key, entry.toggle);
+    blob = plan.blob;
+    keymap = plan.keymap;
+    changed = true;
+  }
+  if (!changed) return { verified: true };
+  const km = await session.writeKeyConfiguration(keymap);
+  if (km.verified === false) return km;
+  return session.writeAdvKeyConfig(blob);
+}
+
 /**
  * Lower a validated khub916 doc into transaction ops. Order matches the
- * Rust apply: keymap → macros (incl. binds) → lighting → settings. Ops
+ * Rust apply: keymap → macros (incl. binds) → advanced_keys →
+ * lighting → settings. Ops
  * for sections the plan marked `not_applied` are never produced — the
  * caller reports them separately.
  */
@@ -695,6 +859,17 @@ export function configToOps(
       label: `macros (${macros.length} entr${macros.length === 1 ? 'y' : 'ies'})`,
       payload: macros,
       apply: () => applyMacros(session, macros as Record<string, unknown>[]),
+    });
+  }
+
+  const adv = doc.advanced_keys;
+  if (Array.isArray(adv) && adv.length > 0) {
+    ops.push({
+      type: 'adv_write',
+      section: 'advanced_keys',
+      label: `advanced_keys (${adv.length} entr${adv.length === 1 ? 'y' : 'ies'})`,
+      payload: adv,
+      apply: () => applyAdvancedKeys(session, adv as Record<string, unknown>[]),
     });
   }
 

@@ -462,7 +462,7 @@ fn he_geometry_state(
     Ok(Value::Object(std::mem::take(st)))
 }
 
-fn rate_hz(id: u8) -> u32 {
+pub(crate) fn rate_hz(id: u8) -> u32 {
     match id {
         0 => 8000,
         1 => 4000,
@@ -475,7 +475,7 @@ fn rate_hz(id: u8) -> u32 {
     }
 }
 
-fn perf_json(p: &he::KeyPerf) -> Value {
+pub(crate) fn perf_json(p: &he::KeyPerf) -> Value {
     json!({
         "mode": if p.mode == he::MODE_RAPID { "rt" } else { "fixed" },
         "mode_id": p.mode,
@@ -495,7 +495,7 @@ fn perf_json(p: &he::KeyPerf) -> Value {
     })
 }
 
-fn light_json(l: &he::LightingBase) -> Value {
+pub(crate) fn light_json(l: &he::LightingBase) -> Value {
     json!({
         "on": l.on,
         "mode": l.mode,
@@ -507,7 +507,7 @@ fn light_json(l: &he::LightingBase) -> Value {
     })
 }
 
-fn rgb_hex(c: &he::Rgb) -> String {
+pub(crate) fn rgb_hex(c: &he::Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
@@ -839,6 +839,27 @@ pub fn mouse_validate(want: &pm::MouseConfig, id: &pm::Identity) -> Vec<String> 
             want.stage_count,
             pm::MAX_STAGES
         ));
+    }
+    if want.current_stage >= want.stage_count.max(1) && want.stage_count <= pm::MAX_STAGES {
+        problems.push(format!(
+            "current_stage {} is not within stage_count {}",
+            want.current_stage, want.stage_count
+        ));
+    }
+    // DPI values the sensor cannot store exactly would be silently
+    // clamped/rounded by set_dpi — reject instead (§Safety 4/7).
+    for (i, &dpi) in want
+        .dpi
+        .iter()
+        .enumerate()
+        .take(want.stage_count.min(pm::MAX_STAGES))
+    {
+        if !(50..=id.sensor.max_dpi).contains(&dpi) || dpi % 50 != 0 {
+            problems.push(format!(
+                "dpi[{i}] {dpi} is not storable on {} (50..={} in 50 steps)",
+                id.sensor.name, id.sensor.max_dpi
+            ));
+        }
     }
     if want.current_stage >= pm::MAX_STAGES {
         problems.push(format!(

@@ -286,6 +286,9 @@ function configSession(mode: number, keymapFill = 4): { session: ConfigSession; 
       customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
       writeCustomLightColors: rec('writeCustomLightColors'),
       writeLightData: rec('writeLightData'),
+      advKeyConfig: async () => new Uint8Array(512),
+      writeKeyConfiguration: rec('writeKeyConfiguration'),
+      writeAdvKeyConfig: rec('writeAdvKeyConfig'),
     },
   };
 }

@@ -1,5 +1,5 @@
 {
-  "description": "Capability-gate cases shared by Rust plan_sections and web planConfigSections. Only khub916 docs are pinned here — the web app has no compx write path, so compx/he-v2 expectations legitimately differ per implementation and are covered by each side's own tests. expect maps section name -> 'planned' | 'not_applied'.",
+  "description": "Capability-gate cases shared by Rust plan_sections and web planConfigSections. Only khub916 docs are pinned here \u2014 compx/he-v2 expectations legitimately differ per implementation (CLI lowers compx patch/replace and he-v2 settings/lighting; web has no compx/HE session in Custom config and reports not_applied with that reason) and are covered by each side's own tests. expect maps section name -> 'planned' | 'not_applied'.",
   "cases": [
     {
       "name": "khub916 keymap patch planned",
@@ -96,7 +96,7 @@
       }
     },
     {
-      "name": "khub916 advanced_keys not applied",
+      "name": "khub916 advanced_keys planned",
       "doc": {
         "schema_version": 1,
         "device": {
@@ -104,17 +104,22 @@
           "vid": 7789,
           "pid": 62721
         },
-        "advanced_keys": {
-          "mode": "replace",
-          "entries": []
-        }
+        "advanced_keys": [
+          {
+            "kind": "mt",
+            "key": 1,
+            "tap": "0x00070005",
+            "hold": "0x00070006",
+            "time_ms": 200
+          }
+        ]
       },
       "expect": {
-        "advanced_keys": "not_applied"
+        "advanced_keys": "planned"
       }
     },
     {
-      "name": "khub916 mixed doc plans only wired sections",
+      "name": "khub916 mixed doc plans all wired sections",
       "doc": {
         "schema_version": 1,
         "device": {
@@ -140,17 +145,22 @@
         "lighting": {
           "mode": "static"
         },
-        "advanced_keys": {
-          "mode": "replace",
-          "entries": []
-        }
+        "advanced_keys": [
+          {
+            "kind": "mt",
+            "key": 1,
+            "tap": "0x00070005",
+            "hold": "0x00070006",
+            "time_ms": 200
+          }
+        ]
       },
       "expect": {
         "keymap": "planned",
         "macros": "planned",
         "settings": "planned",
         "lighting": "planned",
-        "advanced_keys": "not_applied"
+        "advanced_keys": "planned"
       }
     }
   ]
