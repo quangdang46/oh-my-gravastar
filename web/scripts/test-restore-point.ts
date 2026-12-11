@@ -50,10 +50,18 @@ check('GIF_FRAME_PERIOD_MS >= 34 (<=30 fps)', GIF_FRAME_PERIOD_MS >= 34);
   const device = {
     vendorId: 0x258a,
     productId: 0x010c,
-    sendFeatureReport: async () => {
-      sends.push(performance.now());
+    sendFeatureReport: async (_reportId: number, data: Uint8Array) => {
+      // Only cmd-8 frames count toward pacing; the unknown-model gate
+      // first sends a device-info query (cmd 0x82).
+      if (data[0] === 8) sends.push(performance.now());
     },
-    receiveFeatureReport: async () => new DataView(new ArrayBuffer(520)),
+    receiveFeatureReport: async () => {
+      // Device-info reply: echo header + known K1 Pro UUID (live fixture).
+      const buf = new Uint8Array(520);
+      buf.set([0x82, 0x01, 0x00, 0x01, 0x00, 0x0a, 0x00], 0);
+      buf.set([0x03, 0x00, 0x00, 0x00, 0x01, 0x97, 0x01, 0x00, 0x00], 7);
+      return new DataView(buf.buffer);
+    },
   };
   const session = new Khub916Session(device as never, 6);
   const frame = new Uint8Array(378);
