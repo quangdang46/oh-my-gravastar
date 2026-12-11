@@ -15,4 +15,5 @@ export * from './policy.ts';
 export * from './snapshots.ts';
 export * from './transaction.ts';
 export * from './rollback.ts';
+export * from './backup.ts';
 export * from './audit-log.ts';

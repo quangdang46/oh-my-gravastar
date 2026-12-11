@@ -105,8 +105,7 @@ const good: LightingSceneConfig = {
   const off = parseSceneConfig({ schema: 1, mode: 0, speed: 0, brightness: 0 });
   check('off scene warns', sceneIssues(off).some((i) => /off/i.test(i)), sceneIssues(off).join('|'));
 
-  const unknown = parseSceneConfig({ schema: 1, mode: 999, speed: 0, brightness: 0 });
-  check('unknown mode warns', sceneIssues(unknown).some((i) => /not in the known/.test(i)));
+  check('unknown mode rejected at parse', throws(() => parseSceneConfig({ schema: 1, mode: 999, speed: 0, brightness: 0 })));
 
   const rainbow = parseSceneConfig({ schema: 1, mode: 3, speed: 4, brightness: 9, color: '#00ff00' });
   check('colour on multi-mode warns', sceneIssues(rainbow).some((i) => /single-colour/.test(i)));

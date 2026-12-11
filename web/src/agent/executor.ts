@@ -28,17 +28,18 @@ import {
   COLOR_MODEL,
   CUSTOM_LIGHT_SLOTS,
   decodeLightState,
+  lightModeInfo,
   parseColor,
   withGroupColor,
   withLightMode,
   type Rgb,
 } from '../proto/light.ts';
 import { normalizeBlob, planMt, planSocd, planTgl, type AdvPlan } from '../proto/advkey916.ts';
-import { LIGHT_DATA_BYTES, PROFILE_BYTES, profileWithSleepSeconds } from '../proto/khub916.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES, decodeKeyValue, profileWithSleepSeconds } from '../proto/khub916.ts';
 import { MACRO_REGION_BYTES } from '../proto/macro916.ts';
 import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
 import { planRestore, restoreSkipped, type RestoreWriter } from '../safety/rollback.ts';
-import type { SnapshotStore } from '../safety/snapshots.ts';
+import { snapshotIdentityMismatch, type SnapshotIdentity, type SnapshotStore } from '../safety/snapshots.ts';
 import {
   dryRun as txDryRun,
   runTransaction,
@@ -63,6 +64,7 @@ import { validatePlanAgainstContext, type PlanValidation } from './validator.ts'
  * when a path is absent.
  */
 export interface AgentSession extends DeviceReader, RestoreWriter {
+  snapshotIdentity?(): SnapshotIdentity | Promise<SnapshotIdentity>;
   writeKeymap?(layer: number, system: number, values: readonly number[]): Promise<WriteOutcomeLike>;
   writeKeyConfiguration?(values: readonly number[]): Promise<WriteOutcomeLike>;
   writeProfile?(blob: Uint8Array): Promise<WriteOutcomeLike>;
@@ -172,7 +174,19 @@ function patchValues(
         `keymap index ${e.index} out of range: the guarded base has ${out.length} slots — nothing was sent`,
       );
     }
-    out[e.index] = e.value >>> 0;
+    const old = out[e.index] ?? 0;
+    const next = e.value >>> 0;
+    if (old !== next && old !== 0 && decodeKeyValue(old).kind === 'unknown') {
+      throw new Error(
+        `keymap slot ${e.index} holds opaque value 0x${old.toString(16)} (unknown tag) — refusing to overwrite it; nothing was sent`,
+      );
+    }
+    if (old !== next && next !== 0 && decodeKeyValue(next).kind === 'unknown') {
+      throw new Error(
+        `keymap slot ${e.index}: new value 0x${next.toString(16)} has an unknown tag — refusing to write an undocumented encoding; nothing was sent`,
+      );
+    }
+    out[e.index] = next;
   }
   return out;
 }
@@ -231,11 +245,20 @@ function lowerSetLight(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
           );
         }
         const cur = decodeLightState(profile.raw);
-        const mode = typeof cfg.mode === 'number' ? cfg.mode : (cur?.mode ?? 0);
-        const speed = typeof cfg.speed === 'number' ? cfg.speed : (cur?.speed ?? 0);
-        const bright = typeof cfg.brightness === 'number' ? cfg.brightness : (cur?.brightness ?? 0);
+        if (cur === null) {
+          throw new Error('set_light: profile is undecodable — aborting instead of defaulting mode/speed/brightness to 0; nothing was sent');
+        }
+        if (typeof cfg.mode === 'number' && !lightModeInfo(cfg.mode)) {
+          throw new Error(`set_light: mode ${cfg.mode} is not a known lighting mode — refusing to write it`);
+        }
+        if (typeof cfg.mode !== 'number' && !lightModeInfo(cur.mode)) {
+          throw new Error(`set_light: current mode ${cur.mode} is unknown — it may only be kept unchanged, not edited`);
+        }
+        const mode = typeof cfg.mode === 'number' ? cfg.mode : cur.mode;
+        const speed = typeof cfg.speed === 'number' ? cfg.speed : cur.speed;
+        const bright = typeof cfg.brightness === 'number' ? cfg.brightness : cur.brightness;
         const colorModel =
-          typeof cfg.color_model === 'number' ? cfg.color_model : (cur?.colorModel ?? COLOR_MODEL.MIXING);
+          typeof cfg.color_model === 'number' ? cfg.color_model : cur.colorModel;
         const blob = withLightMode(profile.raw, mode, speed, bright, colorModel);
         return writeProfile.call(session, blob);
       },
@@ -253,14 +276,24 @@ function lowerSetLight(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
         const readData = need(session.lightColorData?.bind(session), 'light-data');
         const writeData = need(session.writeLightData, 'light-data');
         const readProfile = session.profile?.bind(session);
-        let mode = 0;
-        if (readProfile && typeof cfg.mode === 'number') {
+        let mode: number;
+        if (typeof cfg.mode === 'number') {
+          if (!lightModeInfo(cfg.mode)) {
+            throw new Error(`set_light: mode ${cfg.mode} is not a known lighting mode — refusing to write it`);
+          }
           mode = cfg.mode;
         } else if (readProfile) {
           const profile = await readProfile();
-          mode = decodeLightState(profile.raw)?.mode ?? 0;
-        } else if (typeof cfg.mode === 'number') {
-          mode = cfg.mode;
+          const cur = decodeLightState(profile.raw);
+          if (cur === null) {
+            throw new Error('set_light: profile is undecodable — aborting instead of defaulting the mode to 0; nothing was sent');
+          }
+          if (!lightModeInfo(cur.mode)) {
+            throw new Error(`set_light: current mode ${cur.mode} is unknown — group colour for an unknown mode is refused`);
+          }
+          mode = cur.mode;
+        } else {
+          throw new Error('set_light: no mode given and no profile read path — refusing to default the mode to 0');
         }
         const blob = await readData();
         if (blob.length !== LIGHT_DATA_BYTES) {
@@ -497,7 +530,27 @@ function lowerRestoreSnapshot(
   }
   // planRestore produces policy-typed PlannedOps bound to the session's
   // verified write methods — the same path the UI restore uses.
-  return planRestore(snap, session, op.sections);
+  const ops = planRestore(snap, session, op.sections);
+  if (!session.snapshotIdentity || ops.length === 0) return ops;
+  // Identity gate runs inside the first op's apply(), before any write:
+  // a snapshot from a different model is refused, never silently applied.
+  const first = ops[0]!;
+  const origApply = first.apply;
+  let checked = false;
+  first.apply = async () => {
+    if (!checked) {
+      checked = true;
+      const current = await session.snapshotIdentity!();
+      const mismatch = snapshotIdentityMismatch(snap, current);
+      if (mismatch && 'refuse' in mismatch) {
+        throw new Error(
+          `refusing to restore snapshot: ${mismatch.refuse} — restore to a different model needs an explicit override; nothing was sent`,
+        );
+      }
+    }
+    return origApply();
+  };
+  return ops;
 }
 
 function lowerSetProfileSection(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {

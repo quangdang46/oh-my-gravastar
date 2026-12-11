@@ -48,6 +48,9 @@ import {
   type MacroIssue,
 } from './macro-studio.ts';
 import { confirmDialog, promptDialog } from './modal.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { snapshotIsComplete } from './safety/snapshots.ts';
+import { rollbackSections } from './safety/rollback.ts';
 import {
   createEditBar,
   syncEditBar,
@@ -1009,35 +1012,45 @@ export class MacroPage {
     const desc = isNew
       ? `Create new macro "${entry.name}" with ${entry.steps.length} step(s)`
       : `Replace macro "${entries[slot]?.name ?? ''}" with "${entry.name}" (${entry.steps.length} step(s))`;
+    const session = app.connected.session;
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Macro save', ['macro'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not save the macro: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: 'Save macros to the keyboard?',
       bodyText: `${desc}.\n\nThis overwrites the whole macro list stored on the keyboard with the list shown on this page — including any macros you have not opened. Keys and lighting are not touched.`,
       impact: {
         affected: ['Whole macro list'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, ['macro']),
         rollback: 'full',
         restartRisk: false,
       },
-      hint: 'You can save a full backup of the keyboard first on the Backup & restore page.',
       confirmLabel: 'Save to keyboard',
     });
     if (!ok) return;
-
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
     this.busy = true;
     this.render();
+    let entered = false;
     try {
-      await app.connected.session.writeMacroRegion(region);
+      entered = true;
+      await session.writeMacroRegion(region);
       // Verified — store the padded region we sent (read-back matched).
       app.snapshot.macro = padMacroRegion(region);
       this.selected = slot;
       setStatus(`${desc} — saved and checked on the keyboard.`);
       emit();
     } catch (e) {
+      if (entered) await rollbackSections(backupSnap, session, ['macro'], { approve: () => true }).catch(() => null);
       setStatus(`Could not save the macro: ${e instanceof Error ? e.message : String(e)}`, true);
-      // Re-read in case the write partially landed.
       try {
-        app.snapshot.macro = await app.connected.session.macroRegion();
+        app.snapshot.macro = await session.macroRegion();
         emit();
       } catch {
         /* keep stale snapshot */
@@ -1066,6 +1079,14 @@ export class MacroPage {
       setStatus(`Could not prepare the macro data: ${err instanceof Error ? err.message : String(err)}`, true);
       return;
     }
+    const session = app.connected.session;
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Macro delete', ['macro'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (err) {
+      setStatus(`Could not delete the macro: ${err instanceof Error ? err.message : String(err)}`, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: `Delete macro "${e.name}"?`,
       bodyText:
@@ -1075,19 +1096,22 @@ export class MacroPage {
       impact: {
         affected: [`Macro "${e.name}"`, 'Whole macro list (rewritten)'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, ['macro']),
         rollback: 'full',
         restartRisk: false,
       },
-      hint: 'You can save a full backup of the keyboard first on the Backup & restore page.',
       confirmLabel: 'Delete macro',
       danger: true,
     });
     if (!ok) return;
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (err) { setStatus(err instanceof Error ? err.message : String(err), true); return; }
     this.busy = true;
     this.render();
+    let entered = false;
     try {
-      await app.connected.session.writeMacroRegion(region);
+      entered = true;
+      await session.writeMacroRegion(region);
       app.snapshot.macro = padMacroRegion(region);
       if (this.selected === i) {
         this.selected = null;
@@ -1103,6 +1127,7 @@ export class MacroPage {
       setStatus(`Deleted macro "${e.name}" — saved and checked on the keyboard.`);
       emit();
     } catch (err) {
+      if (entered) await rollbackSections(backupSnap, session, ['macro'], { approve: () => true }).catch(() => null);
       setStatus(`Could not delete the macro: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       this.busy = false;
@@ -1148,6 +1173,14 @@ export class MacroPage {
       return kv || 'empty';
     };
 
+    const session = app.connected.session;
+    let backupSnap;
+    try {
+      backupSnap = await captureRequiredBackup(session, 'Macro bind', ['keymap'], identityOf(app.connected.device, app.snapshot.info));
+    } catch (e) {
+      setStatus(`Could not save the key change: ${e instanceof Error ? e.message : String(e)}`, true);
+      return;
+    }
     const before = await oldLabel().catch(() => 'unknown');
     const macroName = unbind ? '' : (this.entries()[index]?.name ?? `#${index}`);
     const desc = unbind
@@ -1159,16 +1192,18 @@ export class MacroPage {
       impact: {
         affected: ['One key assignment'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, ['keymap']),
         rollback: 'full',
         restartRisk: false,
       },
       confirmLabel: 'Save to keyboard',
     });
     if (!ok) return;
-
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { setStatus(e instanceof Error ? e.message : String(e), true); return; }
     this.busy = true;
     this.render();
+    let entered = false;
     try {
       // §Safety 6 — the bind rewrites the WHOLE keymap table; the base
       // must be a complete, trusted read. `keymapBase` aborts on an
@@ -1192,7 +1227,8 @@ export class MacroPage {
       }
       const nextVals = values.slice();
       nextVals[slot] = value;
-      await app.connected.session.writeKeymap(layer, 0, nextVals);
+      entered = true;
+      await session.writeKeymap(layer, 0, nextVals);
       // Refresh the cached decode for this arg.
       app.snapshot.keymaps.delete(arg);
       void ensureKeymap(arg).catch(() => {});
@@ -1203,6 +1239,7 @@ export class MacroPage {
       );
       emit();
     } catch (e) {
+      if (entered) await rollbackSections(backupSnap, session, ['keymap'], { approve: () => true }).catch(() => null);
       setStatus(`Could not save the key change: ${e instanceof Error ? e.message : String(e)}`, true);
     } finally {
       this.busy = false;

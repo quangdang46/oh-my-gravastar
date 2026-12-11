@@ -26,12 +26,16 @@
  */
 
 import { app, emit, setStatus, subscribe } from './state.ts';
-import { promptDialog } from './modal.ts';
+import { confirmDialog, promptDialog } from './modal.ts';
+import { assertSessionStillCurrent } from './safety/backup.ts';
+import { snapshotIsComplete } from './safety/snapshots.ts';
 import type { DeviceLike } from './core/device-model.ts';
 import type { ProfileHistoryEntry } from './profile-history.ts';
 import {
   applyWholeEntry,
   captureNamedSnapshot,
+  captureWholeEntryBackup,
+  wholeEntryRequiredSections,
   profileHistoryStore,
 } from './profiles.ts';
 import {
@@ -154,7 +158,24 @@ async function applyEntry(id: string): Promise<void> {
   log = [];
   emit();
   try {
-    const lines = await applyWholeEntry(entry);
+    const session = app.connected?.session;
+    const backupSnap = await captureWholeEntryBackup(entry);
+    const ok = await confirmDialog({
+      title: `Apply profile "${entry.name}"?`,
+      bodyText: 'Every section in this profile is written back to the keyboard and checked. A complete backup of the current state was captured first.',
+      impact: {
+        affected: ['Whole saved profile'],
+        persistent: true,
+        backupCaptured: snapshotIsComplete(backupSnap, wholeEntryRequiredSections(entry)),
+        rollback: 'full',
+        restartRisk: false,
+      },
+      confirmLabel: 'Apply profile',
+      danger: true,
+    });
+    if (!ok) { log = ['Apply cancelled — the keyboard was not changed.']; return; }
+    assertSessionStillCurrent(session, app.connected, app.reconnectedSilently);
+    const lines = await applyWholeEntry(entry, backupSnap);
     const outcome = classifyOutcome(lines);
     switcher().recordSwitch({
       ts: new Date().toISOString(),

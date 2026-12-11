@@ -46,7 +46,7 @@ import { confirmDialog } from './modal.ts';
 
 export interface LightingSceneConfig {
   schema: 1;
-  /** Wire mode id (profile `raw[9..11]`) — any u16 the firmware knows. */
+  /** Wire mode id (profile `raw[9..11]`) — must be in LIGHT_MODES. */
   mode: number;
   /** Vendor limit 0–20. */
   speed: number;
@@ -90,6 +90,9 @@ export function parseSceneConfig(input: unknown): LightingSceneConfig {
     throw new Error(`Unsupported scene schema ${JSON.stringify(raw.schema)} (want 1).`);
   }
   const mode = intIn(raw.mode, 0, 0xffff, 'mode');
+  if (!LIGHT_MODES.some((m) => m.id === mode)) {
+    throw new Error(`mode ${mode} is not a known lighting mode (outside LIGHT_MODES) — refusing to load a scene that would write an unknown mode`);
+  }
   const speed = intIn(raw.speed, 0, 20, 'speed');
   const brightness = intIn(raw.brightness, 0, 20, 'brightness');
 

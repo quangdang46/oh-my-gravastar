@@ -47,6 +47,9 @@ export interface JournalEntry {
   started: string;
   finished: string;
   result: JournalResult;
+  /** True when apply() was actually entered (write may have landed,
+   *  even if it then failed) — rollback must include these sections. */
+  entered?: boolean;
   error?: string;
 }
 
@@ -176,6 +179,7 @@ export async function runTransaction(
         ...base,
         finished: new Date().toISOString(),
         result,
+        entered: true,
         ...(verified ? {} : { error: 'write sent but read-back did not confirm it' }),
       });
       if (!verified && opts.stopOnUnverified) {
@@ -187,6 +191,7 @@ export async function runTransaction(
         ...base,
         finished: new Date().toISOString(),
         result: 'failed',
+        entered: true,
         error: msg(e),
       });
       completed = false;

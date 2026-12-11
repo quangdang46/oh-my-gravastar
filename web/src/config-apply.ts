@@ -501,6 +501,8 @@ async function applyMacros(
       if (key >= base.length) {
         throw new Error(`macros[${i}].bind: key slot ${key} out of range`);
       }
+      // §Safety 7: never overwrite an opaque (unknown-tag) slot.
+      assertKeymapSlotEditable(base[key] ?? 0, macroKeyValue(mtype, loops, slot), key);
       bindPlans.push({ layer, system, key, value: macroKeyValue(mtype, loops, slot) });
     }
   }
@@ -519,6 +521,7 @@ async function applyMacros(
     if (bp.key >= base.length) {
       throw new Error(`macro bind key slot ${bp.key} out of range — nothing was sent`);
     }
+    assertKeymapSlotEditable(base[bp.key] ?? 0, bp.value, bp.key);
     const values = base.slice();
     values[bp.key] = bp.value;
     await session.writeKeymap(bp.layer, bp.system, values);
@@ -584,6 +587,16 @@ async function applyLighting(
   }
   const mode = has('mode') ? (section.mode as number) : current.mode;
   const modeInfo = lightModeInfo(mode);
+  if (has('mode') && !modeInfo) {
+    throw new Error(`lighting mode ${mode} is not a known mode (outside LIGHT_MODES) — refusing to write it; nothing was sent`);
+  }
+  const unknownKeeping = !has('mode') && !modeInfo;
+  if (unknownKeeping && (has('speed') || has('brightness') || has('color_model') || has('color'))) {
+    throw new Error(
+      `current lighting mode ${current.mode} is unknown — it may only be kept unchanged; ` +
+      'speed/brightness/colour edits for an unknown mode are refused (per-key colours may still change)',
+    );
+  }
   const speed = has('speed') ? (section.speed as number) : current.speed;
   const brightness = has('brightness') ? (section.brightness as number) : current.brightness;
   let colorModel: number;
@@ -598,7 +611,10 @@ async function applyLighting(
     throw new Error('speed/brightness must be ≤ 20 (vendor limit)');
   }
   // Profile blob built BEFORE any write (bad mode fails untouched).
-  const profileBlob = withLightMode(profile.raw, mode, speed, brightness, colorModel);
+  // Unknown mode kept unchanged: profile record is never rewritten.
+  const profileBlob = unknownKeeping
+    ? profile.raw
+    : withLightMode(profile.raw, mode, speed, brightness, colorModel);
   let groupBlob: Uint8Array | null = null;
   if (has('color') && colorModel === COLOR_MODEL.MONOCHROME) {
     const c = parseColor(section.color, 'color');

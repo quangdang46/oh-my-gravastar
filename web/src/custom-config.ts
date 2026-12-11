@@ -27,14 +27,17 @@ import {
   configToOps,
   configPlanHash,
   missingSnapshotSections,
+  NEEDED_SNAPSHOT,
 } from './config-apply.ts';
 import { dryRun, runTransaction } from './safety/transaction.ts';
 import { confirmDialog } from './modal.ts';
 import {
-  SnapshotStore,
-  snapshotBeforeWrite,
+  snapshotIsComplete,
   type DeviceSnapshot,
+  type SnapshotSectionName,
 } from './safety/snapshots.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
+import { rollbackSections } from './safety/rollback.ts';
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -335,46 +338,54 @@ export function renderCustomConfig(root: HTMLElement): void {
       // the section plan and the connected device — shown in the dialog
       // so the user approves a specific, reproducible state.
       const c = app.connected;
-      void configPlanHash(doc, plan, {
-        vendorId: c.device.vendorId,
-        productId: c.device.productId,
-        usagePage: c.collection.usagePage,
-      })
-        .then((hash) =>
-          confirmDialog({
+      const required = [...new Set(ops.flatMap((o) => NEEDED_SNAPSHOT[o.section ?? ''] ?? []))] as SnapshotSectionName[];
+      void (async () => {
+        try {
+          // Capture + completeness gate BEFORE the confirm dialog
+          // claims a restore point exists.
+          const snap = await captureRequiredBackup(
+            sessionAtPlan, 'Custom config apply', required,
+            identityOf(c.device, app.snapshot?.info),
+          );
+          const hash = await configPlanHash(doc, plan, {
+            vendorId: c.device.vendorId,
+            productId: c.device.productId,
+            usagePage: c.collection.usagePage,
+          });
+          const ok = await confirmDialog({
             title: 'Apply this config to the keyboard?',
             bodyText:
               'This writes the changes below to the keyboard and checks each ' +
-              'step was saved. A restore point is saved first — you can roll ' +
+              'step was saved. A restore point was saved first — you can roll ' +
               'back from the Backup & restore page.',
             preText: `${summary}\nplan ${hash.slice(0, 16)}`,
             hint: 'Sections marked not_applied are skipped and reported.',
+            impact: {
+              affected: ops.map((o) => o.label ?? o.type),
+              persistent: true,
+              backupCaptured: snapshotIsComplete(snap, required),
+              rollback: 'full',
+              restartRisk: false,
+            },
             confirmLabel: 'Apply to keyboard',
-          }).then((ok) => {
-            if (!ok) {
-              applying = false;
-              return;
-            }
-            // The dialog was open for an arbitrary amount of time —
-            // re-check the session is still the one the plan/approval
-            // was built against. A disconnect/reconnect (or a different
-            // device) during approval must not let a stale `ops` closure
-            // (captured over `sessionAtPlan`) write to the wrong session.
-            if (!app.connected || app.connected.session !== sessionAtPlan) {
-              applying = false;
-              statusLine.textContent =
-                'Device changed while the approval dialog was open — apply ' +
-                'aborted, nothing was written. Re-open Apply to try again.';
-              return;
-            }
-            // doApply owns the lock from here (including its release).
-            void doApply(doc, ops, statusLine, hash, plan);
-          }),
-        )
-        .catch((e) => {
+          });
+          if (!ok) {
+            applying = false;
+            return;
+          }
+          try {
+            assertSessionStillCurrent(sessionAtPlan, app.connected, app.reconnectedSilently);
+          } catch (e) {
+            applying = false;
+            statusLine.textContent = `Apply aborted, nothing was written: ${e instanceof Error ? e.message : String(e)}`;
+            return;
+          }
+          await doApply(doc, ops, statusLine, hash, plan, snap);
+        } catch (e) {
           applying = false;
           statusLine.textContent = `Apply aborted: ${e instanceof Error ? e.message : String(e)}`;
-        });
+        }
+      })();
     });
   }
 
@@ -384,6 +395,7 @@ export function renderCustomConfig(root: HTMLElement): void {
     statusLine: HTMLElement,
     planHash?: string,
     plan?: ReturnType<typeof planConfigSections>,
+    snap?: DeviceSnapshot,
   ): Promise<void> {
     // `applying` is already true here — the caller (applyBtn handler)
     // sets the lock before this is invoked and it owns releasing it on
@@ -393,27 +405,9 @@ export function renderCustomConfig(root: HTMLElement): void {
       applying = false;
       return;
     }
-    statusLine.textContent = 'Saving a restore point…';
-    let snap: DeviceSnapshot;
-    try {
-      snap = await snapshotBeforeWrite(
-        new SnapshotStore(),
-        c.session,
-        'Custom config apply',
-      );
-    } catch (e) {
+    if (!snap) {
       applying = false;
-      statusLine.textContent = `Restore point failed (${e instanceof Error ? e.message : e}) — apply aborted, nothing was written.`;
-      return;
-    }
-    // Hard gate: every section the ops will touch must be captured
-    // cleanly, or there is no proven rollback — do not write.
-    const missing = missingSnapshotSections(ops, snap);
-    if (missing.length > 0) {
-      applying = false;
-      statusLine.textContent =
-        `Restore point incomplete (missing/failed: ${missing.join(', ')}) — ` +
-        'apply aborted, nothing was written. Try again or use the CLI.';
+      statusLine.textContent = 'No restore point was captured — apply aborted, nothing was written.';
       return;
     }
     statusLine.textContent = `Restore point saved (${snap.id}); applying…`;
@@ -423,6 +417,20 @@ export function renderCustomConfig(root: HTMLElement): void {
       // reported as success — same stop policy as `omg config apply`.
       stopOnUnverified: true,
     });
+    let rollbackNote = '';
+    if (!result.ok || !result.completed) {
+      const touched = new Set<SnapshotSectionName>();
+      for (const j of result.journal) {
+        if (!j.entered) continue;
+        for (const sec of NEEDED_SNAPSHOT[j.section ?? ''] ?? []) touched.add(sec);
+      }
+      if (touched.size > 0) {
+        const rb = await rollbackSections(snap, c.session, [...touched], { approve: () => true }).catch(() => null);
+        rollbackNote = rb && rb.failed === 0 && rb.unavailable.length === 0
+          ? ' Rolled back to the restore point.'
+          : ' Rollback did not fully confirm — restore manually from Backup & restore.';
+      }
+    }
     applying = false;
     const lines = result.journal.map(
       (j) =>
@@ -448,7 +456,7 @@ export function renderCustomConfig(root: HTMLElement): void {
       `${verdict}: ${result.counts.success} ok, ${result.counts.unverified} unverified, ` +
       `${result.counts.failed} failed${result.completed ? '' : ' (stopped early)'}.` +
       `${skippedText} ` +
-      `Restore point: ${snap.id} (Backup & restore page).` +
+      `Restore point: ${snap.id} (Backup & restore page).${rollbackNote}` +
       (planHash ? ` Plan: ${planHash.slice(0, 16)}.` : '');
     const ul = el('ul', 'fact-list');
     for (const l of lines) ul.append(el('li', '', l));

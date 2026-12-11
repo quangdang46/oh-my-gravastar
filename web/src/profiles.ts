@@ -32,7 +32,8 @@ import {
   type ParsedImport,
 } from './pages-secondary.ts';
 import { confirmDialog, promptDialog } from './modal.ts';
-import { validateProfileJson } from './safety/index.ts';
+import { validateProfileJson, snapshotIsComplete, type DeviceSnapshot as SafetySnapshot, type SnapshotSectionName } from './safety/index.ts';
+import { captureRequiredBackup, identityOf, assertSessionStillCurrent } from './safety/backup.ts';
 import {
   PROFILE_SECTIONS,
   ProfileHistory,
@@ -328,10 +329,32 @@ function docWithSections(doc: ProfileDoc, wanted: ReadonlySet<ProfileSectionId>)
  * Shared restore tail: doc → validate → parse → hardened apply. Used by
  * both the per-section picker and undo. Returns the result lines.
  */
+const SNAP_SECTION: Record<ProfileSectionId, SnapshotSectionName> = {
+  keymap: 'keymap', colours: 'lighting', lighting: 'lighting', macros: 'macro', profile: 'profile',
+};
+
+export function requiredSnapshotSections(wanted: ReadonlySet<ProfileSectionId>): SnapshotSectionName[] {
+  return [...new Set([...wanted].map((id) => SNAP_SECTION[id]))];
+}
+
+/** Capture+gate the pre-restore backup BEFORE any confirm claims it. */
+export async function captureRestoreBackup(
+  wanted: ReadonlySet<ProfileSectionId>,
+  label: string,
+): Promise<SafetySnapshot> {
+  const c = app.connected;
+  if (!c) throw new Error('Connect a keyboard first.');
+  return captureRequiredBackup(
+    c.session, label, requiredSnapshotSections(wanted),
+    identityOf(c.device, app.snapshot?.info),
+  );
+}
+
 async function restoreDoc(
   entry: ProfileHistoryEntry,
   label: string,
   wanted: ReadonlySet<ProfileSectionId>,
+  preSnap?: SafetySnapshot,
 ): Promise<string[]> {
   const doc = docWithSections(entry.doc, wanted);
   const text = JSON.stringify(doc, null, 2);
@@ -360,7 +383,7 @@ async function restoreDoc(
       ...parsed.skipped.map((note) => `Skipped — ${note}`),
     ];
   }
-  return applyParsedImport(parsed);
+  return applyParsedImport(parsed, { preSnap });
 }
 
 /**
@@ -380,18 +403,29 @@ export async function captureNamedSnapshot(
  * switcher's "Apply"). Returns the result lines; does not touch the
  * active-profile store (profile-switcher.ts owns that).
  */
-export async function applyWholeEntry(entry: ProfileHistoryEntry): Promise<string[]> {
-  return restoreDoc(entry, `profile apply ${entry.name}`, allRestorableIn(entry));
+export function wholeEntryRequiredSections(entry: ProfileHistoryEntry): SnapshotSectionName[] {
+  return requiredSnapshotSections(allRestorableIn(entry));
 }
 
-async function runRestore(entry: ProfileHistoryEntry): Promise<void> {
+export async function captureWholeEntryBackup(entry: ProfileHistoryEntry): Promise<SafetySnapshot> {
+  return captureRestoreBackup(allRestorableIn(entry), `profile apply backup ${entry.name}`);
+}
+
+export async function applyWholeEntry(
+  entry: ProfileHistoryEntry,
+  preSnap?: SafetySnapshot,
+): Promise<string[]> {
+  return restoreDoc(entry, `profile apply ${entry.name}`, allRestorableIn(entry), preSnap);
+}
+
+async function runRestore(entry: ProfileHistoryEntry, preSnap?: SafetySnapshot): Promise<void> {
   opBusy = true;
   restoreArmed = false;
   opLog = [];
   emit();
   try {
     const wanted = restoreSel.size > 0 ? restoreSel : allRestorableIn(entry);
-    opLog = await restoreDoc(entry, `history restore ${entry.name}`, wanted);
+    opLog = await restoreDoc(entry, `history restore ${entry.name}`, wanted, preSnap);
   } catch (e) {
     opLog = [`Restore failed: ${msg(e)}`];
   } finally {
@@ -426,6 +460,9 @@ async function undoLastWrite(): Promise<void> {
     const secs = sectionsOfEntry(target)
       .map((d) => d.title)
       .join(', ');
+    const wanted = allRestorableIn(target);
+    const session = app.connected.session;
+    const backupSnap = await captureRestoreBackup(wanted, 'Undo backup');
     const ok = await confirmDialog({
       title: 'Undo last change?',
       bodyText:
@@ -436,7 +473,7 @@ async function undoLastWrite(): Promise<void> {
       impact: {
         affected: secs ? [secs] : ['Whole saved profile'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, requiredSnapshotSections(wanted)),
         rollback: 'full',
         restartRisk: false,
       },
@@ -448,7 +485,8 @@ async function undoLastWrite(): Promise<void> {
       opLog = ['Undo cancelled — the keyboard was not changed.'];
       return;
     }
-    opLog = await restoreDoc(target, `undo → ${target.name}`, allRestorableIn(target));
+    assertSessionStillCurrent(session, app.connected, app.reconnectedSilently);
+    opLog = await restoreDoc(target, `undo → ${target.name}`, wanted, backupSnap);
   } catch (e) {
     opLog = [`Undo failed: ${msg(e)}`];
   } finally {
@@ -630,7 +668,18 @@ function renderRestorePanel(host: HTMLElement, entry: ProfileHistoryEntry): void
       .filter((d) => restoreSel.has(d.id))
       .map((d) => d.title)
       .join(', ');
-    void confirmDialog({
+    void (async () => {
+    const wanted = new Set(restoreSel);
+    const session = app.connected?.session;
+    let backupSnap: SafetySnapshot;
+    try {
+      backupSnap = await captureRestoreBackup(wanted, 'History restore backup');
+    } catch (e) {
+      opLog = [`Restore aborted — ${msg(e)}`];
+      emit();
+      return;
+    }
+    const ok = await confirmDialog({
       title: `Restore ${restoreSel.size} section(s) from "${entry.name}"?`,
       bodyText:
         'The saved values are written back to the keyboard and each part is ' +
@@ -638,15 +687,18 @@ function renderRestorePanel(host: HTMLElement, entry: ProfileHistoryEntry): void
       impact: {
         affected: names ? [names] : ['Selected profile sections'],
         persistent: true,
-        backupCaptured: true,
+        backupCaptured: snapshotIsComplete(backupSnap, requiredSnapshotSections(wanted)),
         rollback: 'full',
         restartRisk: false,
       },
       confirmLabel: 'Restore to keyboard',
       danger: true,
-    }).then((ok) => {
-      if (ok) void runRestore(entry);
     });
+    if (!ok) return;
+    try { assertSessionStillCurrent(session, app.connected, app.reconnectedSilently); }
+    catch (e) { opLog = [`Restore aborted — ${msg(e)}`]; emit(); return; }
+    await runRestore(entry, backupSnap);
+    })();
   });
   const cancel = el('button', 'sec-btn', 'Cancel');
   cancel.type = 'button';
