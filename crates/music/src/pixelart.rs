@@ -47,6 +47,13 @@ use crate::mixer::{grid_geometry, KeyPoint, Palette, Rgb};
 
 // ── Font ───────────────────────────────────────────────────────────────
 
+/// Bitmap/text strip caps (allocation guards).
+pub const MAX_ART_DIM: usize = 4096;
+pub const MAX_ART_CELLS: usize = 1_000_000;
+/// Canvas caps (row_map / slot bucketing allocation guards).
+pub const MAX_CANVAS_COLS: usize = 512;
+pub const MAX_CANVAS_ROWS: usize = 128;
+
 /// Glyph pixel width in cells.
 const GLYPH_W: usize = 5;
 /// Glyph pixel height in cells.
@@ -352,8 +359,8 @@ impl PixelArt {
             palette: spec.palette,
             background: spec.background,
             brightness: spec.brightness,
-            cols: spec.cols.max(1),
-            rows: spec.rows.max(1),
+            cols: spec.cols.clamp(1, MAX_CANVAS_COLS),
+            rows: spec.rows.clamp(1, MAX_CANVAS_ROWS),
             map: spec.map,
             strip: Vec::new(),
             art_w: 0,
@@ -379,10 +386,15 @@ impl PixelArt {
                 height,
                 pixels,
             } => {
-                let n = width.saturating_mul(height);
+                // Cap BEFORE allocation: hostile dims must not force a
+                // giant resize (OOM/abort). Excess is truncated, like
+                // over-long pixel data already was.
+                let width = width.min(MAX_ART_DIM);
+                let height = height.min(MAX_ART_DIM).min(MAX_ART_CELLS / width.max(1));
+                let n = width.saturating_mul(height).min(MAX_ART_CELLS);
                 let mut strip = pixels;
-                strip.resize(n, 0);
                 strip.truncate(n);
+                strip.resize(n, 0);
                 (width, height, strip)
             }
         };
@@ -395,8 +407,8 @@ impl PixelArt {
     /// Change the canvas size; remaps rows and (for [`MapMode::Keys`])
     /// re-buckets slots. `cols`/`rows` are clamped to ≥1.
     pub fn set_canvas(&mut self, cols: usize, rows: usize) {
-        self.cols = cols.max(1);
-        self.rows = rows.max(1);
+        self.cols = cols.clamp(1, MAX_CANVAS_COLS);
+        self.rows = rows.clamp(1, MAX_CANVAS_ROWS);
         self.rebuild_row_map();
         self.rebuild_slot_cells();
     }
@@ -661,7 +673,10 @@ fn rasterize_text(text: &str) -> (usize, usize, Vec<u8>) {
         return (0, 0, Vec::new());
     }
     let art_h = nlines.saturating_mul(LINE_PITCH).saturating_sub(1);
-    let mut strip = vec![0u8; art_w.saturating_mul(art_h)];
+    // Allocation guard for absurd text (truncate strip, never OOM).
+    let art_w = art_w.min(MAX_ART_DIM);
+    let art_h = art_h.min(MAX_ART_DIM).min(MAX_ART_CELLS / art_w.max(1));
+    let mut strip = vec![0u8; art_w.saturating_mul(art_h).min(MAX_ART_CELLS)];
     for (li, line) in lines.iter().enumerate() {
         let mut x = 0usize;
         for ch in line.chars() {

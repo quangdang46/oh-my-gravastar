@@ -259,6 +259,192 @@ pub(crate) fn atomic_write_json(path: &Path, v: &serde_json::Value) -> Result<()
     atomic_write(path, (serde_json::to_string_pretty(v)? + "\n").as_bytes())
 }
 
+/// Is `pid` a live process? Conservative: unknown = alive (never
+/// reclaim a lock we cannot prove stale).
+pub(crate) fn pid_alive(pid: u64) -> bool {
+    if pid == 0 || pid > i32::MAX as u64 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
+            })
+            .unwrap_or(true)
+    }
+    #[cfg(unix)]
+    {
+        // EPERM = process exists but owned by another user: alive.
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .output()
+            .map(|o| {
+                o.status.success()
+                    || String::from_utf8_lossy(&o.stderr)
+                        .to_lowercase()
+                        .contains("not permitted")
+            })
+            .unwrap_or(true)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Cross-process exclusive lockfile (O_EXCL + ownership token + pid),
+/// for serialising read-modify-write / apply critical sections.
+/// A pre-existing lock is reclaimed only when its recorded pid is
+/// dead AND its content is unchanged on re-read; a live owner's lock
+/// is an error naming the holder. Dropping removes only our lock.
+pub(crate) struct FileLock {
+    path: PathBuf,
+    token: String,
+    /// Reentrant inner guard (same thread already holds this target):
+    /// dropping it must not remove the outer lock.
+    reentrant: bool,
+}
+
+thread_local! {
+    static HELD_LOCKS: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+impl FileLock {
+    pub(crate) fn acquire(dir: &Path, name: &str) -> Result<FileLock> {
+        ensure_state_dir(dir)?;
+        let path = safe_join(dir, name)?;
+        // Reentrancy: plan apply holds the mutation lock while its
+        // steps run in-process through the same handlers.
+        if HELD_LOCKS.with(|h| h.borrow().contains(&path)) {
+            return Ok(FileLock {
+                path,
+                token: String::new(),
+                reentrant: true,
+            });
+        }
+        let token = unique_id("lock");
+        for _ in 0..4 {
+            if let Ok(md) = std::fs::symlink_metadata(&path) {
+                if md.file_type().is_symlink() {
+                    bail!(
+                        "lock path {} is a symlink — refusing to follow it",
+                        path.display()
+                    );
+                }
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let doc = serde_json::json!({
+                        "pid": std::process::id(), "token": token,
+                    });
+                    if let Err(e) = f
+                        .write_all(doc.to_string().as_bytes())
+                        .and_then(|_| f.sync_all())
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e.into());
+                    }
+                    HELD_LOCKS.with(|h| {
+                        h.borrow_mut().insert(path.clone());
+                    });
+                    return Ok(FileLock {
+                        path,
+                        token,
+                        reentrant: false,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let info: serde_json::Value =
+                        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                    let pid = info["pid"].as_u64().unwrap_or(0);
+                    // Corrupt/empty lock (crash between create and
+                    // write): reclaim only when clearly old, so a
+                    // just-created lock being written is never stolen.
+                    let corrupt_old = info["token"].as_str().is_none()
+                        && std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .map(|t| t.elapsed().map(|e| e.as_secs() > 30).unwrap_or(false))
+                            .unwrap_or(false);
+                    if corrupt_old
+                        && std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str())
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if pid != 0
+                        && !pid_alive(pid)
+                        && std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str())
+                    {
+                        // Stale owner: remove only the exact file inspected.
+                        if let Some(tok) = info["token"].as_str() {
+                            remove_lock_if_token(&path, tok);
+                            continue;
+                        }
+                    }
+                    bail!(
+                        "another omg process (pid {pid}) holds the lock {} —                          concurrent read-modify-write/apply on the same target is refused",
+                        path.display()
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("could not acquire lock {}", path.display())
+    }
+}
+
+fn remove_lock_if_token(path: &Path, token: &str) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<serde_json::Value>(&text)
+            .map(|v| v["token"].as_str() == Some(token))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if self.reentrant {
+            return;
+        }
+        HELD_LOCKS.with(|h| {
+            h.borrow_mut().remove(&self.path);
+        });
+        remove_lock_if_token(&self.path, &self.token);
+    }
+}
+
+/// Lock directory for per-device/per-plan apply locks.
+pub(crate) fn locks_dir() -> PathBuf {
+    user_state_dir().join("locks")
+}
+
+/// Acquire the lock serialising mutations of one target (device path,
+/// plan id, …). The key is sanitised to one component with a hash
+/// suffix so distinct targets never collide.
+pub(crate) fn acquire_target_lock(kind: &str, key: &str) -> Result<FileLock> {
+    let name = format!(
+        "{}-{}.lock",
+        sanitize_component(kind),
+        sanitize_component(key)
+    );
+    FileLock::acquire(&locks_dir(), &name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +517,30 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left, ["state.json"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn file_lock_excludes_second_holder_and_releases() {
+        let d = tmpdir("lock");
+        let a = FileLock::acquire(&d, "x.lock").unwrap();
+        // Same-thread re-entry is allowed (plan steps run in-process)
+        // and dropping the inner guard keeps the outer lock.
+        let inner = FileLock::acquire(&d, "x.lock").unwrap();
+        drop(inner);
+        // Another thread (like another process) is refused.
+        let d2 = d.clone();
+        let refused = std::thread::spawn(move || FileLock::acquire(&d2, "x.lock").is_err())
+            .join()
+            .unwrap();
+        assert!(refused, "live lock must refuse other holders");
+        drop(a);
+        let _b = FileLock::acquire(&d, "x.lock").unwrap();
+        // Stale lock (dead pid) is reclaimed.
+        let stale = d.join("y.lock");
+        std::fs::write(&stale, "{\"pid\": 999999999, \"token\": \"old\"}").unwrap();
+        // pid > i32::MAX counts as dead in pid_alive.
+        let _c = FileLock::acquire(&d, "y.lock").unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -86,6 +86,7 @@ impl Default for Placement {
 fn clamp_placement(p: &mut Placement) -> Vec<&'static str> {
     let mut clamped = Vec::new();
     let mut do_clamp = |field: &'static str, v: f64, lo: f64, hi: f64| -> f64 {
+        let v = if v.is_finite() { v } else { lo };
         if v < lo || v > hi {
             clamped.push(field);
         }
@@ -166,9 +167,13 @@ fn scaled_dims(w: u32, h: u32, t: f64) -> (u32, u32) {
 /// handled); stills decode once and loop as a single frame.
 fn decode_clip(path: &str) -> Result<GifClip> {
     let bytes = if path == "-" {
+        // Cap BEFORE reading all of stdin (take MAX+1 to detect overflow).
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| anyhow!("cannot read image from stdin: {e}"))?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(std::io::stdin(), MAX_BYTES + 1),
+            &mut buf,
+        )
+        .map_err(|e| anyhow!("cannot read image from stdin: {e}"))?;
         buf
     } else {
         let meta = std::fs::metadata(path).map_err(|e| anyhow!("cannot stat '{path}': {e}"))?;
@@ -178,7 +183,18 @@ fn decode_clip(path: &str) -> Result<GifClip> {
                 meta.len() / (1024 * 1024)
             );
         }
-        std::fs::read(path).map_err(|e| anyhow!("cannot read '{path}': {e}"))?
+        // take(MAX+1): a growing file/FIFO cannot bypass the cap
+        // between stat and read.
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path).map_err(|e| anyhow!("cannot read '{path}': {e}"))?,
+                MAX_BYTES + 1,
+            ),
+            &mut buf,
+        )
+        .map_err(|e| anyhow!("cannot read '{path}': {e}"))?;
+        buf
     };
     if bytes.len() as u64 > MAX_BYTES {
         bail!("image must be smaller than 40 MB");
@@ -203,6 +219,12 @@ fn decode_gif(bytes: &[u8], path: &str) -> Result<GifClip> {
     let pass = || -> Result<(u32, u32, Vec<f64>)> {
         let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
             .map_err(|e| anyhow!("'{path}': not a readable GIF: {e}"))?;
+        // Reject oversized canvases from the header BEFORE decoding
+        // any frame pixels (decompression-bomb guard).
+        let (dw, dh) = image::ImageDecoder::dimensions(&decoder);
+        if dw as u64 * dh as u64 > MAX_PIXELS {
+            bail!("image is too large — shrink it first ({dw}×{dh})");
+        }
         let mut dims = (0u32, 0u32);
         let mut delays = Vec::new();
         for frame in decoder.into_frames() {
@@ -278,6 +300,15 @@ fn decode_gif(bytes: &[u8], path: &str) -> Result<GifClip> {
 
 /// Still image → single looping frame.
 fn decode_still(bytes: &[u8], path: &str) -> Result<GifClip> {
+    // Header dimensions first: never decode an oversized still.
+    let (dw, dh) = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| anyhow!("'{path}': cannot decode image: {e}"))?
+        .into_dimensions()
+        .map_err(|e| anyhow!("'{path}': cannot decode image: {e}"))?;
+    if dw as u64 * dh as u64 > MAX_PIXELS {
+        bail!("image is too large — shrink it first ({dw}×{dh})");
+    }
     let img = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| anyhow!("'{path}': cannot decode image: {e}"))?
@@ -770,9 +801,7 @@ pub fn cmd(cli: &Cli, args: GifArgs<'_>) -> Result<std::process::ExitCode> {
     // 30 fps is the verified cmd-8 ceiling (AGENTS.md incident log) —
     // hard cap, not a warning.
     kb916_light::validate_cmd8_fps(args.fps)?;
-    if args.duration.is_some_and(|d| d <= 0.0) {
-        bail!("--duration must be positive seconds");
-    }
+    kb916_light::validate_duration(args.duration)?;
     if !(0.0..=100.0).contains(&args.brightness) || !args.brightness.is_finite() {
         bail!("--brightness must be in 0..=100, got {}", args.brightness);
     }

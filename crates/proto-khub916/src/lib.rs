@@ -163,13 +163,19 @@ impl Uuid {
             .strip_prefix("0x")
             .or_else(|| s.strip_prefix("0X"))
             .unwrap_or(s);
-        if hex.len() != 12 {
+        if hex.len() != 12 || !hex.is_ascii() {
             bail!("khub916 UUID must be 6 bytes (12 hex digits), got {s:?}");
         }
         let mut out = [0u8; 6];
         for (i, b) in out.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
-                .map_err(|_| anyhow!("invalid hex in UUID {s:?}"))?;
+            // Byte-wise: &str slicing panics on non-ASCII 12-byte input.
+            let pair = &hex.as_bytes()[2 * i..2 * i + 2];
+            let hi = (pair[0] as char).to_digit(16);
+            let lo = (pair[1] as char).to_digit(16);
+            *b = match (hi, lo) {
+                (Some(h), Some(l)) => ((h << 4) | l) as u8,
+                _ => bail!("invalid hex in UUID {s:?}"),
+            };
         }
         Ok(Uuid(out))
     }

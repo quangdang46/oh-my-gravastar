@@ -76,7 +76,28 @@ pub(crate) fn has_native_dry_run(path: &[String]) -> bool {
         path,
         [a, b] if (a == "profile" && b == "import")
             || (a == "plan" && (b == "apply" || b == "rollback"))
+            || (a == "config" && (b == "apply" || b == "rollback"))
     )
+}
+
+/// `true` when the command mutates local file/state even though it is
+/// not a device write (no `--yes`): profile export writes its file,
+/// plan create/validate write the plan store, runtime stop writes the
+/// stop-request. `diagnose` only mutates with `--output`, which the
+/// caller checks in argv (see `is_state_write_path`).
+pub(crate) fn is_state_write_path(path: &[String]) -> bool {
+    matches!(
+        path,
+        [a, b] if (a == "profile" && b == "export")
+            || (a == "plan" && (b == "create" || b == "validate"))
+            || (a == "runtime" && (b == "stop" || b == "status"))
+    )
+}
+
+/// Any mutation at all: device write (`--yes`) or local state write.
+/// Global `--dry-run` intercepts both.
+pub(crate) fn is_mutating_path(path: &[String]) -> bool {
+    is_write_path(path) || is_state_write_path(path)
 }
 
 // ── per-command metadata clap cannot express ──────────────────────────
@@ -265,7 +286,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb", "perf", "set-all"],
-        "{device,keys,written,verified:<count>,failures:[{row,col,stage,error}],mode,actuation} — requires --yes",
+        "{device,keys,written,verified:bool,verified_count,failures:[{row,col,stage,error}],mode,actuation} — requires --yes; exit 1 unless every key verified",
     ),
     (
         &["kb", "light", "get"],
@@ -301,11 +322,11 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["kb", "calibration", "start"],
-        "{device,change,sent:true,verified:null} — device operation; requires --yes",
+        "{device,change,sent:true,verified:null|false} — device operation; requires --yes; NoAnswer = sent but unverified, exit 1",
     ),
     (
         &["kb", "calibration", "stop"],
-        "{device,change,sent:true,verified:null} — device operation; requires --yes",
+        "{device,change,sent:true,verified:null|false} — device operation; requires --yes; NoAnswer = sent but unverified, exit 1",
     ),
     (
         &["kb", "travel-matrix"],
@@ -792,6 +813,7 @@ pub(crate) fn command_schema(path: &[String]) -> Option<Value> {
         "command": joined,
         "description": about,
         "writes": writes,
+        "state_write": is_state_write_path(path),
         "requires_yes": writes,
         "device": device_family(path),
         "args": args,
@@ -804,8 +826,9 @@ pub(crate) fn command_schema(path: &[String]) -> Option<Value> {
     if has_native_dry_run(path) {
         doc["dry_run"] =
             json!("native --dry-run prints the planned changes without sending anything");
-    } else if writes {
-        doc["dry_run"] = json!("global --dry-run previews the invocation without sending anything");
+    } else if writes || is_state_write_path(path) {
+        doc["dry_run"] =
+            json!("global --dry-run previews the invocation; nothing is sent or written");
     }
     Some(doc)
 }
@@ -818,6 +841,7 @@ pub(crate) fn schema_index() -> Value {
             json!({
                 "command": p.join(" "),
                 "writes": is_write_path(p),
+                "state_write": is_state_write_path(p),
                 "device": device_family(p),
             })
         })
@@ -994,6 +1018,32 @@ mod tests {
                 p.join(" ")
             );
         }
+    }
+
+    #[test]
+    fn dry_run_classification_covers_state_writes() {
+        let p = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        for cmd in [
+            "profile export",
+            "plan create",
+            "plan validate",
+            "runtime stop",
+            "runtime status",
+        ] {
+            assert!(is_state_write_path(&p(cmd)), "{cmd}");
+            assert!(is_mutating_path(&p(cmd)), "{cmd}");
+            assert!(!has_native_dry_run(&p(cmd)), "{cmd}");
+        }
+        for cmd in [
+            "config apply",
+            "config rollback",
+            "plan apply",
+            "plan rollback",
+        ] {
+            assert!(has_native_dry_run(&p(cmd)), "{cmd}");
+        }
+        assert!(!is_mutating_path(&p("diagnose")));
+        assert!(!is_mutating_path(&p("devices")));
     }
 
     #[test]
