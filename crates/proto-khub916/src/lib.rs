@@ -148,7 +148,11 @@ const CMD_LIGHT_DATA_READ: u8 = 138;
 // ── Device UUID / model catalog (spec §1, `Dp` table) ────────────────────
 
 /// 6-byte device UUID burned into firmware. The vendor app treats it as the
-/// "password": identity + license key in one. Serialized as `0x…` hex.
+/// "password": identity + license key in one. Per AGENTS.md §Safety 5 it is
+/// a serial-class identifier: `Serialize` always emits `"[redacted]"` so no
+/// JSON/log/export path can leak it by default (there is no
+/// `--include-serial` flag); the raw value stays available in-process for
+/// catalog lookup / identity gating only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Uuid(pub [u8; 6]);
 
@@ -183,7 +187,8 @@ impl fmt::Display for Uuid {
 
 impl Serialize for Uuid {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        // AGENTS.md §Safety 5: never emit the UUID in JSON/logs/exports.
+        s.serialize_str("[redacted]")
     }
 }
 
@@ -878,6 +883,13 @@ impl Khub916 {
     /// Fire-and-forget — the device reboots and drops off the bus, so
     /// **no read-back verify is possible**. Gate behind `--yes`.
     pub fn reset_keyboard(&mut self, kind: u8) -> Result<()> {
+        // Only the two vendor-documented types exist (0 = factory,
+        // 2 = reset all keymap layers). Any other byte is an
+        // undocumented firmware operation — refuse before any packet
+        // is built or sent (AGENTS.md §Safety 1/2).
+        if !matches!(kind, 0 | 2) {
+            bail!("khub916 reset kind {kind} is not documented (only 0 = factory defaults, 2 = reset all keymap layers)");
+        }
         let pkt = Self::packet(CMD_KEYBOARD_RESET, 0x00, 0x01, 0x00, &[kind])?;
         self.config_write(&pkt)
     }
@@ -1682,6 +1694,29 @@ mod tests {
     }
 
     #[test]
+    fn reset_keyboard_rejects_undocumented_kinds_without_sending() {
+        for kind in [1u8, 3, 17, 0xFF] {
+            let link = MockLink::new(vec![]);
+            let shared = link.shared();
+            let mut kb = Khub916::new(Box::new(link), 6);
+            assert!(kb.reset_keyboard(kind).is_err(), "kind {kind}");
+            let sh = shared.borrow();
+            assert!(sh.feature_writes.is_empty(), "kind {kind} sent a packet");
+            assert!(sh.sent.is_empty(), "kind {kind} sent a packet");
+        }
+        for kind in [0u8, 2] {
+            let link = MockLink::new(vec![]);
+            let shared = link.shared();
+            let mut kb = Khub916::new(Box::new(link), 6);
+            kb.reset_keyboard(kind).unwrap();
+            let sh = shared.borrow();
+            assert_eq!(sh.feature_writes.len(), 1);
+            assert_eq!(sh.feature_writes[0].1[0], CMD_KEYBOARD_RESET);
+            assert_eq!(sh.feature_writes[0].1[7], kind);
+        }
+    }
+
+    #[test]
     fn power_parses_live_fixture() {
         // `87 00 00 01 00 02 00 | 64 11` — level 100, flags 0x11.
         let mut r = POWER_HEADER.to_vec();
@@ -1830,7 +1865,9 @@ mod tests {
         let mut kb = Khub916::new(link, 6);
         let info = kb.device_info().unwrap();
         let j = serde_json::to_value(&info).unwrap();
-        assert_eq!(j["uuid"], "0x030000000197");
+        // AGENTS.md §Safety 5: UUID is redacted in every JSON emission.
+        assert_eq!(j["uuid"], "[redacted]");
+        assert!(!j.to_string().contains("030000000197"), "{j}");
         assert_eq!(j["catalog_model"], "916_K1_PRO");
     }
 

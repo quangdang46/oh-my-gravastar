@@ -1571,7 +1571,12 @@ mod tests {
 
         let info = &st["device_info"];
         assert_eq!(info["catalog_model"], "916_K1_PRO");
-        assert_eq!(info["uuid"], "0x030000000197");
+        // AGENTS.md §Safety 5: UUID redacted in profile export.
+        assert_eq!(info["uuid"], "[redacted]");
+        assert!(
+            !serde_json::to_string(&st).unwrap().contains("030000000197"),
+            "export must not contain the raw UUID"
+        );
 
         // All 8 keymap args captured.
         let km = st["keymap"].as_object().unwrap();

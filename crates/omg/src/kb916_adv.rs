@@ -481,10 +481,17 @@ pub fn cmd(cli: &Cli, command: &Kb916Adv) -> Result<ExitCode> {
                 }))?;
             } else {
                 println!("{change}");
-                println!(
-                    "  keymap write cmd {} verified by read-back",
-                    keymap_outcome.command
-                );
+                if keymap_outcome.verified {
+                    println!(
+                        "  keymap write cmd {} verified by read-back",
+                        keymap_outcome.command
+                    );
+                } else {
+                    println!(
+                        "  keymap write cmd {} sent but NOT verified by read-back",
+                        keymap_outcome.command
+                    );
+                }
                 println!(
                     "  adv-key history write cmd {}{}",
                     history_outcome.command, history_note

@@ -532,6 +532,31 @@ section('HeSession writes (mock transport, verify paths)');
   check('setKeyCodes mismatch throws', threw);
   check('session not poisoned after mismatch', !s.isPoisoned);
 
+  // setHigherKey: write echo + read-back must match requested params.
+  {
+    const params: HigherKeyParams = { mode: 'tgl', params: { kcs: 0x1234, time: 9 } };
+    const echo = higherKeyWriteReports(1, 2, params)[0]!;
+    const readBack = new Uint8Array(echo);
+    readBack[1] = 1; // read op
+    t.push(echo, readBack);
+    const echoes = await s.setHigherKey(1, 2, params);
+    check('setHigherKey verified by read-back', echoes.length === 1 && echoes[0]?.mode === 'tgl');
+
+    // Mismatched read-back (different keycode) throws — echo alone is
+    // not proof the config landed (#34).
+    const badBack = new Uint8Array(readBack);
+    badBack[5] = 0x99;
+    t.push(new Uint8Array(echo), badBack);
+    let hkThrew = false;
+    try {
+      await s.setHigherKey(1, 2, params);
+    } catch {
+      hkThrew = true;
+    }
+    check('setHigherKey mismatch throws', hkThrew);
+    check('session not poisoned after hk mismatch', !s.isPoisoned);
+  }
+
   // setSystem verify.
   t.push(reply(2, 4, 2, 1), reply(2, 4, 1, 1));
   const sysOut = await s.setSystem(1);

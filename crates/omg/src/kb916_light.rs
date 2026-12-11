@@ -636,6 +636,12 @@ pub fn cmd_apply(cli: &Cli, file: &str) -> Result<ExitCode> {
                 (Some(step), Some(true), _, _) => {
                     println!("  {step}: verified (cmd {})", s["command"])
                 }
+                (Some(step), Some(false), _, _) => {
+                    println!(
+                        "  {step}: NOT verified (cmd {}) — write not confirmed",
+                        s["command"]
+                    )
+                }
                 (Some(step), _, Some(why), _) => println!("  {step}: skipped ({why})"),
                 (Some(step), _, _, Some(err)) => println!("  {step}: FAILED — {err}"),
                 _ => {}
@@ -1065,25 +1071,16 @@ pub(crate) fn run_stream(
     })();
 
     // ── Restore pre-stream lighting (verified writes) ─────────────────
+    // Ok(verified: false) counts as restore failure (#34).
     let mut restore_steps: Vec<Value> = Vec::new();
     let mut restore_failed = false;
-    match kb.write_profile(&profile.raw) {
-        Ok(o) => restore_steps.push(json!({
-            "step": "restore_profile", "command": o.command, "verified": o.verified,
-        })),
-        Err(e) => {
-            restore_failed = true;
-            restore_steps.push(json!({ "step": "restore_profile", "error": format!("{e:#}") }));
-        }
-    }
-    match kb.write_light_data(&light_blob) {
-        Ok(o) => restore_steps.push(json!({
-            "step": "restore_light_data", "command": o.command, "verified": o.verified,
-        })),
-        Err(e) => {
-            restore_failed = true;
-            restore_steps.push(json!({ "step": "restore_light_data", "error": format!("{e:#}") }));
-        }
+    for (step, result) in [
+        ("restore_profile", kb.write_profile(&profile.raw)),
+        ("restore_light_data", kb.write_light_data(&light_blob)),
+    ] {
+        let (report, failed) = crate::kb916_music::restore_step(step, result);
+        restore_failed |= failed;
+        restore_steps.push(report);
     }
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -1111,16 +1108,8 @@ pub(crate) fn run_stream(
     } else {
         println!("streamed {sent} frames in {:.1}s ({stopped_by})", elapsed);
         for s in &restore_steps {
-            match (
-                s["step"].as_str(),
-                s["verified"].as_bool(),
-                s["error"].as_str(),
-            ) {
-                (Some(step), Some(true), _) => {
-                    println!("  {step}: verified (cmd {})", s["command"])
-                }
-                (Some(step), _, Some(err)) => println!("  {step}: FAILED — {err}"),
-                _ => {}
+            if let Some(line) = crate::kb916_music::restore_step_text(s) {
+                println!("{line}");
             }
         }
     }
@@ -1286,6 +1275,11 @@ fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
                     "played {name}: {} frames in {:.1}s ({})",
                     outcome.sent, outcome.elapsed_s, outcome.stopped_by
                 );
+                for s in &outcome.restore_steps {
+                    if let Some(line) = crate::kb916_music::restore_step_text(s) {
+                        println!("{line}");
+                    }
+                }
             }
             if let Some(e) = outcome.stream_error {
                 bail!("effect play stream failed: {e}");

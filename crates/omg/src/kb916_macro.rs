@@ -830,12 +830,10 @@ pub fn run(cli: &Cli, command: &Kb916Macro) -> Result<ExitCode> {
                     "change": report,
                     "command": outcome.command,
                     "verified": outcome.verified,
+                    "partial": !outcome.verified,
                 }))?;
             } else {
-                println!(
-                    "{report} — write cmd {} verified by read-back",
-                    outcome.command
-                );
+                println!("{}", crate::kb916_write_report_text(&report, &outcome));
             }
             if let Some(k) = key {
                 // Bind inputs were fully preflighted before the region
@@ -859,9 +857,23 @@ pub fn run(cli: &Cli, command: &Kb916Macro) -> Result<ExitCode> {
                     "key[{k}] (pos {}) layer {layer} system {system}: 0x{old:08X} -> 0x{value:08X} (macro[{slot}])",
                     8 + k * 4
                 );
-                return kb916_write_report(cli, &device, &report, &outcome2);
+                let code = kb916_write_report(cli, &device, &report, &outcome2)?;
+                if !outcome.verified {
+                    // Region write unverified: partial even if the bind
+                    // verified (#34).
+                    eprintln!(
+                        "error: macro region write cmd {} was not verified by read-back — treat as not applied",
+                        outcome.command
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+                return Ok(code);
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if outcome.verified {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
     }
 }

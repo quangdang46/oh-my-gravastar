@@ -915,16 +915,8 @@ pub(crate) fn run_pixelart_session(
             outcome.sent, outcome.elapsed_s, outcome.stopped_by
         );
         for s in &outcome.restore_steps {
-            match (
-                s["step"].as_str(),
-                s["verified"].as_bool(),
-                s["error"].as_str(),
-            ) {
-                (Some(step), Some(true), _) => {
-                    println!("  {step}: verified (cmd {})", s["command"])
-                }
-                (Some(step), _, Some(err)) => println!("  {step}: FAILED — {err}"),
-                _ => {}
+            if let Some(line) = crate::kb916_music::restore_step_text(s) {
+                println!("{line}");
             }
         }
     }

@@ -873,6 +873,18 @@ fn hex32(bytes: &[u8]) -> String {
         .join("")
 }
 
+/// `raw_hex_32` for a SparkPlayJoy sync payload with the serial
+/// descriptor (payload bytes 9..25) zeroed before emission
+/// (AGENTS.md §Safety 5 — the decoded `serial` field is already
+/// redacted; the raw dump must not smuggle it back out).
+fn redacted_sync_raw_hex_32(raw_payload: &[u8]) -> String {
+    let mut bytes: Vec<u8> = raw_payload.iter().take(32).copied().collect();
+    for b in bytes.iter_mut().take(25).skip(9) {
+        *b = 0;
+    }
+    hex32(&bytes)
+}
+
 /// Probe one device: transport identity plus a per-protocol read-only
 /// summary. Every section is independent; failures are reported inline.
 fn probe_device(d: &DeviceInfo, deep: bool) -> serde_json::Value {
@@ -996,7 +1008,7 @@ fn probe_spark(d: &DeviceInfo, deep: bool) -> serde_json::Value {
             "app_version": s.app_version,
             "build_label": s.build_label,
             "serial": "[redacted]",
-            "raw_hex_32": hex32(&s.raw_payload),
+            "raw_hex_32": redacted_sync_raw_hex_32(&s.raw_payload),
         })
     }));
     let scale = probe_read(sp.scale());
@@ -1729,7 +1741,9 @@ fn readback_field(c: &pm::MouseConfig, a: &MouseAction) -> serde_json::Value {
             _ => json!(c.light_off_moving),
         },
         MouseAction::Sleep(_) => json!(c.sleep),
-        MouseAction::SensorMode(mode) => json!(if mode.as_str() == "lp" { 0 } else { 1 }),
+        // Actual device value — never the requested constant, or a
+        // failed write would still report verified (#34).
+        MouseAction::SensorMode(_) => json!(c.sensor_mode),
         MouseAction::Button(slot, _, _) => json!(c.buttons[*slot]),
     }
 }
@@ -4360,7 +4374,9 @@ enum Kb916Commands {
     /// Requires `--yes`.
     Reset {
         /// Reset type byte (0 = factory defaults, 2 = reset all layers).
-        #[arg(long, default_value_t = 0)]
+        /// Only the two vendor-documented kinds parse — anything else is
+        /// refused by clap before a session is opened.
+        #[arg(long, default_value_t = 0, value_parser = parse_reset_kind)]
         kind: u8,
         #[command(flatten)]
         yes: Yes,
@@ -4922,6 +4938,7 @@ fn cmd_kb916(cli: &Cli, command: &Kb916Commands) -> Result<ExitCode> {
         Kb916Commands::Light { command } => return kb916_light::cmd(cli, command),
         Kb916Commands::Adv { command } => return kb916_adv::cmd(cli, command),
         Kb916Commands::Doctor { command } => return cmd_kb916_doctor(cli, command),
+        Kb916Commands::Reset { kind, yes } => return cmd_kb916_reset(cli, *kind, yes.yes),
         _ => {}
     }
 
@@ -4937,7 +4954,8 @@ fn cmd_kb916(cli: &Cli, command: &Kb916Commands) -> Result<ExitCode> {
                 print_json(&json!({ "device": device, "info": info }))?;
             } else {
                 println!("{}", device.vid_pid());
-                println!("uuid:          {}", info.uuid);
+                // AGENTS.md §Safety 5: UUID is serial-class — never printed.
+                println!("uuid:          [redacted]");
                 match (&info.catalog_model, &info.catalog_name) {
                     (Some(m), Some(n)) => println!("model:         {n} ({m})"),
                     (Some(m), None) => println!("model:         {m}"),
@@ -5074,23 +5092,6 @@ fn cmd_kb916(cli: &Cli, command: &Kb916Commands) -> Result<ExitCode> {
                 }
             }
         },
-        Kb916Commands::Reset { kind, yes } => {
-            if !yes.yes {
-                bail!("refusing to reset without --yes");
-            }
-            kb.reset_keyboard(*kind)?;
-            if cli.json {
-                print_json(&json!({
-                    "device": device,
-                    "event": "reset_sent",
-                    "kind": kind,
-                    "verified": false,
-                    "note": "fire-and-forget; device reboots and drops off the bus",
-                }))?;
-            } else {
-                println!("reset sent (type {kind}); keyboard rebooting — replug if it does not come back");
-            }
-        }
         Kb916Commands::LightData => {
             let data = kb.light_color_data()?;
             if cli.json {
@@ -5105,6 +5106,7 @@ fn cmd_kb916(cli: &Cli, command: &Kb916Commands) -> Result<ExitCode> {
             }
         }
         Kb916Commands::Screen { .. }
+        | Kb916Commands::Reset { .. }
         | Kb916Commands::Wireless
         | Kb916Commands::Set { .. }
         | Kb916Commands::Macro { .. }
@@ -5159,7 +5161,25 @@ fn parse_kb916_key_values(text: &str) -> Result<Vec<u32>> {
     Ok(values)
 }
 
-/// Shared tail of a `kb916 set` command: print the verified outcome.
+/// Human wording for a khub916 write outcome. `verified: false` must
+/// never read as a confirmed write (#34).
+pub(crate) fn kb916_write_report_text(change: &str, outcome: &khub::WriteOutcome) -> String {
+    if outcome.verified {
+        format!(
+            "{change} — write cmd {} verified by read-back",
+            outcome.command
+        )
+    } else {
+        format!(
+            "{change} — write cmd {} sent but NOT verified by read-back (partial: treat as not applied)",
+            outcome.command
+        )
+    }
+}
+
+/// Shared tail of a `kb916 set` command: print the outcome honestly.
+/// An unverified write is a partial result: reported as such in both
+/// output modes and exits 1, matching the HE/mouse convention.
 pub(crate) fn kb916_write_report(
     cli: &Cli,
     device: &DeviceInfo,
@@ -5172,12 +5192,61 @@ pub(crate) fn kb916_write_report(
             "change": change,
             "command": outcome.command,
             "verified": outcome.verified,
+            "partial": !outcome.verified,
         }))?;
     } else {
-        println!(
-            "{} — write cmd {} verified by read-back",
-            change, outcome.command
-        );
+        println!("{}", kb916_write_report_text(change, outcome));
+    }
+    Ok(if outcome.verified {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// Parse `--kind` for `kb916 reset`: only the vendor-documented reset
+/// types 0 (factory defaults) and 2 (reset all keymap layers) exist.
+fn parse_reset_kind(s: &str) -> Result<u8, String> {
+    match s {
+        "0" => Ok(0),
+        "2" => Ok(2),
+        other => Err(format!(
+            "invalid reset kind '{other}' (only 0 = factory defaults, 2 = reset all keymap layers)"
+        )),
+    }
+}
+
+/// Gate for `kb916 reset`, checked BEFORE any session is opened — so a
+/// refused reset sends zero bytes, not even the cmd-130 report-id probe
+/// `open_khub916` performs (AGENTS.md §Safety 1).
+fn reset_gate(kind: u8, yes: bool) -> Result<()> {
+    if !matches!(kind, 0 | 2) {
+        bail!("invalid reset kind {kind} (only 0 = factory defaults, 2 = reset all keymap layers)");
+    }
+    if !yes {
+        bail!("refusing to reset without --yes");
+    }
+    Ok(())
+}
+
+/// `omg kb916 reset --kind <0|2> --yes`: gate first, session second.
+fn cmd_kb916_reset(cli: &Cli, kind: u8, yes: bool) -> Result<ExitCode> {
+    reset_gate(kind, yes)?;
+    let (device, mut kb) = match kb916_session(cli)? {
+        Ok(s) => s,
+        Err(code) => return Ok(code),
+    };
+    kb.reset_keyboard(kind)?;
+    if cli.json {
+        print_json(&json!({
+            "device": device,
+            "event": "reset_sent",
+            "kind": kind,
+            "verified": false,
+            "note": "fire-and-forget; device reboots and drops off the bus",
+        }))?;
+    } else {
+        println!("reset sent (type {kind}); keyboard rebooting — replug if it does not come back");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -5561,7 +5630,8 @@ fn cmd_kb916_screen(cli: &Cli, command: &Kb916Screen) -> Result<ExitCode> {
                     (Some(m), None) => println!("model:         {m}"),
                     _ => println!("model:         (UUID not in the vendor catalog)"),
                 }
-                println!("uuid:          {}", info.uuid);
+                // AGENTS.md §Safety 5: UUID is serial-class — never printed.
+                println!("uuid:          [redacted]");
                 println!("version:       0x{:04X}", info.version);
                 match info.screen {
                     Some((w, h)) => {
@@ -6448,6 +6518,73 @@ mod tests {
         assert!(parse_keycode("0xF200").is_err());
         assert!(parse_keycode("0xF203").is_err());
         assert!(parse_keycode("xyz").is_err());
+    }
+
+    #[test]
+    fn mouse_sensor_mode_readback_reports_actual_not_requested() {
+        // Device still in LP (0) after an HP write: read-back must say 0,
+        // so verified = (actual == expected) is false (#34).
+        let c = pm::MouseConfig {
+            sensor_mode: 0,
+            ..Default::default()
+        };
+        let actual = readback_field(&c, &MouseAction::SensorMode("hp".into()));
+        assert_eq!(actual, json!(0));
+        let c = pm::MouseConfig {
+            sensor_mode: 1,
+            ..Default::default()
+        };
+        let actual = readback_field(&c, &MouseAction::SensorMode("lp".into()));
+        assert_eq!(actual, json!(1));
+    }
+
+    #[test]
+    fn kb916_write_report_wording_is_honest_when_unverified() {
+        let ok = khub::WriteOutcome {
+            command: 4,
+            verified: true,
+        };
+        assert!(kb916_write_report_text("sleep -> 5 s", &ok).contains("verified by read-back"));
+        let bad = khub::WriteOutcome {
+            command: 4,
+            verified: false,
+        };
+        let text = kb916_write_report_text("sleep -> 5 s", &bad);
+        assert!(text.contains("NOT verified"), "{text}");
+        assert!(text.contains("partial"), "{text}");
+        assert!(!text.contains("cmd 4 verified by read-back"), "{text}");
+    }
+
+    #[test]
+    fn reset_kind_parser_and_gate_refuse_before_any_session() {
+        assert_eq!(parse_reset_kind("0").unwrap(), 0);
+        assert_eq!(parse_reset_kind("2").unwrap(), 2);
+        for bad in ["1", "3", "17", "-1", "factory", ""] {
+            assert!(parse_reset_kind(bad).is_err(), "{bad}");
+        }
+        // Gate is the pre-session check: bad kind and missing --yes both
+        // refuse here, so cmd_kb916_reset never opens a session (zero
+        // bytes, cmd-130 probe included).
+        assert!(reset_gate(0, true).is_ok());
+        assert!(reset_gate(2, true).is_ok());
+        assert!(reset_gate(1, true).is_err());
+        assert!(reset_gate(3, false).is_err());
+        assert!(reset_gate(0, false).is_err());
+        assert!(reset_gate(2, false).is_err());
+    }
+
+    #[test]
+    fn spark_sync_raw_hex_zeroes_serial_bytes() {
+        // 60-byte sync payload; serial descriptor at bytes 9..25.
+        let mut raw = vec![0xAAu8; 60];
+        raw[9..25].copy_from_slice(b"SN-SECRET-123456");
+        let hex = redacted_sync_raw_hex_32(&raw);
+        assert_eq!(hex.len(), 64);
+        // Serial bytes zeroed, everything else preserved.
+        assert_eq!(&hex[..18], "aa".repeat(9));
+        assert_eq!(&hex[18..50], "00".repeat(16));
+        assert_eq!(&hex[50..], "aa".repeat(7));
+        assert!(!hex.contains(&hex32(b"SN-SECRET")), "{hex}");
     }
 
     #[test]
