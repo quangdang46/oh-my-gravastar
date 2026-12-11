@@ -153,7 +153,7 @@ jobs:
           cat "SHA256SUMS-${{ matrix.target }}.txt"
 
       - name: Upload package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omg-${{ matrix.target }}
           path: dist/*
