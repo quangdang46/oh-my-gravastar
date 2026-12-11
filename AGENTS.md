@@ -49,7 +49,8 @@ docs/
   protocol-*.md              wire specs (khub916/he-v2/compx/sparkplayjoy/screen/behaviors)
   archive/                   superseded docs (banner + winning doc; do not implement from)
   research/khub-webapp/      vendor JS mirror — READ-ONLY reference
-  research/he-webapp/        vendor JS mirror — READ-ONLY reference
+  research/he-webapp/v2/     vendor JS mirror (current HE v2 app) — READ-ONLY
+  archive/vendor/            superseded vendor bundles (he-webapp v1) — provenance only
 ```
 
 Dependency direction: `omg` → `proto-*` / `model` → `hid`; `hid` depends on
@@ -116,8 +117,10 @@ nothing internal and must never send protocol commands.
   (code-verified / synthetic-tested / live-verified).
 - Docs: follow `docs/README.md` (winning doc per topic). Protocol specs in
   `docs/` with a provenance note when adapted from upstream; vendor JS
-  mirrors in `docs/research/khub-webapp/` and `docs/research/he-webapp/`
-  are read-only provenance — never edit/move/delete. Superseded docs go
+  mirrors in `docs/research/khub-webapp/` and `docs/research/he-webapp/v2/`
+  are read-only provenance — never edit/delete; superseded vendor bundles
+  move to `docs/archive/vendor/` with a provenance README (issue #25).
+  Superseded docs go
   to `docs/archive/` with a banner naming the winning doc. Run
   `python3 scripts/docs-check.py` after docs edits (CI runs it too).
 - Tag/value tables in `docs/protocol-*.md` carry a row for **unknown, seen

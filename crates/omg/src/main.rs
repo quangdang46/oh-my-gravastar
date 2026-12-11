@@ -146,8 +146,11 @@ enum Commands {
         #[command(subcommand)]
         command: MouseCommands,
     },
-    /// Unified profile export/import (JSON schema v1).
-    /// Export captures every readable setting of all connected GravaStar
+    /// Backup/restore snapshot export/import (JSON schema v1).
+    /// This is the snapshot surface, not the config language: for
+    /// declarative desired-state editing use `omg config` (decision in
+    /// docs/README.md, issue #28). Export captures every readable
+    /// setting of all connected GravaStar
     /// devices (or the one selected by `--device`); import validates the
     /// file, matches devices by protocol + VID/PID, backs up the current
     /// state, then applies writes. khub916 wired, HE and mouse entries import;
@@ -170,9 +173,10 @@ enum Commands {
         #[command(subcommand)]
         command: DeviceCommands,
     },
-    /// Desired-state device configuration (docs/device-config-schema.md):
-    /// print the JSON Schema artifact, validate offline, or plan/apply
-    /// a config document against a connected device.
+    /// Desired-state device configuration — the primary config surface
+    /// (docs/device-config-schema.md; `omg profile` is backup/restore
+    /// snapshots): print the JSON Schema artifact, validate offline, or
+    /// plan/apply a config document against a connected device.
     Config {
         #[command(subcommand)]
         command: config::ConfigCommands,
@@ -232,9 +236,9 @@ enum DeviceCommands {
 
 #[derive(Subcommand)]
 enum ProfileCommands {
-    /// Export readable device state to a JSON profile file.
+    /// Export readable device state to a JSON backup snapshot file.
     /// `--full` adds the large raw blobs (khub916 per-mode light data and
-    /// macro region as hex).
+    /// macro region as hex). For declarative editing use `omg config get`.
     Export {
         /// Output JSON file.
         file: String,
@@ -242,7 +246,7 @@ enum ProfileCommands {
         #[arg(long)]
         full: bool,
     },
-    /// Import a profile file. `--dry-run` (global flag) prints the planned
+    /// Restore a profile snapshot file. `--dry-run` (global flag) prints the planned
     /// changes without writing; real writes require `--yes` (same contract
     /// as every other write command, docs/plan.md §2).
     Import {

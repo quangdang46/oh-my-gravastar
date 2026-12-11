@@ -6,8 +6,9 @@ Fails (exit 1) when:
      README.md / AGENTS.md / CONTRIBUTING.md / docs/**/*.md does not
      resolve to an existing file or directory. External URLs, mailto:,
      pure anchors and links inside fenced code blocks are ignored.
-     Vendor provenance trees docs/research/khub-webapp/ and
-     docs/research/he-webapp/ are not scanned.
+     Vendor provenance trees docs/research/khub-webapp/,
+     docs/research/he-webapp/ and docs/archive/vendor/ are not scanned
+     (the provenance README is linked from docs/README.md).
   2. a docs/*.md, docs/specs/*.md, docs/research/*.md or
      docs/archive/*.md file is not listed in docs/README.md
      (the normative index), or the index links a missing file.
@@ -28,7 +29,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
-SKIP_DIRS = {"khub-webapp", "he-webapp", "node_modules", "target", ".git"}
+SKIP_DIRS = {"khub-webapp", "he-webapp", "vendor", "node_modules", "target", ".git"}
 
 STALE = [
     (r"export-only", "khub916 profile import shipped (section-wise); not export-only"),
