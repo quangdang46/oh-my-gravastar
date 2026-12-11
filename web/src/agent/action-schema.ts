@@ -1,5 +1,5 @@
 /**
- * Agent action schema — `docs/AGENT-ARCHITECTURE.md` §3.
+ * Agent action schema — `docs/archive/AGENT-ARCHITECTURE.md` §3.
  *
  * Closed op vocabulary (schema_version 1) shared by the web agent layer
  * and (later) the CLI `--json` surface. One op = one atomic device
@@ -175,7 +175,7 @@ export const AGENT_OP_KINDS: readonly AgentOpKind[] = [
   'set_profile_section',
 ];
 
-/** Plan request envelope (docs/AGENT-ARCHITECTURE.md §3). */
+/** Plan request envelope (docs/archive/AGENT-ARCHITECTURE.md §3). */
 export interface AgentPlanRequest {
   schema_version?: number;
   device_selector?: string;

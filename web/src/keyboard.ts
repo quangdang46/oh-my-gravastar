@@ -57,6 +57,8 @@ export class KeyboardView {
     this.canvas.className = 'kb-canvas';
     this.detail = document.createElement('div');
     this.detail.className = 'kb-detail';
+    this.detail.setAttribute('role', 'status');
+    this.detail.setAttribute('aria-live', 'polite');
     this.viewport.append(this.canvas);
     root.append(this.viewport, this.detail);
     this.render();
@@ -104,6 +106,7 @@ export class KeyboardView {
     this.canvas.style.width = `${bounds.width}px`;
     this.canvas.style.height = `${bounds.height}px`;
 
+    const keyEls: HTMLElement[] = [];
     for (const block of this.blocks) {
       if (!block.display) continue;
       const n = keyIndexOf(block.pos);
@@ -142,6 +145,38 @@ export class KeyboardView {
       const pv = this.data.pending?.get(n);
       const curLabel = km?.label || (km ? '(empty)' : '');
       el.title = `Key ${n} — ${curLabel || block.name || 'unnamed'}`;
+      // Keyboard operability (#21): interactive keys are buttons with
+      // a roving tabindex (one tab stop; arrows move, Enter/Space
+      // activate). Read-only visualizers expose labels without
+      // adding ~126 tab stops.
+      el.setAttribute('aria-label', el.title);
+      if (this.onKeyClick) {
+        el.setAttribute('role', 'button');
+        el.setAttribute('aria-pressed', String(selected));
+        el.tabIndex = -1;
+        el.addEventListener('keydown', (e) => {
+          const idx = keyEls.indexOf(el);
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            el.click();
+          } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            keyEls[Math.min(keyEls.length - 1, idx + 1)]?.focus();
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            keyEls[Math.max(0, idx - 1)]?.focus();
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            keyEls[0]?.focus();
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            keyEls[keyEls.length - 1]?.focus();
+          }
+        });
+        el.addEventListener('focus', () => {
+          for (const k of keyEls) k.tabIndex = k === el ? 0 : -1;
+        });
+      }
       el.addEventListener('click', () => {
         this.onKeyClick?.(n);
         const shown = pv !== undefined ? keyValueLabelOf(pv) || '(none)' : curLabel;
@@ -149,7 +184,14 @@ export class KeyboardView {
           ? `Key ${n} ${block.name || '(unnamed)'} → ${shown}${pv !== undefined ? ' (unsaved)' : ''}`
           : `${block.name || '(unnamed)'}`;
       });
+      keyEls.push(el);
       this.canvas.append(el);
+    }
+    // Roving tabindex entry point: selected key if any, else first.
+    if (this.onKeyClick && keyEls.length > 0) {
+      const entry =
+        keyEls.find((k) => k.getAttribute('aria-pressed') === 'true') ?? keyEls[0]!;
+      entry.tabIndex = 0;
     }
     this.fit();
   }

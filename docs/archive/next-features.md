@@ -1,5 +1,9 @@
 # Next-feature survey — what is feasible next
 
+> **ARCHIVED — superseded, do not implement from this file.**
+> Winning doc(s): ../FEATURE-INVENTORY.md + IMPLEMENTATION-ROADMAP.md — see [docs/README.md](../README.md) for the normative index.
+> Kept for provenance/history only; statements below may be stale.
+
 > **Note (2026-11-26):** written against the earlier config surface
 > (`omg schema`/`guide`/`config get|diff|verify`), which was replaced by the
 > schema-first `omg config schema|validate|apply|rollback`. Items below are

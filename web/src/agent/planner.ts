@@ -1,5 +1,5 @@
 /**
- * Planner — `docs/AGENT-ARCHITECTURE.md` §4.
+ * Planner — `docs/archive/AGENT-ARCHITECTURE.md` §4.
  *
  * `planFromOps()` turns a validated op list into an ordered `AgentPlan`:
  *

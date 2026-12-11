@@ -1,7 +1,7 @@
 /**
  * Secondary pages for the khub916 configurator shell (bead jwb, P3).
  *
- * Vendor menu entries covered here (docs/web-ui-plan.md §2/§3):
+ * Vendor menu entries covered here (docs/archive/web-ui-plan.md §2/§3):
  *   basicFunctions          → `basic`   (keycap/layout editor — vendor
  *                             persists it in browser storage only; the
  *                             `update:keyboard` handler is a no-op, so
@@ -29,6 +29,7 @@ import { profileWithSleepSeconds } from './proto/khub916.ts';
 import { mountLayoutEditor } from './layout-editor.ts';
 import { physicalLayoutForModel, PHYSICAL_LAYOUTS } from './layout-model.ts';
 import { confirmDialog } from './modal.ts';
+import { t } from './i18n/index.ts';
 import { initProfileHistory, renderProfileHistory } from './profiles.ts';
 import { renderProfileSwitcher } from './profile-switcher.ts';
 import { renderCustomConfig } from './custom-config.ts';
@@ -80,7 +81,7 @@ function kv(dl: HTMLElement, key: string, value: string): void {
 function disconnectedCard(title: string, blurb: string): HTMLElement {
   const { card: c, body } = card(title);
   body.append(el('p', 'hint', blurb));
-  body.append(el('p', 'hint warn', 'Connect a keyboard first (top-right → Connect).'));
+  body.append(el('p', 'hint warn', t('sec.connectFirst')));
   return c;
 }
 
@@ -339,8 +340,8 @@ export async function applyParsedImport(
         rollback: sections.every((s) => s.snapSection) ? 'full' : 'partial',
         restartRisk: false,
       },
-      confirmLabel: 'Apply anyway',
-      cancelLabel: 'Cancel',
+      confirmLabel: t('sec.applyAnyway'),
+      cancelLabel: t('common.cancel'),
       danger: true,
     });
     if (!ok) return ['Import cancelled — the keyboard was not changed.'];
@@ -483,11 +484,7 @@ function renderBasic(root: HTMLElement): void {
   root.replaceChildren();
   if (!app.connected || !app.snapshot) {
     root.append(
-      disconnectedCard(
-        'Keyboard layout',
-        'Shows the physical layout of the connected keyboard — which keys ' +
-          'exist and where they sit.',
-      ),
+      disconnectedCard(t('sec.layoutTitle'), t('sec.layoutBlurb')),
     );
     return;
   }
@@ -501,30 +498,19 @@ function renderBasic(root: HTMLElement): void {
     ? matched.keys.filter((k) => k.display).length
     : PHYSICAL_LAYOUTS.reduce((n, l) => Math.max(n, l.keys.filter((k) => k.display).length), 0);
 
-  const c = card('Keyboard layout');
+  const c = card(t('sec.layoutTitle'));
   const dl = el('dl', 'kv');
-  kv(dl, 'Keys', `${shownCount} physical keys`);
+  kv(dl, t('sec.keys'), t('sec.physicalKeys', { count: String(shownCount) }));
   kv(
     dl,
-    'Layout table',
-    matched
-      ? `matched to this keyboard model (${matched.id})`
-      : 'no table for this model — pick a layout below (reference geometry)',
+    t('sec.layoutTable'),
+    matched ? t('sec.layoutMatched', { id: matched.id }) : t('sec.layoutNoTable'),
   );
-  kv(dl, 'Editing', 'visual only — saved in this browser, never sent to the keyboard');
-  kv(dl, 'Live preview', 'the Keys page shows the real device layout with live key labels and lighting');
+  kv(dl, t('sec.editing'), t('sec.editingValue'));
+  kv(dl, t('sec.livePreview'), t('sec.livePreviewValue'));
   c.body.append(dl);
 
-  c.body.append(
-    el(
-      'p',
-      'hint',
-      'The editor below changes only how the keyboard looks on screen — ' +
-        'positions, sizes, rotation, legends and hidden keycaps are stored ' +
-        'in this browser (localStorage) and are never written to the device. ' +
-        'Key assignments are edited on the Keys page.',
-    ),
-  );
+  c.body.append(el('p', 'hint', t('sec.layoutEditorHint')));
 
   mountLayoutEditor(c.body, { model });
   root.append(c.card);
@@ -550,11 +536,7 @@ function renderConfig(root: HTMLElement): void {
     importBusy = false;
     importLog = [];
     root.append(
-      disconnectedCard(
-        'Backup & restore',
-        'Save everything stored on the keyboard to a file, or restore a ' +
-          'previously saved file.',
-      ),
+      disconnectedCard(t('sec.backupTitle'), t('sec.backupBlurb')),
     );
     // Version history still works offline (diff two snapshots); only
     // capture/restore needs the device. The profile switcher lists
@@ -565,23 +547,15 @@ function renderConfig(root: HTMLElement): void {
   }
 
   // ── Export ──
-  const ex = card('Save a backup');
-  ex.body.append(
-    el(
-      'p',
-      'hint',
-      'Downloads a JSON file containing everything currently stored on the ' +
-        'keyboard — key assignments, lighting, macros and device info. ' +
-        'Use it to restore later or to move settings between keyboards.',
-    ),
-  );
-  const exBtn = el('button', 'sec-btn', 'Download backup file');
+  const ex = card(t('sec.saveBackup'));
+  ex.body.append(el('p', 'hint', t('sec.saveBackupHint')));
+  const exBtn = el('button', 'sec-btn', t('sec.downloadBackup'));
   exBtn.type = 'button';
   exBtn.disabled = app.busy;
   exBtn.addEventListener('click', () => {
     void (async () => {
       exBtn.disabled = true;
-      exBtn.textContent = 'Reading device…';
+      exBtn.textContent = t('sec.readingDevice');
       try {
         const doc = await buildProfileExport();
         const blob = new Blob([JSON.stringify(doc, null, 2) + '\n'], {
@@ -593,12 +567,12 @@ function renderConfig(root: HTMLElement): void {
         a.download = `omg-keyboard-backup-${stamp}.json`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-        setStatus('Backup file downloaded.');
+        setStatus(t('sec.backupDownloaded'));
       } catch (e) {
-        setStatus(`Could not create the backup: ${e instanceof Error ? e.message : String(e)}`, true);
+        setStatus(t('sec.backupFailed', { error: e instanceof Error ? e.message : String(e) }), true);
       } finally {
         exBtn.disabled = false;
-        exBtn.textContent = 'Download backup file';
+        exBtn.textContent = t('sec.downloadBackup');
       }
     })();
   });
@@ -606,20 +580,13 @@ function renderConfig(root: HTMLElement): void {
   root.append(ex.card);
 
   // ── Import ──
-  const im = card('Restore from backup');
-  im.body.append(
-    el(
-      'p',
-      'hint',
-      'Pick a backup file made by this page (or the omg CLI). The page shows ' +
-        'exactly what will change before anything is written; each part is ' +
-        'checked on the keyboard afterwards.',
-    ),
-  );
+  const im = card(t('sec.restoreTitle'));
+  im.body.append(el('p', 'hint', t('sec.restoreHint')));
 
   const fileInput = el('input', 'sec-file');
   fileInput.type = 'file';
   fileInput.accept = '.json,application/json';
+  fileInput.setAttribute('aria-label', t('sec.chooseBackupFile'));
   fileInput.addEventListener('change', () => {
     const f = fileInput.files?.[0];
     importPreview = null;
@@ -654,11 +621,11 @@ function renderConfig(root: HTMLElement): void {
             details.push(`…and ${v.errors.length - details.length} more problem(s)`);
           }
           void confirmDialog({
-            title: 'Backup file rejected',
-            bodyText: 'The file failed validation, so nothing was imported.',
+            title: t('sec.backupRejected'),
+            bodyText: t('sec.backupRejectedBody'),
             details,
-            confirmLabel: 'OK',
-            cancelLabel: 'Close',
+            confirmLabel: t('common.ok'),
+            cancelLabel: t('common.close'),
           });
           renderConfig(root);
           return;
@@ -801,16 +768,9 @@ function renderConfig(root: HTMLElement): void {
 
 function renderRhythm(root: HTMLElement): void {
   root.replaceChildren();
-  const c = card('Music-reactive lighting');
-  c.body.append(
-    el(
-      'p',
-      'hint',
-      'Music-reactive lighting now lives on its own page — it listens through ' +
-        'your microphone and animates the keyboard lights in real time.',
-    ),
-  );
-  const link = el('a', '', 'Open the Music page');
+  const c = card(t('sec.musicTitle'));
+  c.body.append(el('p', 'hint', t('sec.musicBlurb')));
+  const link = el('a', '', t('sec.openMusic'));
   link.href = '#/music';
   const row = el('div', 'sec-actions');
   row.append(link);
@@ -833,10 +793,7 @@ function renderSetting(root: HTMLElement): void {
     sleepBusy = false;
     sleepLog = [];
     root.append(
-      disconnectedCard(
-        'Settings',
-        'Device settings that can be changed safely from the browser.',
-      ),
+      disconnectedCard(t('sec.settingsTitle'), t('sec.settingsBlurb')),
     );
     return;
   }
@@ -844,16 +801,11 @@ function renderSetting(root: HTMLElement): void {
   const snap = app.snapshot;
   const current = snap.profile.sleepSeconds;
 
-  const c = card('Sleep timer');
+  const c = card(t('sec.sleepTitle'));
   const dl = el('dl', 'kv');
-  kv(dl, 'Current', current !== null ? `${current} seconds` : '—');
-  kv(dl, 'What it does', 'how long the keyboard stays awake before sleeping');
-  kv(
-    dl,
-    'Note',
-    'The vendor app only shows this for wireless keyboards and warns it may ' +
-      'not work while the keyboard is plugged in — results may vary.',
-  );
+  kv(dl, t('sec.current'), current !== null ? t('sec.seconds', { seconds: String(current) }) : '—');
+  kv(dl, t('sec.whatItDoes'), t('sec.sleepWhat'));
+  kv(dl, t('sec.note'), t('sec.sleepNote'));
   c.body.append(dl);
 
   const row = el('div', 'sec-actions');
@@ -862,7 +814,8 @@ function renderSetting(root: HTMLElement): void {
   input.min = '0';
   input.max = '255';
   input.step = '1';
-  input.placeholder = current !== null ? String(current) : 'seconds';
+  input.placeholder = current !== null ? String(current) : t('sec.secondsPlaceholder');
+  input.setAttribute('aria-label', t('sec.sleepSecondsLabel'));
   input.value = sleepInput || (current !== null ? String(current) : '');
   input.addEventListener('input', () => {
     sleepInput = input.value;
@@ -872,7 +825,7 @@ function renderSetting(root: HTMLElement): void {
   const applyBtn = el(
     'button',
     'sec-btn sec-btn-danger',
-    sleepConfirm ? 'Yes — save to keyboard' : 'Set sleep time',
+    sleepConfirm ? t('sec.yesSave') : t('sec.setSleep'),
   );
   applyBtn.type = 'button';
   applyBtn.disabled = sleepBusy || app.busy;
@@ -967,13 +920,13 @@ function renderSetting(root: HTMLElement): void {
   }
   root.append(c.card);
 
-  const facts = card('Other settings available elsewhere');
+  const facts = card(t('sec.otherSettings'));
   const ul = el('ul', 'fact-list');
   ul.append(
-    el('li', '', 'Lighting effects, speed and brightness — see the Lighting page.'),
-    el('li', '', 'Connection details, firmware version and battery — see the Device page.'),
-    el('li', '', 'Key assignments, macros and advanced keys — see the Keys, Macro and Advanced pages.'),
-    el('li', '', 'Factory reset and firmware updates are deliberately not offered here for safety.'),
+    el('li', '', t('sec.otherLighting')),
+    el('li', '', t('sec.otherDevice')),
+    el('li', '', t('sec.otherKeys')),
+    el('li', '', t('sec.otherReset')),
   );
   facts.body.append(ul);
   root.append(facts.card);

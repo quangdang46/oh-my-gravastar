@@ -1,8 +1,17 @@
 # oh-my-gravastar — Plan
 
+> **Status (reconciled 2026-12-11):** §1 (device/protocol map) and the
+> §2 safety contract still bind. §2's product-shape sketch, §3 phases and
+> §4 milestones are the original 2026-11 plan — the CLI, WebHID PWA,
+> agent layer, desired-state config, effect scripts and foreground
+> profiles have since shipped (synthetic-tested except selected K1 Pro
+> wired paths). Current state: `docs/FEATURE-INVENTORY.md` +
+> `docs/CAPABILITY-MATRIX.md`; which doc wins: `docs/README.md`.
+
 Agent-first, offline, open-source configurator for the whole GravaStar ecosystem
 (keyboards + mice). Primary interface: a Rust CLI (`omg`) with `--json` on every
-command so AI agents can drive it. Human-friendly TUI/web UI are later phases.
+command so AI agents can drive it, plus a WebHID PWA (`web/`). The TUI
+(`crates/tui`) exists but is frozen, not at CLI parity.
 
 Upstream research lives in `../oh-my-gravastar-upstream/` (external tree, not
 in this repo; cloned 2026-11-24):
@@ -159,7 +168,7 @@ omg probe                            # raw diagnostic dump (like orbit --probe)
 | # | Feature | Phase | Notes |
 |---|---------|-------|-------|
 | F1 | Rust CLI skeleton + hid link + `--json` output | P0 | clap, anyhow, hidapi, serde |
-| F2 | HE v2 keyboard protocol (read+write) | P0 | port orbit `keyboard.rs`; verified on V60 Pro |
+| F2 | HE v2 keyboard protocol (read+write) | P0 | port orbit `keyboard.rs`; **not live-verified here** — no HE hardware (bead `0oc` open) |
 | F3 | HE keyboard CLI (info/layout/perf/light/polling/profiles) | P0 | covers V60/V75 series |
 | F4 | Compx mouse protocol + CLI | P1 | port orbit `mouse.rs`; covers M/X series |
 | F5 | khub916 protocol reverse + K1/K98 support | P0 | **main differentiator**; JS reference saved — **done** (wired; wireless code-verified only) |
@@ -167,13 +176,13 @@ omg probe                            # raw diagnostic dump (like orbit --probe)
 | F7 | Profile export/import (JSON schema v1) | P1 | kb+mouse unified; mouse `.bin` compat optional later |
 | F8 | `omg probe` raw diagnostic | P1 | needed for adding new models safely |
 | F9 | TUI (ratatui) | P2 | optional human UI over same core |
-| F10 | Web UI (offline PWA/WebHID) | P3 | only if demand; protocol layer is transport-agnostic by design |
+| F10 | Web UI (offline PWA/WebHID) | P3 | **shipped** (`web/`): khub916 + HE pages, diagnostics, music, assistant; synthetic/smoke-tested |
 | F11 | macOS hidapi quirks / permissions doc | P0 | user is on macOS; document IOHIDManager access |
 | F12 | CI: unit tests w/ captured packets, fuzz decode paths | P0 | orbit has packet tests to port |
 
-Deferred / rejected for now: firmware flashing (never), bootloader commands,
-web driver emulation, mouse macros/shortcuts editing (P2), K98 Pro screen
-(GIF editor — big, P3), i18n (English first, CLI strings easy to add).
+Deferred / rejected: firmware flashing (never), bootloader commands, web
+driver emulation, K98 Pro screen GIF editor (bead `9he`, needs hardware),
+opt-in cloud sync (bead `0l4`). Web i18n EN/VI shipped; CLI is English.
 
 ---
 

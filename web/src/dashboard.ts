@@ -194,7 +194,7 @@ export function renderDashboard(root: HTMLElement): void {
   // ── Device overview ────────────────────────────────────────────────
   const infoCard = card(t('dash.device'));
   const dl = el('dl', 'kv');
-  kv(dl, t('dash.model'), app.deviceLabel || snap.info.catalogName || 'Unknown model');
+  kv(dl, t('dash.model'), app.deviceLabel || snap.info.catalogName || t('dash.unknownModel'));
   kv(dl, t('dash.firmware'), snap.info.versionHex);
   kv(dl, t('dash.battery'), `${snap.power.percent}%`);
   kv(dl, t('dash.protocol'), PROTOCOL_LABEL[protocolOf(like)] ?? protocolOf(like));
@@ -212,14 +212,14 @@ export function renderDashboard(root: HTMLElement): void {
   const profCard = card(t('dash.profile'));
   const pdl = el('dl', 'kv');
   const light = decodeLightState(snap.profile.raw);
-  const lightName = light ? (lightModeInfo(light.mode)?.name ?? `effect ${light.mode}`) : null;
+  const lightName = light ? (lightModeInfo(light.mode)?.name ?? t('dash.effect', { mode: String(light.mode) })) : null;
   kv(pdl, t('dash.lighting'), lightName ?? '—');
   if (light) {
     kv(pdl, t('dash.speed'), String(light.speed));
     kv(pdl, t('dash.brightness'), String(light.brightness));
   }
   kv(pdl, t('dash.sleepTimer'), snap.profile.sleepSeconds !== null ? `${snap.profile.sleepSeconds} s` : '—');
-  kv(pdl, t('dash.keyLayer'), `Layer ${app.layer + 1} of 4`);
+  kv(pdl, t('dash.keyLayer'), t('dash.layerOf', { layer: String(app.layer + 1), total: '4' }));
   // Named game/app profiles (bead 0hl): which saved profile was last
   // applied — manual switching only, a browser page cannot detect the
   // foreground app (see the Backup & restore → Game & app profiles card).
@@ -228,27 +228,12 @@ export function renderDashboard(root: HTMLElement): void {
     pdl,
     t('dash.savedProfile'),
     sw.activeName
-      ? `${sw.activeName}${sw.switchCount ? ` · ${sw.switchCount} switch(es) logged` : ''}`
+      ? `${sw.activeName}${sw.switchCount ? ` · ${t('dash.switchesLogged', { count: String(sw.switchCount) })}` : ''}`
       : '—',
   );
   profCard.body.append(pdl);
-  profCard.body.append(
-    el(
-      'p',
-      'hint',
-      'Unsaved edits live inside each editor (Keys, Lighting, Macro) and ' +
-        'are not tracked here — open a section to see its dirty state.',
-    ),
-  );
-  profCard.body.append(
-    el(
-      'p',
-      'hint',
-      'Named game/app profiles can be applied manually on the Backup & ' +
-        'restore page — automatic per-app switching is not possible from ' +
-        'a browser page.',
-    ),
-  );
+  profCard.body.append(el('p', 'hint', t('dash.profileHint1')));
+  profCard.body.append(el('p', 'hint', t('dash.profileHint2')));
   root.append(profCard.card);
 
   // ── Capability summary (spec §4 step 6 / §8): what this device can
@@ -258,7 +243,18 @@ export function renderDashboard(root: HTMLElement): void {
     { id: 'keymap-editor', title: t('dash.action.keys'), blurb: t('dash.action.keysBlurb') },
     { id: 'macro-studio', title: t('dash.action.macro'), blurb: t('dash.action.macroBlurb') },
     { id: 'music-reactive', title: t('dash.action.music'), blurb: t('dash.action.musicBlurb') },
-    { id: 'actuation', title: t('nav.performance'), blurb: 'Hall-effect actuation & rapid trigger' },
+    { id: 'actuation', title: t('nav.performance'), blurb: t('dash.actuationBlurb') },
+    // Compx mouse rows (#20): shown only when the device actually has
+    // mouse caps (unverified/gated on compx) — hidden on keyboards,
+    // where they would just be noise. describeFeature carries the
+    // gated reason; the health strip caveats repeat it.
+    ...(caps.mouse_settings && caps.mouse_settings.state !== 'unsupported-hardware'
+      ? ([
+          { id: 'mouse-settings', title: t('dash.action.mouseSettings'), blurb: t('dash.action.mouseSettingsBlurb') },
+          { id: 'mouse-lighting', title: t('dash.action.mouseLighting'), blurb: t('dash.action.mouseLightingBlurb') },
+          { id: 'mouse-buttons', title: t('dash.action.mouseButtons'), blurb: t('dash.action.mouseButtonsBlurb') },
+        ] as { id: FeatureId; title: string; blurb: string }[])
+      : []),
   ];
   const capCard = card(t('dash.capabilities'));
   capCard.body.append(el('p', 'hint', t('dash.capabilitiesHint')));
@@ -325,7 +321,7 @@ export function renderDashboard(root: HTMLElement): void {
   const healthCard = card(t('dash.health'));
   const hdl = el('dl', 'kv');
   const avail = summary.counts.supported + summary.counts.experimental + summary.counts.unverified;
-  kv(hdl, t('dash.featuresAvailable'), `${avail} of ${CAPABILITY_KEYS.length}`);
+  kv(hdl, t('dash.featuresAvailable'), t('dash.featuresOf', { avail: String(avail), total: String(CAPABILITY_KEYS.length) }));
   kv(hdl, t('dash.notSupported'), String(summary.counts['unsupported-hardware'] + summary.counts['unsupported-firmware']));
   kv(hdl, t('dash.unverified'), String(summary.counts.unverified + summary.counts.experimental));
   healthCard.body.append(hdl);
@@ -333,14 +329,14 @@ export function renderDashboard(root: HTMLElement): void {
   if (app.reconnectedSilently || app.connected.session.writesBlocked) {
     warnings.push(t('dash.readOnlyWarning'));
   }
-  warnings.push(...summary.caveats.map((c) => `Unverified: ${c}.`));
+  warnings.push(...summary.caveats.map((c) => t('dash.unverifiedCaveat', { caveat: c })));
   if (
     fnDocConn === app.connected &&
     fnDocReport &&
     !fnDocReport.intact
   ) {
     warnings.push(
-      `${t('dash.fnWarning')}: ${fnDocReport.summary} — see Diagnostics for the full report.`,
+      t('dash.fnSeeDiagnostics', { warning: t('dash.fnWarning'), summary: fnDocReport.summary }),
     );
   }
   if (warnings.length === 0) {

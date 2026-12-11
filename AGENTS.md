@@ -1,7 +1,9 @@
 # AGENTS.md — oh-my-gravastar working rules
 
-Read `docs/plan.md` first; it is the source of truth for scope, protocols and
-milestones. `README.md` documents the shipped CLI. Upstream reference code:
+Read `docs/README.md` first — it is the normative index (topic → winning
+doc, verification levels, archive/research rules). `docs/plan.md` §1-§2
+(protocol map + safety contract) still bind; its milestones are
+historical. `README.md` documents the shipped CLI. Upstream reference code:
 `../oh-my-gravastar-upstream/` (`orbit-gravastar` Rust, MIT — port logic,
 never copy egui/UI code; `OmaGravastar` for Linux udev/Quickshell reference;
 `HallJoy` for the SparkPlayJoy analog semantics).
@@ -28,7 +30,7 @@ crates/
   proto-mouse/     omg-proto-mouse — Compx mouse protocol (Mercury M/X);
                    ported from orbit
   proto-khub916/   omg-proto-khub916 — K1/K98 "916" feature-report protocol
-                   (reversed spec in docs/protocol-khub916.md; impl WIP)
+                   (reversed spec in docs/protocol-khub916.md; wired live-verified on K1 Pro, wireless code-verified only)
   proto-sparkplayjoy/ omg-proto-sparkplayjoy — 6x21 analog protocol,
                    read-only (spec in docs/protocol-sparkplayjoy.md;
                    CLI: `omg kb travel-matrix`)
@@ -38,13 +40,16 @@ web/               WebHID PWA (Vite + TS). A write surface too — the §Safety
                    contract applies, with a confirm dialog + snapshot
                    (web/src/safety/) standing in for `--yes`
 docs/
-  plan.md                    scope, protocol map, milestones, safety contract
+  README.md                  normative index: topic -> winning doc
+  plan.md                    protocol map + safety contract (milestones historical)
+  FEATURE-INVENTORY.md       feature-by-feature shipped state
+  CAPABILITY-MATRIX.md       device x feature verification levels
+  IMPLEMENTATION-ROADMAP.md  phase map + open beads
   platforms.md               per-OS HID notes + troubleshooting
-  protocol-he-v2.md          HE keyboard v2 spec (port notes)
-  protocol-compx-mouse.md    Compx mouse spec (port notes)
-  protocol-khub916.md        khub916 spec (reversed from vendor JS)
-  protocol-sparkplayjoy.md   6x21 analog spec (from HallJoy analysis)
+  protocol-*.md              wire specs (khub916/he-v2/compx/sparkplayjoy/screen/behaviors)
+  archive/                   superseded docs (banner + winning doc; do not implement from)
   research/khub-webapp/      vendor JS mirror — READ-ONLY reference
+  research/he-webapp/        vendor JS mirror — READ-ONLY reference
 ```
 
 Dependency direction: `omg` → `proto-*` / `model` → `hid`; `hid` depends on
@@ -63,9 +68,10 @@ nothing internal and must never send protocol commands.
    - Compx mouse: `05/06` pairing, `09` factory reset, `31` RF channel,
      `B0–B7` bootloader range. Mouse writes additionally restricted to the
      known `WRITABLE` flash ranges (port of orbit's allowlist).
-   - khub916: nothing until the reverse is documented and proven read-only
-     (cmd 17 reset and all `→` writes in docs/protocol-khub916.md §6 are
-     currently off-limits).
+   - khub916: only documented commands in docs/protocol-khub916.md with
+     read-back verify; screen writes, wireless writes for normal use and
+     undocumented commands stay refused. (Reset cmds exist behind
+     `--yes` as recovery only — see incident log; never for diagnosis.)
 3. **Write → read-back verify** on every mutation; report `verified`.
    `kb polling set` is the documented exception: the keyboard restarts and
    drops off the bus, so a missing read-back is reported unverified, not an
@@ -108,8 +114,12 @@ nothing internal and must never send protocol commands.
   synthetic packets through a mock `Link`, never a live device. Hardware
   claims in docs must say which level of verification they have
   (code-verified / synthetic-tested / live-verified).
-- Docs: protocol specs in `docs/` with a provenance note when adapted from
-  upstream; vendor JS mirror in `docs/research/khub-webapp/` is read-only.
+- Docs: follow `docs/README.md` (winning doc per topic). Protocol specs in
+  `docs/` with a provenance note when adapted from upstream; vendor JS
+  mirrors in `docs/research/khub-webapp/` and `docs/research/he-webapp/`
+  are read-only provenance — never edit/move/delete. Superseded docs go
+  to `docs/archive/` with a banner naming the winning doc. Run
+  `python3 scripts/docs-check.py` after docs edits (CI runs it too).
 - Tag/value tables in `docs/protocol-*.md` carry a row for **unknown, seen
   on hardware** and keep the raw values. A table may only be called
   *complete* when a committed capture backs it — a table that claims
