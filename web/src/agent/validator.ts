@@ -1,5 +1,5 @@
 /**
- * Plan validator — `docs/AGENT-ARCHITECTURE.md` §4 and SAFETY-SPEC §2–3.
+ * Plan validator — `docs/archive/AGENT-ARCHITECTURE.md` §4 and SAFETY-SPEC §2–3.
  *
  * `validatePlanAgainstContext()` runs the ordered gates the architecture
  * requires, on top of the schema validation already done by

@@ -1,11 +1,13 @@
 # Safety Spec
 
-Normative spec for the 5-layer safety architecture (`docs/vision-full-custom.md`
+Normative spec for the 5-layer safety architecture (`docs/archive/vision-full-custom.md`
 §4). Applies to CLI (`crates/omg`) and web (`web/`). Current enforcement lives
-in `docs/plan.md` §2 + `AGENTS.md` "Safety contract"; this doc extends it into
-the transaction/policy model the UI and agent will share. **One engine**: UI,
-CLI and agent all funnel writes through the same transaction executor —
-agents never call HID writes directly.
+in `docs/plan.md` §2 + `AGENTS.md` "Safety contract" (those win on
+conflict); this doc extends it into the transaction/policy model.
+Implementation note: there is no single shared Rust/TS engine — the CLI
+enforces `--yes`/`--approve` + read-back verify, the Web UI and agent
+funnel writes through `web/src/safety/` transactions + the agent
+executor. Agents never call HID writes directly on either surface.
 
 ## 1. Layer 1 — Input validation
 
@@ -133,7 +135,7 @@ Recovery types (distinct — undo ≠ reset):
 - **restore point**: roll back to a named snapshot (bead `th0`).
 - **factory defaults**: only via proven-safe path — for khub916 that means
   **write back the old values captured in backup**, never zero-fill
-  (`docs/vision-full-custom.md` §4 recovery note).
+  (`docs/archive/vision-full-custom.md` §4 recovery note).
 
 ## 5. Layer 5 — Recovery & audit + known risks (§4.2)
 

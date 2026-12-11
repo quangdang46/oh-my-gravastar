@@ -6,7 +6,7 @@
  * drafts the planner (`planner.ts`) lowers to schema-v1 `AgentOp`s once
  * key names meet the device layout and slot indices.
  *
- * Design rules (docs/AGENT-ARCHITECTURE.md §4, docs/SAFETY-SPEC.md):
+ * Design rules (docs/archive/AGENT-ARCHITECTURE.md §4, docs/SAFETY-SPEC.md):
  *
  * - **Rule-based only.** No LLM calls, no network, no DOM — the module
  *   is safe under Node's type stripping (`scripts/test-intent.ts`).

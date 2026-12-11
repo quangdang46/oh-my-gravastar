@@ -183,10 +183,11 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | `omg man [--output DIR]` | Print or write man pages generated from the CLI, offline |
 | `omg mcp-manifest` | Print the MCP-style tool manifest generated from `cli-schema`, offline |
 
+| `omg runtime` | Start/stop live lighting sessions; `runtime foreground` per-app lighting profiles |
+
 Global stream safety flags: `--flash-limit <units/s>` caps
 whole-board mean-luminance slew on cmd-8 streams (photosensitivity
 guard), and `--reduced-motion` is the conservative preset.
-| `omg runtime` | Start or stop supported live lighting sessions |
 
 ### Device selection
 
@@ -415,9 +416,10 @@ npm --prefix web ci
 npm --prefix web run build
 npm --prefix web test
 npm --prefix web run smoke
+python3 scripts/docs-check.py
 ```
 
-The CI workflow is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Protocol behavior should be tested with captured or synthetic packets through mock links, not a live device. Read [docs/plan.md](docs/plan.md) and [AGENTS.md](AGENTS.md) before changing device behavior.
+The CI workflow is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Protocol behavior should be tested with captured or synthetic packets through mock links, not a live device. Read [docs/README.md](docs/README.md) (which doc wins per topic), [docs/plan.md](docs/plan.md) and [AGENTS.md](AGENTS.md) before changing device behavior. Docs edits must pass `python3 scripts/docs-check.py`.
 
 ## Project notes
 

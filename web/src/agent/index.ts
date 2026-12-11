@@ -1,5 +1,5 @@
 /**
- * `web/src/agent/` — the agent-first layer (docs/AGENT-ARCHITECTURE.md,
+ * `web/src/agent/` — the agent-first layer (docs/archive/AGENT-ARCHITECTURE.md,
  * bead oh-my-gravastar-ak2). Library only: nothing here is wired into
  * pages yet.
  *

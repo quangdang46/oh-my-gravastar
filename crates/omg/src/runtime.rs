@@ -1,5 +1,5 @@
 //! `omg runtime` — live-session surface for real-time device behaviour
-//! (docs/specs/rust-cli-config-migration-spec.md §3.2/§4.4, ADR §4/§8).
+//! (docs/archive/rust-cli-config-migration-spec.md §3.2/§4.4, ADR §4/§8).
 //!
 //! Runtime sessions are **not** persistent config: they stream cmd-8
 //! frames to a khub916 wired keyboard until stopped, and always restore
@@ -1031,7 +1031,7 @@ fn schema_doc() -> Value {
         "kind": "omg.runtime.schema",
         "version": 1,
         "classification": "runtime",
-        "spec": "docs/specs/rust-cli-config-migration-spec.md §3.2/§4.4; docs/specs/ADR-full-desired-state-config.md §4/§8",
+        "spec": "docs/archive/rust-cli-config-migration-spec.md §3.2/§4.4; docs/archive/ADR-full-desired-state-config.md §4/§8",
         "capability": {
             "device": "khub916 wired keyboard (K1 Pro family) — the only live-verified cmd-8 target",
             "transport": "cmd-8 GIF frames, 378-byte reports (interleaved by default, live-verified; planar selectable)",
