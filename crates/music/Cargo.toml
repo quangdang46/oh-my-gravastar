@@ -10,6 +10,8 @@ description = "Audio capture -> DSP -> RGB frame pipeline for music-reactive lig
 anyhow.workspace = true
 cpal = "0.18"
 rustfft = "6"
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = { version = "12", features = ["macos_14_0"] }

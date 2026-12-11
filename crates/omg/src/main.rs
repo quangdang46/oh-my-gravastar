@@ -4630,6 +4630,16 @@ enum Kb916Light {
         #[command(flatten)]
         yes: Yes,
     },
+    /// Layered effect compositions (docs/effect-compositions.md):
+    /// `validate`/`render`/`list` are offline (no device, no `--yes`);
+    /// `play` streams cmd-8 frames through the same snapshot/restore
+    /// pump as `light music` and requires `--yes`. Placed under
+    /// `kb916 light` because compositions target the 126-slot khub916
+    /// frame; the format itself lives in `omg-music::effects`.
+    Effect {
+        #[command(subcommand)]
+        command: Kb916LightEffect,
+    },
     /// LED pixel-art: render text (built-in 5x7 font) or scroll it
     /// across the physical key grid as cmd-8 frames — the same engine
     /// `omg runtime start` kind `pixel-art` drives. Requires `--yes`;
@@ -4664,6 +4674,48 @@ enum Kb916Light {
         #[arg(long, default_value_t = 10.0)]
         fps: f64,
         /// Stop after this many seconds (default: until Ctrl-C).
+        #[arg(long)]
+        duration: Option<f64>,
+        #[command(flatten)]
+        yes: Yes,
+    },
+}
+
+#[derive(Subcommand)]
+enum Kb916LightEffect {
+    /// Validate a composition JSON file offline (fail-closed: unknown
+    /// fields/params, bad hex, geometry mismatch all reject). No
+    /// device access.
+    Validate {
+        /// Composition JSON file, or `-` for stdin.
+        file: String,
+    },
+    /// Render one frame offline at `--at` seconds and print the LED
+    /// colours (hex). Uses fallback grid geometry; `color_balance`
+    /// channel gain is applied. No device access.
+    Render {
+        /// Composition JSON file, or `-` for stdin.
+        file: String,
+        /// Time in seconds (>= 0; wraps when the composition loops).
+        #[arg(long, default_value_t = 0.0)]
+        at: f64,
+    },
+    /// List built-in generator effects with their self-declared
+    /// parameter specs (the registry a UI/agent generates controls
+    /// from). No device access.
+    List,
+    /// Play a 126-LED composition on the keyboard via cmd-8 frames
+    /// (existing snapshot/restore pump; fps hard-capped at 30).
+    /// Requires `--yes`. Hardware-unverified for this surface —
+    /// synthetic-tested only.
+    Play {
+        /// Composition JSON file, or `-` for stdin.
+        file: String,
+        /// Frames per second, 1-30 (default 10).
+        #[arg(long, default_value_t = 10.0)]
+        fps: f64,
+        /// Stop after this many seconds (default: until Ctrl-C, or one
+        /// duration for non-looping compositions).
         #[arg(long)]
         duration: Option<f64>,
         #[command(flatten)]
