@@ -161,7 +161,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["profile", "import"],
-        "{file,dry_run,results:[{device,status,…}]} — per-device apply report",
+        "{file,dry_run,results:[{device,status,…}]} — per-device apply report; candidates consumed per entry, ambiguity requires --device, incomplete pre-import backup aborts before writes, unverified exits 1",
     ),
     (
         &["device", "list"],
@@ -477,7 +477,7 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["config", "rollback"],
-        "human-only output (no JSON): without --yes prints rollback plan; with --yes restores pre-apply snapshot and journals {id,status,results} to file",
+        "without --yes prints rollback plan (exit 1 if snapshot invalid); with --yes validates whole snapshot first, restores, journals {id,status:rolled_back|partial|failed,results} to file and prints it with --json; empty/invalid snapshot is never rolled_back",
     ),
     (
         &["plan", "create"],
@@ -493,11 +493,11 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     ),
     (
         &["plan", "apply"],
-        "dry-run {dry_run,id,steps:[{step,op,risk,writes,status,device,sections,argv}],note}; applied {id,status,steps,landed,journal,snapshots,note} — requires --yes",
+        "dry-run {dry_run,id,steps:[{step,op,risk,writes,status,device,sections,argv}],note}; applied {id,status,steps:[{…,exit_code,verified}],landed,unverified,generation,journal,snapshots,note} — snapshots captured+persisted atomically before first step, fresh generation per apply, stops on failed/unverified/non-zero exit, writes without rollback coverage refused at validation; requires --yes",
     ),
     (
         &["plan", "rollback"],
-        "dry-run {dry_run,id,rollback:[{restore,argv}|{skipped,reason}]}; applied {id,status:rolled-back|rollback-partial,results,note} — requires --yes",
+        "dry-run {dry_run,id,rollback:[{restore,argv}|{skipped,reason}]}; applied {id,status:rolled-back|rollback-partial,results:[{…,exit_code,verified}],note} — rolled-back only when every restore succeeded; skipped/unverified/empty is partial exit 1; requires --yes",
     ),
     (
         &["runtime", "schema"],
@@ -796,9 +796,7 @@ pub(crate) fn command_schema(path: &[String]) -> Option<Value> {
         "device": device_family(path),
         "args": args,
         "output": {
-            // `config rollback` is human-only today; every other leaf
-            // emits JSON with --json (some always).
-            "json": path != ["config", "rollback"],
+            "json": true,
             "description": output_note(path).unwrap_or("JSON object; see `omg <command> --json`"),
         },
         "exit_codes": { "0": "ok", "1": "error", "2": "no device", "3": "unsupported" },

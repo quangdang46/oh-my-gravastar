@@ -5935,17 +5935,72 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
 }
 
 /// Directory for pre-import backups, created lazily on the first write:
-/// `~/.local/share/oh-my-gravastar/backups/<utc-ts>/`.
+/// `~/.local/share/oh-my-gravastar/backups/<utc-ts>-<pid>-<nanos>/`.
+/// The pid+nanos suffix makes the slot unique per process/run — a
+/// second-resolution timestamp alone lets two imports in the same
+/// second overwrite each other's backups.
 fn backup_dir_slot() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     home.join(".local")
         .join("share")
         .join("oh-my-gravastar")
         .join("backups")
-        .join(profile::utc_stamp())
+        .join(format!(
+            "{}-{}-{nanos}",
+            profile::utc_stamp(),
+            std::process::id()
+        ))
+}
+
+/// Is this export entry a complete pre-import backup? An entry-level
+/// `error`, a `note` (skipped capture), empty `profiles`, or any
+/// per-section `{"error": …}` inside the captured state means the
+/// backup cannot restore the device — import must abort BEFORE
+/// writing instead of proceeding behind a hollow backup.
+fn backup_entry_complete(entry: &serde_json::Value) -> Result<(), String> {
+    if let Some(err) = entry.get("error").and_then(|e| e.as_str()) {
+        return Err(format!("backup capture failed: {err}"));
+    }
+    if let Some(note) = entry.get("note").and_then(|n| n.as_str()) {
+        return Err(format!("backup capture skipped: {note}"));
+    }
+    let profiles = entry
+        .get("profiles")
+        .and_then(|p| p.as_array())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| "backup captured no profiles".to_string())?;
+    fn find_error(v: &serde_json::Value, path: &str) -> Option<String> {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(e) = m.get("error").and_then(|e| e.as_str()) {
+                    return Some(format!("{path}: {e}"));
+                }
+                m.iter()
+                    .find_map(|(k, x)| find_error(x, &format!("{path}.{k}")))
+            }
+            serde_json::Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .find_map(|(i, x)| find_error(x, &format!("{path}[{i}]"))),
+            _ => None,
+        }
+    }
+    for (i, prof) in profiles.iter().enumerate() {
+        let Some(state) = prof.get("state") else {
+            return Err(format!("backup profiles[{i}] has no state"));
+        };
+        if let Some(e) = find_error(state, &format!("profiles[{i}].state")) {
+            return Err(format!("backup incomplete: {e}"));
+        }
+    }
+    Ok(())
 }
 
 /// Snapshot the device's current readable state into the backup directory
@@ -5961,6 +6016,13 @@ fn backup_device(
     let dir = backup_dir.as_ref().expect("set above");
     std::fs::create_dir_all(dir)?;
     let entry = export_device_entry(d, false);
+    // Abort before any import write when the backup is incomplete.
+    backup_entry_complete(&entry).map_err(|e| {
+        anyhow::anyhow!(
+            "pre-import backup for {} is incomplete ({e}) — refusing to import without a restorable backup",
+            d.vid_pid()
+        )
+    })?;
     let doc = json!({
         "schema": profile::SCHEMA_VERSION,
         "exported_at": profile::utc_now(),
@@ -5968,20 +6030,52 @@ fn backup_device(
         "purpose": "pre-import backup",
         "devices": [entry],
     });
-    let name = format!(
-        "export-{:04x}-{:04x}-{:04x}.json",
-        d.vid, d.pid, d.usage_page
-    );
-    let path = dir.join(name);
-    std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
-    Ok(path)
+    // Unique, never-overwriting filename (two identical devices in
+    // one import, or a same-second rerun, must not clobber a backup).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let name = format!(
+            "export-{:04x}-{:04x}-{:04x}-{}-{nanos}-{attempt}.json",
+            d.vid,
+            d.pid,
+            d.usage_page,
+            std::process::id()
+        );
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all((serde_json::to_string_pretty(&doc)? + "\n").as_bytes())?;
+                f.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!(
+        "could not allocate a unique pre-import backup filename in {}",
+        dir.display()
+    )
 }
 
 /// Import one `devices[]` entry: match, plan, (optionally) back up and
 /// apply. Returns the per-device report object.
 fn import_entry(
     entry: &serde_json::Value,
-    candidates: &[DeviceInfo],
+    candidates: &mut Vec<DeviceInfo>,
+    // How many not-yet-processed file entries (including this one)
+    // match the same identity. Duplicate entries + duplicate devices
+    // consume sequentially; more matching devices than entries is
+    // ambiguity and requires --device.
+    matching_entries_remaining: usize,
     dry_run: bool,
     backup_dir: &mut Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value> {
@@ -5990,17 +6084,40 @@ fn import_entry(
     let pid = entry["pid"].as_u64().unwrap_or(0) as u16;
     let label = format!("{vid:04X}:{pid:04X} {protocol}");
 
-    let Some(d) = candidates
+    // Consume the matched candidate: duplicate file entries must
+    // target distinct connected devices (the second entry gets the
+    // second device, never the first one again), and ambiguity —
+    // several connected devices matching one entry — requires an
+    // explicit, more specific --device instead of silently picking
+    // the first.
+    let matches: Vec<usize> = candidates
         .iter()
-        .find(|d| profile::device_matches_entry(d.kind, d.vid, d.pid, d.usage_page, entry))
-    else {
-        return Ok(json!({
-            "device": label,
-            "status": "error",
-            "error": "no matching GravaStar device connected",
-        }));
+        .enumerate()
+        .filter(|(_, d)| profile::device_matches_entry(d.kind, d.vid, d.pid, d.usage_page, entry))
+        .map(|(i, _)| i)
+        .collect();
+    let d = match matches.as_slice() {
+        [] => {
+            return Ok(json!({
+                "device": label,
+                "status": "error",
+                "error": "no matching GravaStar device connected",
+            }));
+        }
+        [only] => candidates.remove(*only),
+        many if many.len() <= matching_entries_remaining => candidates.remove(many[0]),
+        many => {
+            return Ok(json!({
+                "device": label,
+                "status": "error",
+                "error": format!(
+                    "{} connected devices match this entry — pass --device <path> to choose one explicitly",
+                    many.len()
+                ),
+            }));
+        }
     };
-    let device_label = format!("{} {}", d.vid_pid(), d.kind.label());
+    let device_label = format!("{} {} ({})", d.vid_pid(), d.kind.label(), d.path);
 
     // Pick the profile state: "current" if present, else the first entry.
     let profiles = entry.get("profiles").and_then(|p| p.as_array());
@@ -6033,8 +6150,8 @@ fn import_entry(
             "status": "skipped",
             "reason": "khub916 screen interface is write-only; nothing to apply",
         })),
-        DeviceKind::CompxMouse => import_mouse(d, state, dry_run, backup_dir, &device_label),
-        DeviceKind::HeKeyboardV2 => import_he(d, state, dry_run, backup_dir, &device_label),
+        DeviceKind::CompxMouse => import_mouse(&d, state, dry_run, backup_dir, &device_label),
+        DeviceKind::HeKeyboardV2 => import_he(&d, state, dry_run, backup_dir, &device_label),
     }
 }
 
@@ -6140,7 +6257,7 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
     }
     let doc = profile::load_profile(std::path::Path::new(file))?;
     let connected = find_devices()?;
-    let candidates: Vec<DeviceInfo> = if let Some(sel) = cli.device.as_deref() {
+    let mut candidates: Vec<DeviceInfo> = if let Some(sel) = cli.device.as_deref() {
         connected
             .iter()
             .filter(|d| device_matches(d, sel))
@@ -6152,8 +6269,24 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
     let mut backup_dir: Option<std::path::PathBuf> = None;
     let mut reports = Vec::new();
     let mut any_error = false;
-    for entry in doc["devices"].as_array().expect("validated") {
-        let report = match import_entry(entry, &candidates, dry_run, &mut backup_dir) {
+    let entries = doc["devices"].as_array().expect("validated").clone();
+    for (i, entry) in entries.iter().enumerate() {
+        let matching_remaining = entries[i..]
+            .iter()
+            .filter(|e| {
+                e["protocol"] == entry["protocol"]
+                    && e["vid"] == entry["vid"]
+                    && e["pid"] == entry["pid"]
+                    && e["usage_page"] == entry["usage_page"]
+            })
+            .count();
+        let report = match import_entry(
+            entry,
+            &mut candidates,
+            matching_remaining,
+            dry_run,
+            &mut backup_dir,
+        ) {
             Ok(r) => r,
             Err(e) => json!({
                 "device": entry["protocol"].as_str().unwrap_or("?"),
@@ -6161,7 +6294,8 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
                 "error": format!("{e:#}"),
             }),
         };
-        if report["status"].as_str() == Some("error") {
+        if report["status"].as_str() == Some("error") || report["verified"].as_bool() == Some(false)
+        {
             any_error = true;
         }
         reports.push(report);
@@ -6473,5 +6607,60 @@ mod tests {
         }
         assert!(!hk_same(&other, &p));
         assert!(!hk_same(&he::HigherKeyConfig::None { row: 1, col: 2 }, &p));
+    }
+
+    #[test]
+    fn backup_entry_completeness_gate() {
+        let ok = json!({"profiles": [{"name": "current", "state": {"a": 1}}]});
+        assert!(backup_entry_complete(&ok).is_ok());
+        for bad in [
+            json!({"error": "boom", "profiles": []}),
+            json!({"note": "skipped", "profiles": []}),
+            json!({"profiles": []}),
+            json!({}),
+            json!({"profiles": [{"name": "current", "state": {"light": {"error": "timeout"}}}]}),
+            json!({"profiles": [{"name": "current"}]}),
+        ] {
+            assert!(backup_entry_complete(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_consumes_candidates_and_requires_device_on_ambiguity() {
+        let dev = |path: &str| DeviceInfo {
+            path: path.to_string(),
+            vid: 0x258a,
+            pid: 0x010c,
+            product: None,
+            manufacturer: None,
+            usage_page: 0xff00,
+            usage: 0,
+            kind: DeviceKind::Khub916Wired,
+        };
+        let entry = json!({
+            "protocol": "khub916", "vid": 0x258a, "pid": 0x010c,
+            "usage_page": 0xff00,
+            "profiles": [{"name": "current", "state": {}}]
+        });
+        // Duplicate entries target distinct devices, in order.
+        let mut candidates = vec![dev("/dev/hidraw3"), dev("/dev/hidraw4")];
+        let mut backup_dir = None;
+        let r1 = import_entry(&entry, &mut candidates, 2, true, &mut backup_dir).unwrap();
+        let r2 = import_entry(&entry, &mut candidates, 1, true, &mut backup_dir).unwrap();
+        assert!(
+            r1["device"].as_str().unwrap().contains("/dev/hidraw3"),
+            "{r1}"
+        );
+        assert!(
+            r2["device"].as_str().unwrap().contains("/dev/hidraw4"),
+            "{r2}"
+        );
+        assert!(candidates.is_empty());
+        // One entry, two matching devices: ambiguity, no silent pick.
+        let mut candidates = vec![dev("/dev/hidraw3"), dev("/dev/hidraw4")];
+        let r = import_entry(&entry, &mut candidates, 1, true, &mut backup_dir).unwrap();
+        assert_eq!(r["status"], "error", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("--device"), "{r}");
+        assert_eq!(candidates.len(), 2, "ambiguous match consumes nothing");
     }
 }

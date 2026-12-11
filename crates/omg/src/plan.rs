@@ -138,6 +138,14 @@ fn new_plan_id() -> String {
     format!("plan-{stamp}-{nanos:04x}")
 }
 
+fn new_generation() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
 fn load_plan_doc(id: &str) -> Result<Value> {
     let path = plan_file(id)?;
     let text = std::fs::read_to_string(&path)
@@ -145,10 +153,64 @@ fn load_plan_doc(id: &str) -> Result<Value> {
     serde_json::from_str(&text).map_err(|e| anyhow!("plan '{id}' is not valid JSON: {e}"))
 }
 
-fn save_json(path: &Path, v: &Value) -> Result<()> {
-    std::fs::create_dir_all(path.parent().expect("plan path has parent"))?;
-    std::fs::write(path, serde_json::to_string_pretty(v)? + "\n")?;
-    Ok(())
+/// Atomically persist JSON: write a unique temp file in the same
+/// directory, fsync it, rename over the target, then fsync the
+/// directory (unix). A crash mid-write can never leave a torn
+/// journal/snapshot behind — readers see the old file or the new one.
+pub(crate) fn save_json(path: &Path, v: &Value) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().expect("plan path has parent");
+    std::fs::create_dir_all(dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{nanos}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let write = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all((serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
+/// Filesystem-safe rendering of an arbitrary key (snapshot keys embed
+/// the raw HID path, e.g. `/dev/hidraw3` — using one verbatim as a
+/// filename escapes the tmp dir / fails). A short FNV-1a suffix keeps
+/// distinct keys that sanitise alike from colliding.
+fn sanitize_filename(key: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let base: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{base}-{hash:08x}")
 }
 
 // ── plan document model ────────────────────────────────────────────────
@@ -597,6 +659,41 @@ fn build_argv(
     Ok(argv)
 }
 
+/// Why plan rollback cannot restore this write step, if so. Covered
+/// writes are exactly those [`step_sections`] maps to a snapshot
+/// section with a restore path in [`restore_plan_for_device`];
+/// `macro delete` has a section but no restore (region rebuild order
+/// is not preserved), and streaming/watch steps never return control
+/// in a way a journal could roll back.
+fn rollback_gap(step: &PlanStep) -> Option<&'static str> {
+    let p: Vec<&str> = step.path.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        ["kb916", "macro", "delete"] => Some(
+            "'kb916 macro delete' cannot be rolled back (region rebuild order is not preserved); run it outside a plan",
+        ),
+        ["kb916", "adv", "set", ..] => Some(
+            "'kb916 adv set' writes keymap + cmd-18 history with no raw-history restore path; run it outside a plan",
+        ),
+        ["kb", "hk", "set"] => Some(
+            "'kb hk set' advanced-key state has no profile-import restore path; run it outside a plan",
+        ),
+        ["profile", "import"] => Some(
+            "'profile import' applies to every matched device and cannot be snapshot/rolled back per-device by a plan; run it outside a plan",
+        ),
+        ["profile", "watch"] => Some(
+            "'profile watch' is a long-running foreground watcher, not a plan step",
+        ),
+        ["kb916", "light", "stream" | "gif" | "music" | "pixel-art"]
+        | ["kb916", "light", "effect", "play"] => Some(
+            "light streaming steps restore themselves on exit and have no plan snapshot/rollback; run them outside a plan",
+        ),
+        _ if step_sections(step).is_empty() => {
+            Some("no snapshot section/restore path is implemented for this write")
+        }
+        _ => None,
+    }
+}
+
 /// Pure per-step analysis: command resolution, risk class, clap-level
 /// argument validation (the same parser the CLI uses), capability key.
 fn analyze_step(step: &PlanStep) -> StepCheck {
@@ -628,6 +725,15 @@ fn analyze_step(step: &PlanStep) -> StepCheck {
     if let Some(why) = unsupported_reason(&step.path) {
         status = "error";
         errors.push(format!("unsupported: {why}"));
+    }
+    // Rollback coverage gate: a write step plan apply cannot snapshot
+    // and restore must be refused up front, never executed under a
+    // false "rollback restores snapshots" promise.
+    if writes && risk != Risk::L4 {
+        if let Some(why) = rollback_gap(step) {
+            status = "error";
+            errors.push(format!("no rollback coverage: {why}"));
+        }
     }
 
     // clap-level validation: build argv and run it through the real
@@ -671,10 +777,6 @@ fn analyze_step(step: &PlanStep) -> StepCheck {
             "adv_keys: cmd-18 history persistence is unconfirmed on K1 Pro (docs/advkeys-schema.md)"
                 .into(),
         );
-    }
-    if cap.as_deref() == Some("profile_import") {
-        warnings
-            .push("profile import applies to every matched connected device, not just one".into());
     }
 
     if status == "ok" && !warnings.is_empty() {
@@ -1124,6 +1226,10 @@ fn cmd_validate(cli: &Cli, id: &str) -> Result<ExitCode> {
 pub(crate) struct ExecResult {
     /// Process-level success (exit code 0).
     pub success: bool,
+    /// Numeric exit code of the executed command, when it returned
+    /// one (`Err` results carry `None`). A step that returns
+    /// `Ok(ExitCode 1/2/3)` is a failure, not a success.
+    pub exit_code: Option<u8>,
     /// `verified` field of the step's JSON report, when present.
     pub verified: Option<bool>,
     /// Captured JSON documents emitted during execution.
@@ -1136,6 +1242,7 @@ impl ExecResult {
     fn failed(error: String) -> Self {
         ExecResult {
             success: false,
+            exit_code: None,
             verified: None,
             outputs: Vec::new(),
             error: Some(error),
@@ -1145,13 +1252,21 @@ impl ExecResult {
 
 /// Journal status for one executed step.
 fn step_status(r: &ExecResult) -> &'static str {
-    if r.verified == Some(false) {
-        "unverified"
-    } else if r.success {
-        "success"
-    } else {
+    if !r.success {
         "failed"
+    } else if r.verified == Some(false) {
+        "unverified"
+    } else {
+        "success"
     }
+}
+
+/// Numeric value of an [`ExitCode`] (no stable accessor exists;
+/// equality against each candidate is exact).
+fn exit_code_value(code: ExitCode) -> u8 {
+    (0..=255u8)
+        .find(|&n| ExitCode::from(n) == code)
+        .unwrap_or(1)
 }
 
 /// Execute argv through `Cli::try_parse_from` + `run()` — literally the
@@ -1165,7 +1280,8 @@ fn exec_cli(argv: &[String]) -> ExecResult {
     };
     let docs = crate::json_capture_take();
     match res {
-        Ok(_) => {
+        Ok(code) => {
+            let exit_code = exit_code_value(code);
             let outputs: Vec<Value> = docs
                 .iter()
                 .filter_map(|d| serde_json::from_str(d).ok())
@@ -1177,10 +1293,11 @@ fn exec_cli(argv: &[String]) -> ExecResult {
                 .find_map(|v| v.get("verified"))
                 .map(|v| v.as_bool().unwrap_or(false));
             ExecResult {
-                success: true,
+                success: exit_code == 0,
+                exit_code: Some(exit_code),
                 verified,
                 outputs,
-                error: None,
+                error: (exit_code != 0).then(|| format!("command exited with code {exit_code}")),
             }
         }
         Err(e) => ExecResult::failed(format!("{e:#}")),
@@ -1260,6 +1377,9 @@ fn step_sections(step: &PlanStep) -> Vec<String> {
 struct Khub916Needs {
     keymaps: BTreeMap<String, (u8, u8)>,
     macros: std::collections::BTreeSet<usize>,
+    /// `macro set index:"next"` needs the pre-plan macro count even
+    /// when no numeric-index macro is snapshotted.
+    macro_list: bool,
     profile: bool,
     light: bool,
     colors: bool,
@@ -1290,6 +1410,17 @@ fn khub916_needs(steps: &[PlanStep]) -> Khub916Needs {
                         .or_else(|| v.as_u64().map(|u| u as usize))
                 }) {
                     n.macros.insert(i);
+                } else {
+                    // "next" (or absent): resolved index derives from
+                    // the pre-plan count — snapshot the list.
+                    n.macro_list = true;
+                }
+                // Binding the new macro to a key writes that keymap
+                // slot too; without its snapshot rollback would
+                // restore the macro but leave the binding behind.
+                if s.args.contains_key("key") {
+                    n.keymaps
+                        .insert(format!("{layer}|{system}"), (layer, system));
                 }
             }
             ["kb916", "macro", "bind"] | ["kb916", "macro", "unbind"] => {
@@ -1359,6 +1490,18 @@ fn ensure_snapshot(
             // Whole-profile snapshot — `profile import` is the restore path.
             if snaps["devices"][&key]["profile_entry"].is_null() {
                 let e = export_device_entry(device, false);
+                // A failed/empty export is not a rollback snapshot:
+                // abort before any write rather than journal a
+                // restore that would import nothing (or an error doc).
+                if let Some(err) = e.get("error").and_then(Value::as_str) {
+                    bail!("snapshot capture failed for {}: {err}", device.path);
+                }
+                if e["profiles"].as_array().is_none_or(|p| p.is_empty()) {
+                    bail!(
+                        "snapshot capture for {} captured no profiles — refusing to write without a rollback snapshot",
+                        device.path
+                    );
+                }
                 snaps["devices"][&key]["profile_entry"] = e;
                 snaps["devices"][&key]["profile_note"] = json!(
                     "rollback restores the whole exported profile for this device (profile import), \
@@ -1372,9 +1515,17 @@ fn ensure_snapshot(
                 let reads = &mut snaps["devices"][&key]["reads"];
                 if reads[sec].is_null() {
                     let r = exec(argv);
-                    if r.success {
-                        reads[sec] = r.outputs.into_iter().next().unwrap_or(Value::Null);
+                    if !r.success {
+                        bail!(
+                            "snapshot read failed for {sec}: {}",
+                            r.error.unwrap_or_else(|| "unknown error".into())
+                        );
                     }
+                    let doc = r.outputs.into_iter().next().unwrap_or(Value::Null);
+                    if doc.is_null() {
+                        bail!("snapshot read for {sec} returned no document");
+                    }
+                    reads[sec] = doc;
                 }
             }
         }
@@ -1384,7 +1535,11 @@ fn ensure_snapshot(
                 if !r.success {
                     bail!("snapshot read failed: {}", r.error.unwrap_or_default());
                 }
-                Ok(r.outputs.into_iter().next().unwrap_or(Value::Null))
+                let doc = r.outputs.into_iter().next().unwrap_or(Value::Null);
+                if doc.is_null() {
+                    bail!("snapshot read returned no document: {argv:?}");
+                }
+                Ok(doc)
             };
             {
                 let reads = &mut snaps["devices"][&key]["reads"];
@@ -1437,7 +1592,7 @@ fn ensure_snapshot(
                         ])?;
                     }
                 }
-                if !needs.macros.is_empty() && reads["macro_list"].is_null() {
+                if (needs.macro_list || !needs.macros.is_empty()) && reads["macro_list"].is_null() {
                     reads["macro_list"] = run_read(vec![
                         "omg".into(),
                         "--json".into(),
@@ -1447,8 +1602,10 @@ fn ensure_snapshot(
                         "macro".into(),
                         "list".into(),
                     ])?;
-                    reads["macro_count"] =
-                        json!(reads["macro_list"]["count"].as_u64().unwrap_or(0));
+                    let count = reads["macro_list"]["count"]
+                        .as_u64()
+                        .ok_or_else(|| anyhow!("snapshot read failed: macro list has no count"))?;
+                    reads["macro_count"] = json!(count);
                     for i in &needs.macros {
                         let mk = format!("macro|{i}");
                         if reads[&mk].is_null() {
@@ -1601,11 +1758,68 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         return Ok(ExitCode::from(1));
     }
 
-    // Journal + snapshots.
-    let mut journal = load_or_init_journal(id, &plan);
-    let mut snaps = load_or_init_snapshots(id);
+    // Fresh journal + snapshots for THIS apply generation. Reusing a
+    // previous apply's journal/snapshots would mix steps and restore
+    // points across applies (stale snapshot reuse); rollback verifies
+    // the generation pair matches.
+    let generation = new_generation();
+    let mut journal = json!({
+        "kind": "omg.plan.journal",
+        "plan_id": id,
+        "plan_name": plan.name,
+        "generation": generation,
+        "started_at": profile::utc_now(),
+        "status": "running",
+        "steps": [],
+    });
+    let mut snaps = json!({
+        "kind": "omg.plan.snapshots",
+        "plan_id": id,
+        "generation": generation,
+        "created_at": profile::utc_now(),
+        "devices": {},
+        "touched": {},
+    });
     let needs = khub916_needs(&plan.steps);
     let tmp_dir = plans_dir().join(format!("{id}.tmp"));
+
+    // Capture EVERY rollback snapshot and persist journal+snapshots
+    // atomically BEFORE the first step executes. A capture failure
+    // aborts here with zero steps run — never after earlier writes
+    // already landed.
+    let mut step_snap_keys: Vec<Option<String>> = vec![None; plan.steps.len()];
+    for step in &plan.steps {
+        let check = &checks[step.index];
+        let sections = step_sections(step);
+        if check.writes && !sections.is_empty() {
+            let Some(d) = resolve_step_device(
+                step,
+                plan.device.as_deref(),
+                cli.device.as_deref(),
+                &devices,
+            ) else {
+                bail!(
+                    "snapshot capture failed for step {} '{}': cannot resolve a unique {} device — aborting before any step",
+                    step.index + 1,
+                    step.op,
+                    check.device_family
+                );
+            };
+            let device_sel = step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
+            let he_reads = he_read_argvs(step, device_sel.as_deref());
+            let key = ensure_snapshot(&exec_cli, &mut snaps, &d, &needs, &he_reads)
+                .map_err(|e| {
+                    anyhow!(
+                        "snapshot capture failed for step {} '{}': {e:#} — aborting before any step",
+                        step.index + 1,
+                        step.op
+                    )
+                })?;
+            step_snap_keys[step.index] = Some(key);
+        }
+    }
+    save_json(&journal_file(id)?, &journal)?;
+    save_json(&snapshots_file(id)?, &snaps)?;
 
     let mut status = "applied";
     'steps: for step in &plan.steps {
@@ -1624,24 +1838,9 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
             break;
         }
 
-        // Snapshot before the first write touching each section.
+        // Snapshot was captured + persisted before the first step.
         let sections = step_sections(step);
-        let mut snap_key: Option<String> = None;
-        if check.writes && !sections.is_empty() {
-            if let Some(d) = resolve_step_device(
-                step,
-                plan.device.as_deref(),
-                cli.device.as_deref(),
-                &devices,
-            ) {
-                let device_sel =
-                    step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
-                let he_reads = he_read_argvs(step, device_sel.as_deref());
-                snap_key = Some(ensure_snapshot(
-                    &exec_cli, &mut snaps, &d, &needs, &he_reads,
-                )?);
-            }
-        }
+        let snap_key = step_snap_keys[step.index].clone();
 
         // Execute through the real CLI path with --yes injected.
         let device_sel = step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
@@ -1667,7 +1866,7 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         };
         let result = exec_cli(&argv);
         let st = step_status(&result);
-        if st != "failed" {
+        if st == "success" || st == "unverified" {
             if let Some(k) = &snap_key {
                 mark_touched(&mut snaps, k, step.index, &sections);
             }
@@ -1699,7 +1898,9 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         save_json(&journal_file(id)?, &journal)?;
         save_json(&snapshots_file(id)?, &snaps)?;
 
-        if st == "failed" {
+        // Unverified is a failure to confirm, not a success: stop
+        // here so later steps never build on unconfirmed state.
+        if st != "success" {
             status = "partial";
             break 'steps;
         }
@@ -1716,25 +1917,31 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
     stored["applied_at"] = json!(profile::utc_now());
     save_json(&plan_file(id)?, &stored)?;
 
-    let landed = journal["steps"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|e| matches!(e["status"].as_str(), Some("success") | Some("unverified")))
-                .count()
-        })
-        .unwrap_or(0);
+    let count_status = |want: &str| {
+        journal["steps"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|e| e["status"].as_str() == Some(want))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let landed = count_status("success");
+    let unverified = count_status("unverified");
     let out = json!({
         "id": id,
         "status": status,
         "steps": journal["steps"],
         "landed": landed,
+        "unverified": unverified,
+        "generation": generation,
         "journal": journal_file(id)?,
         "snapshots": snapshots_file(id)?,
         "note": if status == "applied" {
             "all steps landed; `omg plan rollback <id> --yes` restores snapshots where supported"
         } else {
-            "stopped on first failure; completed steps are journaled — `omg plan rollback <id> --yes` restores snapshots where supported"
+            "stopped on first failed/unverified step; completed steps are journaled — `omg plan rollback <id> --yes` restores snapshots"
         },
     });
     if cli.json {
@@ -1814,6 +2021,7 @@ fn journal_push(
         status,
         &ExecResult {
             success: status == "success",
+            exit_code: None,
             verified,
             outputs: Vec::new(),
             error,
@@ -1837,6 +2045,7 @@ fn journal_push_full(
         "risk": check.risk.id(),
         "argv": check.argv,
         "status": status,
+        "exit_code": result.exit_code,
         "verified": result.verified,
         "at": profile::utc_now(),
     });
@@ -1980,7 +2189,7 @@ fn restore_plan_for_device(
                     "devices": [entry],
                 });
                 let _ = std::fs::create_dir_all(tmp_dir);
-                let f = tmp_dir.join(format!("restore-{snap_key}.json"));
+                let f = tmp_dir.join(format!("restore-{}.json", sanitize_filename(snap_key)));
                 if std::fs::write(&f, serde_json::to_string_pretty(&doc).unwrap_or_default())
                     .is_ok()
                 {
@@ -2087,17 +2296,24 @@ fn restore_plan_for_device(
             if idx == "next" {
                 // Appended macro: delete restores the region. The
                 // resolved index lives in the journal.
-                if let Some(i) = journal_resolved_macro_index(journal) {
-                    restores.push((
-                        format!("khub916: delete appended macro {i}"),
-                        step_argv(&PlanStep {
-                            index: 0,
-                            op: "kb916 macro delete".into(),
-                            path: vec!["kb916".into(), "macro".into(), "delete".into()],
-                            args: map_of(&[("index", json!(i))]),
-                            device: None,
-                        }),
-                    ));
+                let indices = journal_resolved_macro_indices(journal);
+                if !indices.is_empty() {
+                    // Delete highest-first so earlier indices do not
+                    // shift under later deletes. Multiple
+                    // `macro set next` steps append multiple entries;
+                    // every one must go.
+                    for i in indices.iter().rev() {
+                        restores.push((
+                            format!("khub916: delete appended macro {i}"),
+                            step_argv(&PlanStep {
+                                index: 0,
+                                op: "kb916 macro delete".into(),
+                                path: vec!["kb916".into(), "macro".into(), "delete".into()],
+                                args: map_of(&[("index", json!(i))]),
+                                device: None,
+                            }),
+                        ));
+                    }
                 } else {
                     skipped.push((sec.clone(), "cannot resolve appended macro index".into()));
                 }
@@ -2347,17 +2563,21 @@ fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>
     }))
 }
 
-fn journal_resolved_macro_index(journal: &Value) -> Option<u64> {
+fn journal_resolved_macro_indices(journal: &Value) -> Vec<u64> {
     journal["steps"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|e| {
-            e["op"].as_str() == Some("kb916 macro set")
-                && e["args_index"].as_str() == Some("next")
-                && e["status"].as_str() != Some("failed")
+        .as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .filter(|e| {
+                    e["op"].as_str() == Some("kb916 macro set")
+                        && e["args_index"].as_str() == Some("next")
+                        && e["status"].as_str() == Some("success")
+                })
+                .filter_map(|e| e["resolved_index"].as_u64())
+                .collect()
         })
-        .and_then(|e| e["resolved_index"].as_u64())
+        .unwrap_or_default()
 }
 
 fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
@@ -2410,6 +2630,13 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
     let journal = load_or_init_journal(id, &plan_stub);
     let mut journal = journal;
     let snaps = load_or_init_snapshots(id);
+    if let (Some(jg), Some(sg)) = (journal["generation"].as_str(), snaps["generation"].as_str()) {
+        if jg != sg {
+            bail!(
+                "plan '{id}' journal/snapshot generation mismatch ({jg} vs {sg}) — refusing to roll back from a stale snapshot"
+            );
+        }
+    }
     let tmp_dir = plans_dir().join(format!("{id}.tmp"));
 
     let mut results = Vec::new();
@@ -2447,6 +2674,7 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     "restore": desc,
                     "argv": argv,
                     "status": st,
+                    "exit_code": r.exit_code,
                     "verified": r.verified,
                     "error": r.error,
                 }));
@@ -2454,9 +2682,13 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         }
     }
 
-    let failed = results
-        .iter()
-        .any(|r| r["status"].as_str() == Some("failed"));
+    // Honest rollup: only a non-empty result set where every entry
+    // succeeded is "rolled-back". Skipped/unverified/failed entries
+    // — and an empty rollback that restored nothing — are partial.
+    let failed = results.is_empty()
+        || results
+            .iter()
+            .any(|r| r["status"].as_str() != Some("success"));
     journal["rollback"] = json!({
         "at": profile::utc_now(),
         "results": results,
@@ -2703,6 +2935,7 @@ mod tests {
     fn journal_status_mapping() {
         let ok = ExecResult {
             success: true,
+            exit_code: Some(0),
             verified: Some(true),
             outputs: vec![],
             error: None,
@@ -2710,6 +2943,7 @@ mod tests {
         assert_eq!(step_status(&ok), "success");
         let unv = ExecResult {
             success: true,
+            exit_code: Some(0),
             verified: Some(false),
             outputs: vec![],
             error: None,
@@ -2736,6 +2970,7 @@ mod tests {
             let r = if i == 0 {
                 ExecResult {
                     success: true,
+                    exit_code: Some(0),
                     verified: Some(true),
                     outputs: vec![],
                     error: None,
@@ -2924,5 +3159,170 @@ mod tests {
         assert!(c1.writes);
         assert_eq!(c1.capability.as_deref(), Some("config"));
         assert_eq!(c1.device.as_deref(), Some("/dev/mouse0"));
+    }
+
+    #[test]
+    fn nonzero_exit_codes_are_failures() {
+        for code in [1u8, 2, 3] {
+            assert_eq!(exit_code_value(ExitCode::from(code)), code);
+            // What exec_cli now builds for Ok(ExitCode::from(code)).
+            let r = ExecResult {
+                success: code == 0,
+                exit_code: Some(code),
+                verified: Some(true),
+                outputs: vec![],
+                error: Some(format!("command exited with code {code}")),
+            };
+            assert_eq!(step_status(&r), "failed", "exit {code}");
+        }
+        assert_eq!(exit_code_value(ExitCode::SUCCESS), 0);
+    }
+
+    #[test]
+    fn rollback_gap_refuses_uncovered_writes() {
+        for (op, args) in [
+            ("kb916 macro delete", json!({"index": 1})),
+            ("kb916 adv set tgl", json!({"key": 1, "toggle": 2})),
+            ("profile import", json!({"file": "x.json"})),
+            ("profile watch", json!({"apply": true})),
+        ] {
+            let c = analyze_step(&step(op, args));
+            assert_eq!(c.status, "error", "{op}: {:?}", c.errors);
+            assert!(
+                c.errors.iter().any(|e| e.contains("no rollback coverage")),
+                "{op}: {:?}",
+                c.errors
+            );
+        }
+        // Covered writes stay plannable.
+        let bind = analyze_step(&step("kb916 macro bind", json!({"index": 1, "key": 5})));
+        assert_ne!(bind.status, "error", "{:?}", bind.errors);
+    }
+
+    #[test]
+    fn macro_set_needs_cover_bind_key_and_next_count() {
+        let steps = [
+            step(
+                "kb916 macro set",
+                json!({"index": "next", "key": 5, "steps": "[]"}),
+            ),
+            step("kb916 macro set", json!({"index": "next", "steps": "[]"})),
+        ];
+        let needs = khub916_needs(&steps);
+        assert!(needs.macro_list, "next needs pre-plan count");
+        assert!(
+            needs.keymaps.contains_key("0|0"),
+            "bind key keymap snapshot"
+        );
+    }
+
+    #[test]
+    fn multiple_macro_next_roll_back_all_appends_descending() {
+        let journal = json!({"steps": [
+            {"op": "kb916 macro set", "args_index": "next", "status": "success", "resolved_index": 3},
+            {"op": "kb916 macro set", "args_index": "next", "status": "success", "resolved_index": 4},
+            {"op": "kb916 macro set", "args_index": "next", "status": "failed", "resolved_index": 5}
+        ]});
+        assert_eq!(journal_resolved_macro_indices(&journal), vec![3, 4]);
+        let snap = json!({"kind": "khub916_wired", "path": "/dev/hidraw3", "reads": {}});
+        let touched: Map<String, Value> = serde_json::from_value(json!({
+            "khub916_wired|/dev/hidraw3": {"macro|next": 1}
+        }))
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("omg-plan-next-{}", std::process::id()));
+        let (restores, skipped) = restore_plan_for_device(
+            "khub916_wired|/dev/hidraw3",
+            &snap,
+            &touched,
+            &journal,
+            &tmp,
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let joined: Vec<String> = restores.iter().map(|r| r.1.join(" ")).collect();
+        assert_eq!(joined.len(), 2, "{joined:?}");
+        assert!(joined[0].contains("macro delete 4"), "{joined:?}");
+        assert!(joined[1].contains("macro delete 3"), "{joined:?}");
+    }
+
+    #[test]
+    fn rollback_filename_sanitizes_device_path() {
+        let name = sanitize_filename("he_keyboard_v2|/dev/hidraw3");
+        assert!(!name.contains('/'), "{name}");
+        assert!(!name.contains('|'), "{name}");
+        // End-to-end: HE whole-profile restore file lands inside tmp.
+        let snap = json!({
+            "kind": "he_keyboard_v2",
+            "path": "/dev/hidraw3",
+            "profile_entry": {"protocol": "he", "profiles": [{"name": "current", "state": {}}]}
+        });
+        let touched: Map<String, Value> = serde_json::from_value(json!({
+            "he_keyboard_v2|/dev/hidraw3": {"profile": 0}
+        }))
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("omg-plan-san-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (restores, skipped) = restore_plan_for_device(
+            "he_keyboard_v2|/dev/hidraw3",
+            &snap,
+            &touched,
+            &json!({"steps": []}),
+            &tmp,
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(restores.len(), 1);
+        let file = restores[0]
+            .1
+            .iter()
+            .find(|a| a.ends_with(".json"))
+            .expect("restore file argv");
+        let path = Path::new(file);
+        assert_eq!(path.parent(), Some(tmp.as_path()), "{file}");
+        assert!(path.exists(), "{file}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_persisted_before_first_step_executes() {
+        // Mirror cmd_apply's order: capture + atomic persist, THEN
+        // exec. The fake executor asserts the snapshot file already
+        // exists (with this generation) at step time — the kill-point
+        // guarantee.
+        let dir = std::env::temp_dir().join(format!("omg-plan-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snaps_path = dir.join("p.snapshots.json");
+        let journal_path = dir.join("p.journal.json");
+        let generation = new_generation();
+        save_json(
+            &journal_path,
+            &json!({"kind": "omg.plan.journal", "generation": generation, "steps": []}),
+        )
+        .unwrap();
+        save_json(
+            &snaps_path,
+            &json!({"kind": "omg.plan.snapshots", "generation": generation, "devices": {}}),
+        )
+        .unwrap();
+        let exec = |_argv: &[String]| -> ExecResult {
+            let text = std::fs::read_to_string(&snaps_path)
+                .expect("snapshot must exist before first step");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["generation"], json!(generation));
+            ExecResult {
+                success: true,
+                exit_code: Some(0),
+                verified: Some(true),
+                outputs: vec![],
+                error: None,
+            }
+        };
+        let r = exec(&["omg".into(), "kb916".into(), "set".into(), "key".into()]);
+        assert_eq!(step_status(&r), "success");
+        // Atomic save leaves no temp litter.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
