@@ -27,7 +27,7 @@ jsonschema = "0.30"
 sha2 = "0.10"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 clap_complete = "4"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 
 [dev-dependencies]
 gif = "0.14"
