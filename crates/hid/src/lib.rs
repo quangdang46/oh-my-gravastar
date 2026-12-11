@@ -5,7 +5,12 @@
 //! crates under their own safety rules.
 
 pub mod devices;
+pub mod diagnose;
 mod link;
 
 pub use devices::{classify, find_devices, known_vid_pids, DeviceInfo, DeviceKind};
+pub use diagnose::{
+    assess_collection, assess_collections, diagnose_exit_code, list_all_collections,
+    DiagnoseStatus, DiagnosedCollection, HidCollection,
+};
 pub use link::{transfer, transfer_exact, HidLink, Link, NoAnswer};

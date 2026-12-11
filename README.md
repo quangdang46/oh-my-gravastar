@@ -158,6 +158,7 @@ Run `omg --help` or append `--help` to any command for its options. The main sur
 | Command | Use |
 | --- | --- |
 | `omg devices` | List detected GravaStar devices |
+| `omg diagnose` | Enumerate every HID collection with a supported/unsupported/near-miss verdict; opens nothing, omits paths/serials. `--device VID:PID` filters, `--output FILE` saves the report |
 | `omg probe` | Run a read-only diagnostic probe; `--deep` adds a SparkPlayJoy read |
 | `omg kb` | Read and configure Mercury HE keyboards |
 | `omg kb916` | Read and configure supported wired K1/K98 devices |
@@ -294,13 +295,37 @@ The web PWA uses WebHID and therefore requires a supported Chromium-based browse
 
 | Symptom | Likely cause | What to try |
 | --- | --- | --- |
-| `omg devices` finds nothing | Device permission, cable, interface, or unsupported model | Check the USB connection and [OS permission notes](docs/platforms.md); run `omg probe --json` after discovery works |
+| `omg devices` finds nothing | Device permission, cable, interface, or unsupported model | Check the USB connection and [OS permission notes](docs/platforms.md); run `omg diagnose --output diagnose.txt` and see "Reporting an unsupported variant" below; run `omg probe --json` after discovery works |
 | A write stops before sending | Missing `--yes`, invalid range, unsupported command, or unsafe table base | Read the error, inspect the current state, and do not replace an unreadable table with defaults |
 | `config apply` says approval is missing or stale | The submitted hash does not match the current dry-run plan | Re-run `omg config apply <file>`, review the new plan, and approve its exact hash |
 | A write is reported unverified | The device restarted or its protocol does not provide a usable read-back | Treat the result as unverified; do not claim the value persisted |
 | A K1/K98 wireless device is unsupported | Wireless transport lacks live hardware verification | Connect a supported wired device; wireless verification is still pending |
 | WebHID cannot connect | Browser or OS does not expose the selected HID interface | Use a supported Chromium browser and review the Web PWA's connection state |
 | A stream was interrupted forcefully | The lighting restore handler may not have run | Do not force-kill stream commands; if state looks wrong, follow the recovery notes in [AGENTS.md](AGENTS.md) |
+
+## Reporting an unsupported variant
+
+If your board is not detected, or `omg` says it is unsupported, run:
+
+```sh
+omg diagnose --output diagnose.txt
+# or, if you know the USB identity (hex VID:PID):
+omg diagnose --device 258a:010c --output diagnose.txt
+```
+
+`diagnose` is enumeration-only: it lists every HID collection the OS
+exposes with a supported / unsupported / near-miss / unknown verdict,
+opens no device handle, and sends no protocol commands — so it is safe
+to run on hardware `omg` does not understand yet, and it never tries to
+identify a board by writing to it. The report omits HID paths and
+serial numbers by design; product/manufacturer strings, VID:PID, usage
+page/usage, interface and release numbers are included because those
+are what identify a variant. Attach `diagnose.txt` (or the `--json`
+output) to your issue, along with the exact model name, how it is
+connected (wired USB or 2.4 GHz receiver), and your OS. Exit status:
+`0` a supported collection matched, `2` no matching device, `3` matched
+only unsupported/near-miss collections. The report file is written
+even when nothing matches.
 
 ## Limitations
 

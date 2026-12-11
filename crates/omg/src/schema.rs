@@ -80,7 +80,7 @@ fn device_family(path0: &str) -> &'static str {
         "kb" => "he_keyboard_v2",
         "kb916" => "khub916",
         "mouse" => "compx_mouse",
-        "profile" | "devices" | "probe" | "device" | "config" => "all_supported",
+        "profile" | "devices" | "diagnose" | "probe" | "device" | "config" => "all_supported",
         "cli-schema" => "none",
         _ => "unknown",
     }
@@ -96,6 +96,10 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
     (
         &["probe"],
         "{devices:[{device,kind_label,protocol:{…per-protocol reads…}}]}",
+    ),
+    (
+        &["diagnose"],
+        "{filter,exit_code,counts:{total,supported,unsupported,near_miss,unknown},collections:[{vid,pid,vid_pid,usage_page,usage,product,manufacturer,interface_number,release_number,kind,kind_label,status,notes}],note} — enumeration only, no path/serial; exit 0 supported matched / 2 no match / 3 only unsupported or near-miss",
     ),
     (
         &["kb", "info"],

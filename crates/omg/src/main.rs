@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use omg_hid::{find_devices, DeviceInfo, DeviceKind, NoAnswer};
+use omg_hid::{
+    assess_collections, diagnose_exit_code, find_devices, list_all_collections, DeviceInfo,
+    DeviceKind, DiagnoseStatus, DiagnosedCollection, NoAnswer,
+};
 use omg_proto_he as he;
 use omg_proto_khub916 as khub;
 use omg_proto_mouse as pm;
@@ -65,6 +68,21 @@ pub(crate) struct Cli {
 enum Commands {
     /// List detected GravaStar devices.
     Devices,
+    /// Enumeration-only diagnostics for unsupported/unknown variants:
+    /// lists *every* HID collection (not just classified GravaStar
+    /// devices) with a supported/unsupported/near-miss verdict. Opens
+    /// no device handle, sends no protocol commands, and omits HID
+    /// paths and serial numbers, so the report is safe to attach to a
+    /// public issue. `--device` here must be a hex `VID:PID` filter
+    /// (e.g. `--device 258a:010c`). Exit 0 = a supported collection
+    /// matched, 2 = no matching device, 3 = matched only
+    /// unsupported/near-miss collections.
+    Diagnose {
+        /// Also write the report to this file. The file is written
+        /// even when nothing matches.
+        #[arg(long, value_name = "FILE")]
+        output: Option<String>,
+    },
     /// Diagnostic probe of a device: per-protocol read-only summary.
     /// Without `--device` every detected GravaStar device is probed.
     /// `--deep` adds the heavier SparkPlayJoy travel-matrix read.
@@ -441,6 +459,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     }
     match &cli.command {
         Commands::Devices => cmd_devices(cli),
+        Commands::Diagnose { output } => cmd_diagnose(cli, output.as_deref()),
         Commands::Probe { deep } => cmd_probe(cli, *deep),
         Commands::Kb { command } => cmd_kb(cli, command),
         Commands::Kb916 { command } => cmd_kb916(cli, command),
@@ -665,6 +684,172 @@ fn cmd_devices(cli: &Cli) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+// ── diagnose ───────────────────────────────────────────────────────────
+
+/// Parse the `diagnose --device` filter: a hex `VID:PID` pair only.
+/// Unlike other commands, product-name/path selectors are rejected —
+/// diagnose exists for collections `classify` does not know, so the
+/// filter must name the raw identity.
+fn parse_vid_pid_filter(sel: &str) -> Result<(u16, u16)> {
+    let err = || {
+        anyhow!(
+            "--device for diagnose must be a VID:PID pair in hex, e.g. \
+             --device 258a:010c (got '{sel}'); product-name and path \
+             selectors are not accepted here"
+        )
+    };
+    let (vid, pid) = sel.split_once(':').ok_or_else(err)?;
+    let parse = |s: &str| -> Result<u16> {
+        let hex = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        if hex.is_empty() || hex.len() > 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(err());
+        }
+        u16::from_str_radix(hex, 16).map_err(|_| err())
+    };
+    Ok((parse(vid)?, parse(pid)?))
+}
+
+fn diagnose_status_label(status: DiagnoseStatus) -> &'static str {
+    match status {
+        DiagnoseStatus::Supported => "supported",
+        DiagnoseStatus::Unsupported => "unsupported",
+        DiagnoseStatus::NearMiss => "near-miss",
+        DiagnoseStatus::Unknown => "unknown",
+    }
+}
+
+fn diagnose_report(
+    assessed: &[DiagnosedCollection],
+    filter: Option<(u16, u16)>,
+    exit_code: u8,
+) -> serde_json::Value {
+    let count = |s: DiagnoseStatus| assessed.iter().filter(|d| d.status == s).count();
+    json!({
+        "filter": filter.map(|(vid, pid)| format!("{vid:04X}:{pid:04X}")),
+        "exit_code": exit_code,
+        "counts": {
+            "total": assessed.len(),
+            "supported": count(DiagnoseStatus::Supported),
+            "unsupported": count(DiagnoseStatus::Unsupported),
+            "near_miss": count(DiagnoseStatus::NearMiss),
+            "unknown": count(DiagnoseStatus::Unknown),
+        },
+        "collections": assessed,
+        "note": "enumeration only: no device handle was opened and no \
+                 protocol commands were sent; HID paths and serial \
+                 numbers are omitted, so this report is safe to attach \
+                 to a public issue",
+    })
+}
+
+fn diagnose_human(
+    assessed: &[DiagnosedCollection],
+    filter: Option<(u16, u16)>,
+    exit_code: u8,
+) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "omg diagnose — enumeration only (no device opened, no commands \
+         sent; paths/serials omitted)\n",
+    );
+    if let Some((vid, pid)) = filter {
+        out.push_str(&format!("filter: {vid:04X}:{pid:04X}\n"));
+    }
+    if assessed.is_empty() {
+        out.push_str("no HID collections enumerated\n");
+    }
+    for d in assessed {
+        out.push_str(&format!(
+            "{}  {:<11} usage_page 0x{:04X} usage 0x{:04X} iface {} release 0x{:04X}",
+            d.vid_pid,
+            diagnose_status_label(d.status),
+            d.usage_page,
+            d.usage,
+            d.interface_number,
+            d.release_number,
+        ));
+        if let Some(label) = d.kind_label {
+            out.push_str(&format!("  [{label}]"));
+        }
+        out.push('\n');
+        if let Some(p) = &d.product {
+            out.push_str(&format!("    product: {p}\n"));
+        }
+        if let Some(m) = &d.manufacturer {
+            out.push_str(&format!("    manufacturer: {m}\n"));
+        }
+        for note in &d.notes {
+            out.push_str(&format!("    note: {note}\n"));
+        }
+    }
+    let verdict = match exit_code {
+        0 => "a supported GravaStar collection matched",
+        3 => "matched only unsupported/near-miss collections",
+        _ => "no matching device",
+    };
+    out.push_str(&format!("verdict: {verdict} (exit {exit_code})\n"));
+    out
+}
+
+/// `omg diagnose`: enumerate every HID collection and annotate it.
+/// Never opens a handle (see `omg_hid::diagnose`); the `--output`
+/// report is written even when nothing matches.
+fn cmd_diagnose(cli: &Cli, output: Option<&str>) -> Result<ExitCode> {
+    let filter = cli
+        .device
+        .as_deref()
+        .map(parse_vid_pid_filter)
+        .transpose()?;
+    let collections = match list_all_collections() {
+        Ok(c) => c,
+        Err(e) => {
+            // Still leave a report file behind: an enumeration failure
+            // is itself diagnostic evidence for an issue report.
+            if let Some(path) = output {
+                let report = json!({
+                    "filter": filter.map(|(vid, pid)| format!("{vid:04X}:{pid:04X}")),
+                    "error": format!("{e:#}"),
+                    "collections": [],
+                });
+                let text = if cli.json {
+                    serde_json::to_string_pretty(&report)?
+                } else {
+                    format!("omg diagnose — enumeration failed: {e:#}\n")
+                };
+                std::fs::write(path, text)
+                    .map_err(|w| anyhow!("writing diagnose report to {path}: {w}"))?;
+            }
+            return Err(e);
+        }
+    };
+    let assessed = assess_collections(&collections);
+    let exit_code = diagnose_exit_code(&assessed, filter);
+    let report = diagnose_report(&assessed, filter, exit_code);
+    let human = diagnose_human(&assessed, filter, exit_code);
+
+    if let Some(path) = output {
+        let text = if cli.json {
+            serde_json::to_string_pretty(&report)?
+        } else {
+            human.clone()
+        };
+        std::fs::write(path, text)
+            .map_err(|e| anyhow!("writing diagnose report to {path}: {e}"))?;
+    }
+    if cli.json {
+        print_json(&report)?;
+    } else {
+        print!("{human}");
+        if let Some(path) = output {
+            println!("report written to {path}");
+        }
+    }
+    Ok(ExitCode::from(exit_code))
 }
 
 // ── probe ──────────────────────────────────────────────────────────────
@@ -6076,6 +6261,30 @@ mod tests {
         assert!(parse_keycode("0xF200").is_err());
         assert!(parse_keycode("0xF203").is_err());
         assert!(parse_keycode("xyz").is_err());
+    }
+
+    #[test]
+    fn parse_diagnose_vid_pid_filter() {
+        assert_eq!(parse_vid_pid_filter("258a:010c").unwrap(), (0x258a, 0x010c));
+        assert_eq!(
+            parse_vid_pid_filter("0x3554:0xFA09").unwrap(),
+            (0x3554, 0xfa09)
+        );
+        // Selectors other commands accept are rejected here, clearly.
+        for bad in [
+            "Gaming Keyboard",
+            "/dev/hidraw3",
+            "258a",
+            "258a:",
+            ":010c",
+            "258a:010c:1",
+            "258a:10000",
+            "zzzz:010c",
+            "",
+        ] {
+            let e = parse_vid_pid_filter(bad).unwrap_err();
+            assert!(format!("{e}").contains("VID:PID"), "{bad}: {e}");
+        }
     }
 
     #[test]

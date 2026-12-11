@@ -10,3 +10,6 @@ description = "HID link abstraction and GravaStar device identification for oh-m
 anyhow.workspace = true
 serde.workspace = true
 hidapi.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
