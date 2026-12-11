@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{kb916_session, print_json, Cli, Kb916Light};
+use crate::{kb916_session, print_json, Cli, Kb916Light, Kb916LightEffect};
 
 // ── JSON schema (docs/lighting-schema.md) ──────────────────────────────
 
@@ -1125,6 +1125,171 @@ pub(crate) fn run_stream(
     Ok(ExitCode::SUCCESS)
 }
 
+// ── Effect compositions (docs/effect-compositions.md) ────────────────
+//
+// Offline validate/render/list never touch a device. `play` reuses
+// the existing FrameStream snapshot/restore pump (kb916_music) — no
+// new cmd-8 writer — and is synthetic-tested only.
+
+fn read_composition(file: &str) -> Result<omg_music::Composition> {
+    let text = if file == "-" {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| anyhow!("cannot read composition from stdin: {e}"))?
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| anyhow!("cannot read composition '{file}': {e}"))?
+    };
+    omg_music::Composition::from_json(&text)
+}
+
+fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
+    match command {
+        Kb916LightEffect::Validate { file } => {
+            let comp = read_composition(file)?;
+            if cli.json {
+                print_json(&json!({
+                    "valid": true,
+                    "name": comp.name,
+                    "leds": comp.leds,
+                    "duration": comp.duration,
+                    "loops": comp.loops,
+                    "layers": comp.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
+                    "color_balance": comp.color_balance,
+                }))?;
+            } else {
+                println!(
+                    "valid: '{}' — {} leds, {:.2}s{}, {} layer(s)",
+                    comp.name,
+                    comp.leds,
+                    comp.duration,
+                    if comp.loops { " loop" } else { "" },
+                    comp.layers.len()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Kb916LightEffect::Render { file, at } => {
+            let comp = read_composition(file)?;
+            // Offline render uses fallback grid geometry; `play` uses
+            // real keymap geometry when the device provides it.
+            let geometry = omg_music::grid_geometry(comp.leds);
+            let frame = comp.sample_output(*at, &geometry)?;
+            let colors: Vec<String> = frame.iter().map(|&c| omg_music::rgb_to_hex(c)).collect();
+            if cli.json {
+                print_json(&json!({
+                    "name": comp.name,
+                    "leds": comp.leds,
+                    "at": at,
+                    "local_time": comp.local_time(*at)?,
+                    "duration": comp.duration,
+                    "loops": comp.loops,
+                    "color_balance": comp.color_balance,
+                    "colors": colors,
+                }))?;
+            } else {
+                println!("'{}' at {at}s ({} leds):", comp.name, comp.leds);
+                for (i, c) in colors.iter().enumerate() {
+                    print!("{c}{}", if (i + 1) % 7 == 0 { "\n" } else { " " });
+                }
+                println!();
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Kb916LightEffect::List => {
+            let effects = omg_music::builtin_effects();
+            if cli.json {
+                print_json(&json!({ "effects": effects }))?;
+            } else {
+                for e in &effects {
+                    let params: Vec<&str> = e.params.iter().map(|p| p.id.as_str()).collect();
+                    println!("{} — {} [{}]", e.id, e.description, params.join(", "));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Kb916LightEffect::Play {
+            file,
+            fps,
+            duration,
+            yes,
+        } => {
+            if !yes.yes {
+                bail!("refusing to write without --yes (docs/plan.md §2: writes are opt-in)");
+            }
+            validate_cmd8_fps(*fps)?;
+            if duration.is_some_and(|d| !d.is_finite() || d <= 0.0) {
+                bail!("--duration must be positive seconds");
+            }
+            let comp = read_composition(file)?;
+            if comp.leds != khub_light::GIF_FRAME_BYTES / 3 {
+                bail!(
+                    "composition '{}' declares {} leds; kb916 play needs {}",
+                    comp.name,
+                    comp.leds,
+                    khub_light::GIF_FRAME_BYTES / 3
+                );
+            }
+            let run_duration = duration.or(if comp.loops {
+                None
+            } else {
+                Some(comp.duration)
+            });
+            let mut stream = match crate::kb916_music::open_stream(cli)? {
+                crate::kb916_music::StreamOpen::Ready(s) => s,
+                crate::kb916_music::StreamOpen::Exit(code) => return Ok(code),
+            };
+            let geometry = crate::kb916_music::mixer_geometry(stream.keymap().as_deref());
+            // Prove the frame path before the pump starts; inside the
+            // pump a sample error must never panic (restore must run),
+            // so the closure falls back to a black frame — unreachable
+            // after this check with exact geometry and finite t.
+            comp.sample_output(0.0, &geometry)?;
+            if !cli.json {
+                println!(
+                    "playing '{}' at {fps} fps (Ctrl-C to stop and restore)…",
+                    comp.name
+                );
+            }
+            let name = comp.name.clone();
+            let outcome = stream.pump(*fps, run_duration, None, |t, _dt| {
+                let frame = comp
+                    .sample_output(t as f64, &geometry)
+                    .unwrap_or_else(|_| vec![omg_music::Rgb::BLACK; comp.leds]);
+                // Interleaved RGB is the live-verified cmd-8 order.
+                let packed = omg_music::pack_frame(&frame, comp.leds, false);
+                packed
+                    .try_into()
+                    .unwrap_or([0u8; khub_light::GIF_FRAME_BYTES])
+            });
+            if cli.json {
+                print_json(&json!({
+                    "device": stream.device,
+                    "event": "effect_play_done",
+                    "name": name,
+                    "frames_sent": outcome.sent,
+                    "elapsed_s": outcome.elapsed_s,
+                    "stopped_by": outcome.stopped_by,
+                    "stream_error": outcome.stream_error,
+                    "restore": outcome.restore_steps,
+                    "restored": outcome.restored,
+                }))?;
+            } else {
+                println!(
+                    "played {name}: {} frames in {:.1}s ({})",
+                    outcome.sent, outcome.elapsed_s, outcome.stopped_by
+                );
+            }
+            if let Some(e) = outcome.stream_error {
+                bail!("effect play stream failed: {e}");
+            }
+            if !outcome.restored {
+                bail!("lighting restore failed — check `omg kb916 light get` and re-apply");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 /// Dispatch from `cmd_kb916`.
 pub fn cmd(cli: &Cli, command: &Kb916Light) -> Result<ExitCode> {
     match command {
@@ -1247,6 +1412,7 @@ pub fn cmd(cli: &Cli, command: &Kb916Light) -> Result<ExitCode> {
             },
             yes,
         ),
+        Kb916Light::Effect { command } => cmd_effect(cli, command),
         Kb916Light::PixelArt {
             text,
             motion,

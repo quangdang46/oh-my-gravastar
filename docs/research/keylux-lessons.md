@@ -82,6 +82,23 @@ for K1 hardware until live-verified here.
    no hardware claim. A sourced shared-identity registry is included;
    no unsupported-variant entries were invented without a source.
 
+5. **Effect registry + layered compositions + channel gain**
+   (batch 3, `feat/keylux-effect-compositions`). `omg-music::effects`
+   implements self-declared `ParamSpec`s (float/int/bool/colour/
+   text/choice with bounds; unknown ids and out-of-range/NaN values
+   reject), five built-in generators (`sweep/wave/gradient/ripple/
+   rainbow`) exposed as a registry, keyframe animation with easing,
+   and layered composition JSON (blend normal/add/screen/multiply/
+   max, opacity, per-layer key mask) parsed **fail-closed** — bad
+   hex errors instead of keylux's black default. `ChannelGain`
+   (`color_balance`, 0..=200% per channel) applies only at the
+   pack/output boundary. CLI: `omg kb916 light effect
+   validate|render|list` offline (no device, no `--yes`) and `play`
+   via the existing `FrameStream` snapshot/restore pump (fps ≤ 30,
+   126 leds, `--yes`). Synthetic-tested only; `play` is
+   hardware-unverified. Format: `docs/effect-compositions.md`,
+   example: `examples/effect-composition.json`.
+
 ## Staged follow-ups (not in this batch)
 
 Ordered roughly by safety value; each needs its own issue/PR and,
@@ -111,15 +128,10 @@ where marked, hardware verification.
   waits 150 ms before read-back. Read-back proves stored bytes, not
   rendered state (Safety §8); the correct K1 delay needs live
   observation.
-- **Effect architecture:** unified effect + `ParamSpec` registry
-  (effects self-declare typed parameters; CLI/web/agent generate
-  controls from the declaration), layered composition + keyframe
-  animation as fail-closed JSON (blend modes, opacity, per-layer key
-  mask, easing), and per-device channel-gain colour calibration at
-  the output stage (name it `color-balance`, not "calibration" —
-  that word already means HE sensor calibration here). Gravastar's
-  music/GIF engines are already strong; the gap is extensibility and
-  user-authored animation, not effects per se.
+- **Effect follow-ups:** per-device persisted `color_balance`
+  (settings store), channel gain on music/gif/stream output, web
+  timeline editor generating controls from the ParamSpec registry,
+  GIF/image import → composition export.
 - **Rhai scriptable effects** with hot reload, sandbox budgets, and
   runtime errors surfaced while keeping the last good frame — only
   on top of the registry above, with stricter output validation than

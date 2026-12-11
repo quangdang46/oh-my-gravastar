@@ -222,6 +222,8 @@ omg kb916 macro list --json
 omg kb916 doctor fn --json
 omg kb916 light gif anim.gif --yes
 omg kb916 light music --yes
+omg kb916 light effect validate examples/effect-composition.json --json  # offline
+omg kb916 light effect play examples/effect-composition.json --yes
 ```
 
 Compx mouse examples:

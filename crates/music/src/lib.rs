@@ -17,11 +17,17 @@
 
 pub mod capture;
 pub mod dsp;
+pub mod effects;
 pub mod mixer;
 pub mod pixelart;
 pub mod render;
 
 pub use dsp::{Analyzer, Bands, BeatEvent, BeatKind, SPECTRUM_BINS};
+pub use effects::{
+    builtin_effect, builtin_effects, pack_frame_with_gain, parse_hex_color, resolve_params,
+    rgb_to_hex, sample_generator, Animation, Blend, ChannelGain, Composition, Ease, EffectMeta,
+    Keyframe, Layer, LayerContent, ParamKind, ParamSpec, ParamValue,
+};
 pub use mixer::{
     grid_geometry, pack_frame, parse_layers, preset, KeyPoint, LayerKind, LayerMixer, ModeKind,
     ModeRenderer, Palette, Preset, Rgb, PRESETS,

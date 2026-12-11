@@ -1901,6 +1901,8 @@ dependencies = [
  "objc2-foundation",
  "rustfft",
  "screencapturekit",
+ "serde",
+ "serde_json",
  "wasapi",
 ]
 

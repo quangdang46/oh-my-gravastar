@@ -158,6 +158,22 @@ const OUTPUT_NOTES: &[(&[&str], &str)] = &[
         "{connected:bool,count,devices:[{path,vid_pid,kind,kind_label,product,manufacturer}]}",
     ),
     (
+        &["kb916", "light", "effect", "validate"],
+        "{valid,name,leds,duration,loops,layers:[name],color_balance:{r,g,b}} — offline, no device",
+    ),
+    (
+        &["kb916", "light", "effect", "render"],
+        "{name,leds,at,local_time,duration,loops,color_balance,colors:[#rrggbb]} — offline grid geometry, gain applied",
+    ),
+    (
+        &["kb916", "light", "effect", "list"],
+        "{effects:[{id,name,description,params:[{id,name,description,kind,…bounds/default}]}]} — offline registry",
+    ),
+    (
+        &["kb916", "light", "effect", "play"],
+        "{device,event:effect_play_done,name,frames_sent,elapsed_s,stopped_by,stream_error,restore,restored} — cmd-8 via snapshot/restore pump, requires --yes",
+    ),
+    (
         &["cli-schema"],
         "{commands:[{command,writes,device}]} index, or a per-command schema doc",
     ),
@@ -224,7 +240,9 @@ const ARG_NOTES: &[ArgNote] = &[
     ArgNote { path: &["kb916", "set", "light-color"], arg: "index", note: "colour slot index 0..=125" },
     ArgNote { path: &["kb916", "set", "light-color"], arg: "color", note: "#rrggbb or r,g,b" },
     ArgNote { path: &["kb916", "screen", "plan"], arg: "frames", note: "frame count 1..=255 (vendor UI caps at 150)" },
-    ArgNote { path: &["kb916", "adv", "get"], arg: "index", note: "0-based keymap slot index" },
+    ArgNote { path: &["kb916", "adv", "get"], arg: "index", note: "0-based keymap slot index" },    ArgNote { path: &["kb916", "light", "effect", "render"], arg: "at", note: "seconds >= 0, finite; wraps when composition loops" },
+    ArgNote { path: &["kb916", "light", "effect", "play"], arg: "fps", note: "1..=30; 30 is the verified cmd-8 ceiling, higher refused" },
+
 ];
 
 fn arg_note(path: &[String], arg_id: &str) -> Option<&'static str> {
