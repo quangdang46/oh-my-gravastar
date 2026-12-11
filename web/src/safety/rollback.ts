@@ -13,6 +13,9 @@
  */
 
 import { hexToBytes } from './validation.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES } from '../proto/khub916.ts';
+import { MACRO_REGION_BYTES, parseMacroRegion } from '../proto/macro916.ts';
 import {
   runTransaction,
   type PlannedOp,
@@ -65,7 +68,32 @@ export interface RestoreResult {
   snapshotId: string;
   label: string;
   sections: SectionResult[];
+  /** Explicit skip report (system keymap args 4–7, invalid stored data). */
+  skipped: string[];
   tx: TransactionResult;
+}
+
+/**
+ * Skip report for a snapshot restore: system keymap args 4–7 present in
+ * an old snapshot are never written (garbled reads) and are reported
+ * here, as are stored keymap sets that are not complete tables.
+ */
+export function restoreSkipped(
+  snapshot: DeviceSnapshot,
+  sections?: readonly SnapshotSectionName[],
+): string[] {
+  const wanted = new Set<SnapshotSectionName>(sections ?? SECTION_ORDER);
+  const out: string[] = [...(snapshot.skipped ?? [])];
+  if (wanted.has('keymap') && snapshot.sections.keymap) {
+    for (const argStr of Object.keys(snapshot.sections.keymap)) {
+      const arg = Number(argStr);
+      if (Number.isInteger(arg) && arg >= 4 && arg <= 7) {
+        const reason = systemKeymapSkipReason(arg);
+        if (!out.includes(reason)) out.push(reason);
+      }
+    }
+  }
+  return out;
 }
 
 const SECTION_ORDER: readonly SnapshotSectionName[] = ['keymap', 'lighting', 'macro', 'profile'];
@@ -89,6 +117,22 @@ function hexOp(
   return bytes;
 }
 
+function hexExact(hex: string | undefined, bytes: number, what: string): Uint8Array {
+  const out = hexOp(hex, bytes, what);
+  if (out.length !== bytes) {
+    throw new Error(
+      `restore: stored ${what} is ${out.length} bytes, expected exactly ${bytes} — nothing was sent`,
+    );
+  }
+  return out;
+}
+
+function hexMacro(hex: string | undefined): Uint8Array {
+  const out = hexExact(hex, MACRO_REGION_BYTES, 'macro region');
+  parseMacroRegion(out); // malformed stored region aborts before the write
+  return out;
+}
+
 /**
  * Build the planned write ops for a snapshot (or a subset of its
  * sections) WITHOUT executing them — feed to `dryRun()` for a preview or
@@ -104,21 +148,52 @@ export function planRestore(
   const s: SnapshotSections = snapshot.sections;
 
   if (wanted.has('keymap') && s.keymap) {
+    // Only trusted args 0–3 are ever written; args 4–7 in an old
+    // snapshot are skipped (reported via restoreSkipped), and every
+    // stored set must be a complete table of one agreed length — a
+    // short stored set would zero-pad the tail on the wire.
+    const jobs: { arg: number; values: number[] }[] = [];
+    let expectedLen: number | undefined;
+    let keymapError: string | null = null;
     for (const argStr of Object.keys(s.keymap).sort((a, b) => Number(a) - Number(b))) {
       const arg = Number(argStr);
       const values = s.keymap[argStr];
-      if (!Number.isInteger(arg) || arg < 0 || arg > 7 || !Array.isArray(values)) continue;
+      if (!Number.isInteger(arg) || arg < 0 || arg > 7 || !Array.isArray(values)) {
+        keymapError = `stored keymap set '${argStr}' is unreadable — nothing was sent`;
+        break;
+      }
+      if (arg >= 4) continue; // system arg — skipped, never written
+      try {
+        const table = guardKeymapBase(values, { arg, expectedLen });
+        expectedLen = table.length;
+        jobs.push({ arg, values: table });
+      } catch (e) {
+        keymapError = e instanceof Error ? e.message : String(e);
+        break;
+      }
+    }
+    if (keymapError !== null) {
       ops.push({
         type: 'keymap_write',
         section: 'keymap',
-        label: `keymap set ${arg} (${values.length} keys)`,
-        payload: { arg, count: values.length },
+        label: 'keymap (stored snapshot is not a trustworthy base)',
         apply: async () => {
-          const w = needWriter(writer.writeKeymap, 'keymap');
-          // arg packs layer | system<<2 — same split as parseProfileImport.
-          return w.call(writer, arg & 3, (arg >> 2) & 1, values);
+          throw new Error(keymapError as string);
         },
       });
+    } else {
+      for (const { arg, values } of jobs) {
+        ops.push({
+          type: 'keymap_write',
+          section: 'keymap',
+          label: `keymap set ${arg} (${values.length} keys)`,
+          payload: { arg, count: values.length },
+          apply: async () => {
+            const w = needWriter(writer.writeKeymap, 'keymap');
+            return w.call(writer, arg & 3, 0, values);
+          },
+        });
+      }
     }
   }
 
@@ -131,7 +206,7 @@ export function planRestore(
         label: 'lighting effect data',
         apply: async () => {
           const w = needWriter(writer.writeLightData, 'light-data');
-          return w.call(writer, hexOp(light.lightData, 506, 'light data'));
+          return w.call(writer, hexExact(light.lightData, LIGHT_DATA_BYTES, 'light data'));
         },
       });
     }
@@ -142,6 +217,11 @@ export function planRestore(
         label: `per-key colours (${light.colors.length} slots)`,
         payload: { count: light.colors.length },
         apply: async () => {
+          if (light.colors!.length !== 126) {
+            throw new Error(
+              `restore: stored per-key colours have ${light.colors!.length} slots, expected exactly 126 — nothing was sent`,
+            );
+          }
           const w = needWriter(writer.writeCustomLightColors, 'custom-light-colours');
           return w.call(writer, light.colors as SnapshotRgb[]);
         },
@@ -156,7 +236,7 @@ export function planRestore(
       label: 'macro region',
       apply: async () => {
         const w = needWriter(writer.writeMacroRegion, 'macro-region');
-        return w.call(writer, hexOp(s.macro, 512, 'macro region'));
+        return w.call(writer, hexMacro(s.macro));
       },
     });
   }
@@ -168,7 +248,7 @@ export function planRestore(
       label: 'profile blob',
       apply: async () => {
         const w = needWriter(writer.writeProfile, 'profile');
-        return w.call(writer, hexOp(s.profile, 512, 'profile blob'));
+        return w.call(writer, hexExact(s.profile, PROFILE_BYTES, 'profile blob'));
       },
     });
   }
@@ -235,7 +315,7 @@ export async function restoreSnapshot(
     return aggregateSection(name, tx.journal, !tx.completed);
   });
 
-  return { snapshotId: snap.id, label: snap.label, sections, tx };
+  return { snapshotId: snap.id, label: snap.label, sections, skipped: restoreSkipped(snap, wanted), tx };
 }
 
 /**
@@ -273,6 +353,8 @@ export interface RollbackOutcome {
   rolledBack: number;
   /** Sections whose rollback write failed. */
   failed: number;
+  /** Explicit skip report (system keymap args 4–7). */
+  skipped: string[];
 }
 
 /**
@@ -325,5 +407,6 @@ export async function rollbackSections(
       (r) => r.result === 'success' || r.result === 'unverified',
     ).length,
     failed: results.filter((r) => r.result === 'failed').length,
+    skipped: restoreSkipped(snapshot, wanted),
   };
 }

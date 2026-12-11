@@ -33,9 +33,11 @@ import {
   withLightMode,
   type Rgb,
 } from '../proto/light.ts';
-import { planMt, planSocd, planTgl, type AdvPlan } from '../proto/advkey916.ts';
-import { profileWithSleepSeconds } from '../proto/khub916.ts';
-import { planRestore, type RestoreWriter } from '../safety/rollback.ts';
+import { normalizeBlob, planMt, planSocd, planTgl, type AdvPlan } from '../proto/advkey916.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES, profileWithSleepSeconds } from '../proto/khub916.ts';
+import { MACRO_REGION_BYTES } from '../proto/macro916.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
+import { planRestore, restoreSkipped, type RestoreWriter } from '../safety/rollback.ts';
 import type { SnapshotStore } from '../safety/snapshots.ts';
 import {
   dryRun as txDryRun,
@@ -105,6 +107,8 @@ export interface ExecuteResult {
   /** True when every applied op verified its read-back. */
   verified: boolean;
   errors: string[];
+  /** Explicit skip report (e.g. system keymap args 4–7 in a restore). */
+  skipped?: string[];
 }
 
 // ── Lowering helpers ───────────────────────────────────────────────────
@@ -125,10 +129,22 @@ function keymapArg(layer: number, system: number): number {
   return (layer & 3) | ((system & 1) << 2);
 }
 
+async function rawKeymapValues(session: AgentSession, arg: number): Promise<number[]> {
+  if (session.keyValues) {
+    return (await session.keyValues(arg)).map((v) => v >>> 0);
+  }
+  if (session.keymap) {
+    const decoded = await session.keymap(arg);
+    return decoded.map((e) => e.value >>> 0);
+  }
+  throw new Error('no keymap read path on this session');
+}
+
 /**
- * Read the current u32 table for a layer/system. Prefers `keyValues`
- * (cmd 131); falls back to `keymap` decoded entries when only that read
- * exists. Returns a mutable copy.
+ * Read the current u32 table for a trusted layer (system 0 only) as a
+ * whole-table write base (§Safety 6): complete 126..128 slots, exact
+ * length cross-checked against a sibling trusted arg. Short/garbled
+ * reads throw before any write is built — never zero-grown.
  */
 async function readKeymapValues(
   session: AgentSession,
@@ -136,25 +152,26 @@ async function readKeymapValues(
   system: number,
 ): Promise<number[]> {
   const arg = keymapArg(layer, system);
-  if (session.keyValues) {
-    return (await session.keyValues(arg)).map((v) => v >>> 0);
-  }
-  if (session.keymap) {
-    const decoded = await session.keymap(arg);
-    const values = decoded.map((e) => e.value >>> 0);
-    return values;
-  }
-  throw new Error('no keymap read path on this session');
+  if ((system & 1) !== 0) throw new Error(systemKeymapSkipReason(arg));
+  const values = guardKeymapBase(await rawKeymapValues(session, arg), { arg });
+  const sibling = arg ^ 1;
+  const reference = (await rawKeymapValues(session, sibling)).length;
+  return guardKeymapBase(values, { arg, expectedLen: reference });
 }
 
-/** Patch `values` with sparse entries (zero-padded growth). */
+/** Patch `values` with sparse entries — indices must already exist in
+ *  the guarded base; the table is never zero-grown to fit an index. */
 function patchValues(
   values: readonly number[],
   entries: readonly { index: number; value: number }[],
 ): number[] {
-  const out = values.map((v) => v >>> 0);
+  const out = guardKeymapBase(values, {});
   for (const e of entries) {
-    while (out.length <= e.index) out.push(0);
+    if (!Number.isInteger(e.index) || e.index < 0 || e.index >= out.length) {
+      throw new Error(
+        `keymap index ${e.index} out of range: the guarded base has ${out.length} slots — nothing was sent`,
+      );
+    }
     out[e.index] = e.value >>> 0;
   }
   return out;
@@ -208,6 +225,11 @@ function lowerSetLight(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
         const readProfile = need(session.profile?.bind(session), 'profile');
         const writeProfile = need(session.writeProfile, 'profile');
         const profile = await readProfile();
+        if (profile.raw.length !== PROFILE_BYTES) {
+          throw new Error(
+            `profile read ${profile.raw.length} bytes, expected exactly ${PROFILE_BYTES} — nothing was sent`,
+          );
+        }
         const cur = decodeLightState(profile.raw);
         const mode = typeof cfg.mode === 'number' ? cfg.mode : (cur?.mode ?? 0);
         const speed = typeof cfg.speed === 'number' ? cfg.speed : (cur?.speed ?? 0);
@@ -241,6 +263,11 @@ function lowerSetLight(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
           mode = cfg.mode;
         }
         const blob = await readData();
+        if (blob.length !== LIGHT_DATA_BYTES) {
+          throw new Error(
+            `light data read ${blob.length} bytes, expected exactly ${LIGHT_DATA_BYTES} — nothing was sent`,
+          );
+        }
         const next = withGroupColor(blob, mode, parseColor(groupColorInput, 'set_light colour'));
         if (next === null) {
           throw new Error(`light mode ${mode} has no colour slot in the device blob`);
@@ -274,8 +301,12 @@ function lowerSetLight(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
         const readColors = need(session.customLightColors?.bind(session), 'custom-light-colours');
         const write = need(session.writeCustomLightColors, 'custom-light-colours');
         const current = await readColors();
+        if (current.length !== CUSTOM_LIGHT_SLOTS) {
+          throw new Error(
+            `custom colours read ${current.length} slots, expected exactly ${CUSTOM_LIGHT_SLOTS} — refusing to zero-pad a short table`,
+          );
+        }
         const table: Rgb[] = current.map((c) => ({ r: c.r & 0xff, g: c.g & 0xff, b: c.b & 0xff }));
-        while (table.length < CUSTOM_LIGHT_SLOTS) table.push({ r: 0, g: 0, b: 0 });
         for (const [i, e] of (keys.entries as unknown[]).entries()) {
           if (typeof e !== 'object' || e === null) {
             throw new Error(`set_light keys.entries[${i}] is not an object`);
@@ -319,7 +350,12 @@ function lowerSetMacro(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
       const readRegion = need(session.macroRegion?.bind(session), 'macro-region');
       const writeRegion = need(session.writeMacroRegion, 'macro-region');
       const region = await readRegion();
-      const entries = parseMacroRegion(region);
+      if (region.length !== MACRO_REGION_BYTES) {
+        throw new Error(
+          `macro region read ${region.length} bytes, expected exactly ${MACRO_REGION_BYTES} — refusing to rebuild on a short base`,
+        );
+      }
+      const entries = parseMacroRegion(region); // strict: malformed aborts pre-write
 
       let target = -1;
       if (op.name !== undefined) {
@@ -407,7 +443,7 @@ function lowerSetAdv(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
         const writeKm = need(session.writeKeyConfiguration, 'key-configuration');
         const writeBlob = need(session.writeAdvKeyConfig, 'adv-key-config');
 
-        const blob = await readBlob();
+        const blob = normalizeBlob(await readBlob()); // throws on short — pre-write
         // keyConfiguration() is the vendor 0/2 arg-0 channel the adv
         // planners rewrite; keyValues(0) is the fallback read.
         const km = session.keyConfiguration
@@ -418,21 +454,22 @@ function lowerSetAdv(pop: AgentPlanOp, session: AgentSession): PlannedOp[] {
                 throw new Error('no keymap read path for adv keys');
               })();
 
+        const kmBase = guardKeymapBase(km, { arg: 0 });
         let plan: AdvPlan;
         if (op.mode === 'mt') {
           if (tap === null || hold === null) throw new Error('set_adv mt: tap/hold missing');
           const time = Math.min(0xffff, Math.max(0, Math.round((op.hold_ms ?? 200) / 10)));
-          plan = planMt(blob, km, num(op.key, 'key'), tap, hold, time);
+          plan = planMt(blob, kmBase, num(op.key, 'key'), tap, hold, time);
         } else if (op.mode === 'socd') {
           plan = planSocd(
             blob,
-            km,
+            kmBase,
             num(op.key_a, 'key_a'),
             num(op.key_b, 'key_b'),
             op.direction ?? 0,
           );
         } else {
-          plan = planTgl(blob, km, num(op.key, 'key'), num(op.toggle, 'toggle'));
+          plan = planTgl(blob, kmBase, num(op.key, 'key'), num(op.toggle, 'toggle'));
         }
 
         // Vendor order: keymap channel first, then the history blob
@@ -475,6 +512,11 @@ function lowerSetProfileSection(pop: AgentPlanOp, session: AgentSession): Planne
         const readProfile = need(session.profile?.bind(session), 'profile');
         const writeProfile = need(session.writeProfile, 'profile');
         const profile = await readProfile();
+        if (profile.raw.length !== PROFILE_BYTES) {
+          throw new Error(
+            `profile read ${profile.raw.length} bytes, expected exactly ${PROFILE_BYTES} — nothing was sent`,
+          );
+        }
         let blob: Uint8Array;
         if (op.section === 'sleep_seconds') {
           blob = profileWithSleepSeconds(profile.raw, op.value);
@@ -549,13 +591,19 @@ export async function executePlan(
   // 3. Lower ops → PlannedOps. Lowering is pure (closures not invoked);
   //    failures become plan errors, not transaction entries.
   const planned: PlannedOp[] = [];
+  const skipped: string[] = [];
   for (const pop of plan.ops) {
+    if (pop.op.op === 'restore_snapshot' && opts.snapshots) {
+      const snap = opts.snapshots.get(pop.op.id);
+      if (snap) skipped.push(...restoreSkipped(snap, pop.op.sections));
+    }
     try {
       planned.push(...lowerOp(pop, opts.session, opts.snapshots));
     } catch (e) {
       base.errors.push(`${pop.diff}: ${msg(e)}`);
     }
   }
+  if (skipped.length) base.skipped = skipped;
   base.preview = txDryRun(planned);
 
   if (!plan.valid || !validation.ok || base.errors.length > 0) {

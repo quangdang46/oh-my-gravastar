@@ -15,6 +15,7 @@
  */
 
 import type { ProfileInfo } from './proto/khub916.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
 import { parseMacroRegion, type MacroEntry, type MacroStep } from './proto/macro916.ts';
 import { decodeLightState } from './proto/light.ts';
 import { validateDeviceConfig, type DeviceConfigIssue } from './device-config.ts';
@@ -124,14 +125,25 @@ export function buildStateDoc(input: ConfigStateInput): ConfigStateResult {
     warnings.push('profile blob did not decode a light state — lighting section omitted');
   }
 
-  // keymap — one (layer, system) table as a full `replace`.
-  if (input.keyValues && input.keyValues.length > 0) {
-    doc.keymap = {
-      layer: input.layer,
-      system: input.system,
-      mode: 'replace',
-      values: input.keyValues.map(keyValueString),
-    };
+  // keymap — one trusted (layer, system 0) table as a full `replace`.
+  if (input.system !== 0) {
+    warnings.push(
+      `${systemKeymapSkipReason((input.layer & 3) | ((input.system & 1) << 2))} — keymap section omitted`,
+    );
+  } else if (input.keyValues && input.keyValues.length > 0) {
+    try {
+      const values = guardKeymapBase(input.keyValues, { arg: input.layer & 3 });
+      doc.keymap = {
+        layer: input.layer,
+        system: 0,
+        mode: 'replace',
+        values: values.map(keyValueString),
+      };
+    } catch (e) {
+      warnings.push(
+        `keymap table is not a complete trustworthy read — keymap section omitted (${(e as Error).message})`,
+      );
+    }
   } else {
     warnings.push('keymap table not read — keymap section omitted');
   }

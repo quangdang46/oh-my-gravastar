@@ -174,14 +174,17 @@ const INFO_HEADER = [0x82, 0x01, 0x00, 0x01, 0x00, 0x0a, 0x00];
 
 {
   const raw = new Uint8Array();
-  const vals = [0x00000029, 0x00000035, 0x0000002b, 0x00000039];
+  const vals = Array.from({ length: 126 }, (_, i) => [0x29, 0x35, 0x2b, 0x39][i] ?? 0);
   const bytes = new Uint8Array(vals.length * 4);
   vals.forEach((v, i) => bytes.set([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff], i * 4));
   void raw;
   const keys = parseKeyValues(bytes);
-  check('keymap u32 count', keys.length === 4);
-  check('keymap labels', eq(keys.map(keyValueLabelOf), ['Esc', '`', 'Tab', 'Caps']), keys.map(keyValueLabelOf).join(','));
+  check('keymap u32 count', keys.length === 126);
+  check('keymap labels', eq(keys.slice(0, 4).map(keyValueLabelOf), ['Esc', '`', 'Tab', 'Caps']), keys.slice(0,4).map(keyValueLabelOf).join(','));
 
+  let shortThrew = false;
+  try { parseKeyValues(new Uint8Array(16)); } catch { shortThrew = true; }
+  check('short keymap payload rejected (not zero-grown)', shortThrew);
   const labels: [number, string][] = [
     [0x00000000, ''],
     [0x0002001e, 'Shift+1'],
@@ -343,11 +346,35 @@ function step(action: number, delay: number, usage: number, kind: StepKind): Mac
   check('mouse special', macroNameForUsage(8, 'mouse') === 'MouseForward' && macroNameForUsage(8, 'key') === 'KeyE');
   check('kind defaults', defaultKindForName('ShiftLeft') === 'modifier' && defaultKindForName('MouseRight') === 'mouse' && defaultKindForName('KeyA') === 'key');
 
-  // Empty/garbage regions parse empty — mirrors `empty_region_parses_empty`.
-  check('empty region', parseMacroRegion(new Uint8Array(0)).length === 0);
-  check('zero region', parseMacroRegion(new Uint8Array(MACRO_REGION_BYTES)).length === 0);
-  check('short r region', parseMacroRegion(new Uint8Array([2, 0, 0, 0])).length === 0);
-  check('odd r region', parseMacroRegion(new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0])).length === 0);
+  // Strict parse (§Safety 6): only all-zero is empty; malformed throws.
+  const macroThrows = (r: Uint8Array): boolean => {
+    try { parseMacroRegion(r); return false; } catch { return true; }
+  };
+  check('empty read throws (malformed != empty)', macroThrows(new Uint8Array(0)));
+  check('zero region parses empty', parseMacroRegion(new Uint8Array(MACRO_REGION_BYTES)).length === 0);
+  check('zero assembled table parses empty', parseMacroRegion(new Uint8Array(4)).length === 0);
+  check('short r region throws', macroThrows(new Uint8Array([2, 0, 0, 0])));
+  check('odd r region throws', macroThrows(new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0])));
+  check('garbled region throws', macroThrows(new Uint8Array(512).fill(9)));
+  // Name with a zero byte / invalid UTF-8 / truncated steps must throw.
+  const badName = buildMacroRegion([{ name: 'ab', steps: [step(0, 0, 4, 'key')] }]);
+  badName[6] = 0; // second name byte -> zero (header 4 + nameLen 1 + 'a')
+  check('zero byte in name throws (no stripping)', macroThrows(padMacroRegion(badName)));
+  const badUtf8 = buildMacroRegion([{ name: 'ab', steps: [] }]);
+  badUtf8[5] = 0xff;
+  check('invalid UTF-8 name throws (no lossy decode)', macroThrows(padMacroRegion(badUtf8)));
+  const truncSteps = buildMacroRegion([{ name: 'a', steps: [step(0, 0, 4, 'key')] }]).subarray(0, 9);
+  check('truncated step tail throws', macroThrows(new Uint8Array(truncSteps)));
+  // Untouched entries round-trip lossless incl. unknown step nibble.
+  const untouched: MacroEntry[] = [
+    { name: 'keep-me', steps: [step(0, 7, 9, 11), step(1, 3, 4, 'key')] },
+    { name: 'second', steps: [] },
+  ];
+  const rtBytes = padMacroRegion(buildMacroRegion(untouched));
+  check(
+    'untouched entries round-trip byte-identical',
+    eq([...padMacroRegion(buildMacroRegion(parseMacroRegion(rtBytes)))], [...rtBytes]),
+  );
 
   // Full roundtrip incl. modifier + mouse steps.
   const entries2: MacroEntry[] = [
@@ -591,19 +618,15 @@ function liveProfile(): Uint8Array {
   check('keymap marker pos', one[510] === 0x5a && one[511] === 0xa5);
   check('keymap be order', one[0] === 0 && one[1] === 0 && one[2] === 0 && one[3] === 0x04);
 
-  // Padded-tolerance verify (mirrors writeKeymap's zero-pad-to-128 compare):
-  // a 126-entry read-back must verify against a 126-value write.
+  // Exact verify (writeKeymap): same length + same values; a short
+  // read-back never zero-pads into a match.
   const written = Array.from({ length: 126 }, (_, i) => (i === 0 ? 0x29 : 0));
-  const readBack = written.slice(); // device reports 126 of 128 slots
-  const paddedMatch = Array.from({ length: 128 }, (_, i) =>
-    (written[i] ?? 0) === (readBack[i] ?? 0),
-  ).every(Boolean);
-  check('read-back padded verify', paddedMatch);
+  const exactMatch = (a: number[], b: number[]): boolean =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+  check('read-back exact verify', exactMatch(written, written.slice()));
+  check('short read-back does not verify', !exactMatch(written, written.slice(0, 60)));
   const mismatch = written.map((v, i) => (i === 5 ? v ^ 1 : v));
-  check(
-    'read-back mismatch detected',
-    !Array.from({ length: 128 }, (_, i) => (written[i] ?? 0) === (mismatch[i] ?? 0)).every(Boolean),
-  );
+  check('read-back mismatch detected', !exactMatch(written, mismatch));
 }
 
 // ── Key pool table (bead 28d — vendor Ca[] port) ───────────────────────
@@ -723,13 +746,19 @@ function liveProfile(): Uint8Array {
     check('decode tgl', d4?.kind === 'tgl' && d4.slot === 7 && d4.detail.kind === 'tgl');
   }
 
-  // normalize_blob pads short reads
+  // normalizeBlob rejects short/long reads (§Safety 6 — no zero-pad base)
   {
-    const short = new Uint8Array(100).fill(0xab);
-    const b = normalizeBlob(short);
-    check('normalize pads', b.length === 512 && b[99] === 0xab && b[100] === 0 && b[511] === 0);
-    const long = new Uint8Array(600).fill(0xcd);
-    check('normalize truncates', normalizeBlob(long).every((x) => x === 0xcd));
+    const exact = new Uint8Array(512).fill(0xab);
+    check('normalize exact copy', normalizeBlob(exact).length === 512 && normalizeBlob(exact) !== exact);
+    let shortThrew = false;
+    try { normalizeBlob(new Uint8Array(100)); } catch { shortThrew = true; }
+    check('normalize short throws', shortThrew);
+    let longThrew = false;
+    try { normalizeBlob(new Uint8Array(600)); } catch { longThrew = true; }
+    check('normalize long throws', longThrew);
+    let planThrew = false;
+    try { planMt(new Uint8Array(100), Array.from({ length: 126 }, () => 4), 3, 4, 30, 50); } catch { planThrew = true; }
+    check('adv plan on short blob throws pre-write', planThrew);
   }
 
   // Write packets: cmd 18 history + cmd 3 0/2 key-configuration.

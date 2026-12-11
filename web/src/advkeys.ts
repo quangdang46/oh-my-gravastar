@@ -172,9 +172,11 @@ export class AdvPage {
       this.keymap = km;
       this.blobUnconfirmed = false;
     } catch (e) {
-      // An untrusted read must not leave a stale table behind that a
-      // later write could be built on.
+      // An untrusted read must not leave a stale table/blob behind that
+      // a later write could be built on (incl. a short adv blob that
+      // normalizeBlob now rejects instead of zero-padding).
       this.keymap = null;
+      this.blob = null;
       setStatus(`Could not read advanced-key settings: ${e instanceof Error ? e.message : String(e)}`, true);
     } finally {
       this.loading = false;
@@ -698,7 +700,6 @@ export class AdvPage {
         );
       }
       const values = base.slice();
-      while (values.length < KEYMAP_ENTRIES) values.push(0);
       values[b.index] = 0;
       await app.connected.session.writeKeymap(0, 0, values);
       // Keep the displayed table at the device's real length (not the

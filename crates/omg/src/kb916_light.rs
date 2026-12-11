@@ -434,6 +434,10 @@ pub(crate) fn apply_lighting(
     // Optional group colour (cmd 10): only for monochrome + explicit colour.
     let group_rgb = match &cfg.color {
         Some(v) if color_model == khub_light::color_model::MONOCHROME => {
+            // §Safety 6 preflight: the cmd-10 write is a whole-table RMW
+            // on this blob and runs *after* cmd 6/4 below — a short or
+            // garbled base must abort here, before any write packet.
+            khub_light::validate_light_data_base(&light_blob)?;
             let c = parse_color(v, "color")?;
             let trip = khub_light::RgbTrip {
                 r: c.r,
@@ -1004,6 +1008,10 @@ pub(crate) fn run_stream(
     // ── Snapshot lighting state for restore ───────────────────────────
     let profile = kb.profile()?;
     let light_blob = kb.light_color_data()?;
+    // §Safety 6: the restore writes this blob back as a whole table —
+    // refuse to stream at all on a short/garbled snapshot rather than
+    // discovering at restore time that it cannot be written back.
+    khub_light::validate_light_data_base(&light_blob)?;
     if let Some(w) = snapshot_sanity_warning(&profile) {
         eprintln!("warning: {w}");
     }
@@ -1600,6 +1608,85 @@ mod tests {
         ] {
             assert!(build_custom_colors(&spec_from(bad), &current).is_err());
         }
+    }
+
+    #[test]
+    fn apply_lighting_short_light_blob_aborts_before_any_write() {
+        // §Safety 6 mock-Link apply path: cfg touches keys (cmd 6) and a
+        // group colour (cmd 10 RMW on the light blob). A short cmd-138
+        // base must abort in preflight — zero write packets, not a cmd-6
+        // write followed by a cmd-10 failure.
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct Shared {
+            feature_writes: Vec<Vec<u8>>,
+        }
+        struct Mock {
+            shared: Rc<RefCell<Shared>>,
+        }
+        impl omg_hid::Link for Mock {
+            fn write(&mut self, _id: u8, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, _t: Duration) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn feature_exchange(
+                &mut self,
+                _id: u8,
+                payload: &[u8],
+                _t: Duration,
+            ) -> Result<Option<Vec<u8>>> {
+                let mut resp = payload[..7].to_vec();
+                match payload[0] {
+                    // profile (132): mode 15 record like the live fixture
+                    132 => {
+                        let mut p = vec![0u8; 128];
+                        p[10] = 15;
+                        p[56] = 0xFF;
+                        p[57] = 0xFF;
+                        p[86] = 10;
+                        p[87] = 0x40;
+                        p[126] = 0x5A;
+                        p[127] = 0xA5;
+                        resp.extend_from_slice(&p);
+                    }
+                    // light data (138): truncated 100-byte base
+                    138 => resp.extend_from_slice(&[0xABu8; 100]),
+                    // custom colours (134)
+                    134 => resp.extend_from_slice(&[0u8; 378]),
+                    cmd => bail!("mock: unexpected cmd {cmd}"),
+                }
+                Ok(Some(resp))
+            }
+            fn feature_write(&mut self, _id: u8, payload: &[u8]) -> Result<()> {
+                self.shared
+                    .borrow_mut()
+                    .feature_writes
+                    .push(payload.to_vec());
+                Ok(())
+            }
+        }
+
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let mut kb = khub::Khub916::new(
+            Box::new(Mock {
+                shared: shared.clone(),
+            }),
+            6,
+        );
+        let cfg = parse_light_config(
+            r##"{"mode":15,"color":"#ff0000","keys":{"preset":"solid","color":"#00ff00"}}"##,
+        )
+        .unwrap();
+        let err = apply_lighting(&mut kb, &cfg).err().unwrap().to_string();
+        assert!(err.contains("light data blob"), "unexpected: {err}");
+        assert!(
+            shared.borrow().feature_writes.is_empty(),
+            "no write packet may be sent on a short light-data base"
+        );
     }
 
     #[test]

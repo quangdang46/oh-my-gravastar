@@ -90,10 +90,9 @@ section('keymapReadError — display-time whole-arg lock');
   check('corrupt slot locks', typeof err === 'string' && /slot 10|corrupt/.test(err), String(err));
 }
 {
-  // First read of a session: no sibling reference — only non-empty +
-  // well-formed values are required (same rule as keymapBase).
+  // Short reads lock even without a sibling reference (§Safety 6).
   const err = keymapReadError(0, FN_LAYER.slice(0, 60), []);
-  check('short read passes without sibling reference', err === null, String(err));
+  check('short read locks without sibling reference', typeof err === 'string' && /60.*126/.test(err), String(err));
 }
 {
   const err = keymapReadError(4, FN_LAYER, [126]);

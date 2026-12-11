@@ -22,6 +22,12 @@ hardware verification status is tracked per bead.
 | Requests | 64-byte output report, report id 0: `[category, command, args…]` ✔ |
 | Replies | 64-byte input report echoing category and command ✔ |
 
+A reply shorter than the per-command minimum the caller consumes is a
+truncated/broken transport, not data: `request_matching` errors on it
+(fail-closed, §Safety 6) instead of zero-padding it into a plausible
+read-modify-write base, and does not retry, so a short write ack cannot
+duplicate a write.
+
 Multi-byte values are little endian; distances are micrometres (mm × 1000).
 One request at a time (`transfer()` in `omg-hid`). There is **no
 save/commit command** — the firmware persists every write on its own ✎.

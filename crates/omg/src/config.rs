@@ -826,6 +826,12 @@ fn snap_khub_keymap(kb: &mut omg_proto_khub916::Khub916, km: &Value) -> Result<V
 /// once per unique arg and cached.
 fn snap_khub_macros(kb: &mut omg_proto_khub916::Khub916, macros: &[Value]) -> Result<Value> {
     let raw = kb.macro_region()?;
+    // §Safety 6: snapshots run before the first write of *any* section
+    // (keymap applies before macros), so parse the region here — a
+    // malformed base aborts the whole apply with zero write packets
+    // instead of surfacing after the keymap section already landed.
+    // `apply_khub_macros` re-reads and re-parses at its own start.
+    macro916::parse_macro_region(&raw)?;
     let mut binds = Vec::new();
     let mut cache: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
     for m in macros {
@@ -880,6 +886,10 @@ fn snap_khub916(kb: &mut omg_proto_khub916::Khub916, doc: &Value) -> Result<Valu
         // rollback can restore the exact pre-apply lighting state.
         let p = kb.profile()?;
         let blob = kb.light_color_data()?;
+        // §Safety 6: a short/garbled light-data base aborts the apply in
+        // the pre-write snapshot phase, before any section writes —
+        // rollback could not restore from it either.
+        omg_proto_khub916::light::validate_light_data_base(&blob)?;
         let custom = kb.custom_light_colors()?;
         sections.insert(
             "lighting".into(),
@@ -1676,6 +1686,13 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     // each read-back verified; any failure is reported,
                     // never silently swallowed.
                     let restore = (|| -> Result<()> {
+                        // §Safety 6: validate the snapshot's light-data
+                        // blob before the first restore write — a short
+                        // blob must not surface after cmd 6/4 landed.
+                        let blob = unhex(l["light_data"].as_str().unwrap_or(""))?;
+                        if !blob.is_empty() {
+                            omg_proto_khub916::light::validate_light_data_base(&blob)?;
+                        }
                         let custom: Vec<omg_proto_khub916::Rgb> = l["custom"]
                             .as_array()
                             .map(|a| {
@@ -2512,6 +2529,79 @@ mod tests {
         let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back["sections"]["keymap"], "aa");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macro_apply_and_snapshot_abort_on_malformed_region_before_writes() {
+        // §Safety 6 mock-Link apply path: a garbled (non-empty, malformed)
+        // macro region must abort both the pre-write snapshot phase and
+        // the macros lowering itself with zero write packets — never be
+        // treated as "no macros" and rebuilt over.
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct Shared {
+            feature_writes: Vec<Vec<u8>>,
+        }
+        struct Mock {
+            shared: Rc<RefCell<Shared>>,
+        }
+        impl omg_hid::Link for Mock {
+            fn write(&mut self, _id: u8, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, _t: std::time::Duration) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn feature_exchange(
+                &mut self,
+                _id: u8,
+                payload: &[u8],
+                _t: std::time::Duration,
+            ) -> Result<Option<Vec<u8>>> {
+                let mut resp = payload[..7].to_vec();
+                match payload[0] {
+                    // macro region (133): header claims r=4, body len 10,
+                    // but the name is invalid UTF-8.
+                    133 => {
+                        let mut region = vec![0u8; 512];
+                        region[0..4].copy_from_slice(&[4, 0, 10, 0]);
+                        region[4] = 1;
+                        region[5] = 0xFF;
+                        resp.extend_from_slice(&region);
+                    }
+                    cmd => bail!("mock: unexpected cmd {cmd}"),
+                }
+                Ok(Some(resp))
+            }
+            fn feature_write(&mut self, _id: u8, payload: &[u8]) -> Result<()> {
+                self.shared
+                    .borrow_mut()
+                    .feature_writes
+                    .push(payload.to_vec());
+                Ok(())
+            }
+        }
+
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let mut kb = omg_proto_khub916::Khub916::new(
+            Box::new(Mock {
+                shared: shared.clone(),
+            }),
+            6,
+        );
+        let macros = vec![json!({
+            "index": "next",
+            "name": "x",
+            "steps": [{"action": "down", "delay_ms": 0, "key": "0x04", "kind": "key"}],
+        })];
+        assert!(snap_khub_macros(&mut kb, &macros).is_err());
+        assert!(apply_khub_macros(&mut kb, &macros).is_err());
+        assert!(
+            shared.borrow().feature_writes.is_empty(),
+            "no write packet may be sent on a malformed macro base"
+        );
     }
 
     /// The embedded schema must be byte-identical to the repo artifact —

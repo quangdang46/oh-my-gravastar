@@ -310,6 +310,43 @@ pub fn decode_light_state(profile: &Profile) -> Option<LightState> {
 pub const LIGHT_GROUP_STRIDE: usize = 21;
 /// RGB triple at the head of each group (vendor `getGroupColor`).
 pub const LIGHT_GROUP_COLOR_LEN: usize = 3;
+/// Per-mode groups in the full light-data table (mode ids 0..=22 carry
+/// a group; live-verified on K1 Pro, spec §6).
+pub const LIGHT_GROUP_COUNT: usize = 23;
+/// Exact size of a complete light-data blob: 23 groups × 21 B = 483 B.
+/// This is the only trustworthy RMW base length (§Safety 6) — a shorter
+/// read written back zero-padded would wipe the groups past the cut.
+pub const LIGHT_DATA_BYTES: usize = LIGHT_GROUP_COUNT * LIGHT_GROUP_STRIDE;
+
+/// Validate a light-data blob as a trustworthy whole-table base/write
+/// payload (AGENTS.md §Safety 6): exactly [`LIGHT_DATA_BYTES`]. Short,
+/// empty, oversized or non-group-aligned blobs abort — never pad or
+/// truncate them into a fabricated table. Run before any write packet
+/// (the write paths below enforce it themselves; RMW callers that write
+/// other tables first must run it during preflight).
+pub fn validate_light_data_base(blob: &[u8]) -> Result<()> {
+    if blob.len() != LIGHT_DATA_BYTES {
+        bail!(
+            "khub916 light data blob is {} bytes (want exactly {LIGHT_DATA_BYTES} = \
+             {LIGHT_GROUP_COUNT} groups × {LIGHT_GROUP_STRIDE} B) — refusing to use a \
+             short/garbled read as the RMW base (AGENTS.md §Safety 6)",
+            blob.len()
+        );
+    }
+    Ok(())
+}
+
+/// Full-equality read-back check for a light-data write (§Safety 8):
+/// the read-back must reproduce `data` byte-for-byte. Extra trailing
+/// bytes are only acceptable as zero transport padding (wireless chunk
+/// reassembly pads to a 14-byte multiple) — a prefix match with a
+/// non-zero tail means the device holds data we did not send, which a
+/// prefix verify would have reported as `verified`.
+pub fn light_data_readback_matches(data: &[u8], back: &[u8]) -> bool {
+    back.len() >= data.len()
+        && back[..data.len()] == data[..]
+        && back[data.len()..].iter().all(|&b| b == 0)
+}
 
 /// One 21-byte group of the light-data blob.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -377,7 +414,14 @@ pub fn group_color(blob: &[u8], mode: u16) -> Option<RgbTrip> {
 /// Vendor `updateGroupColor`: copy `blob` and overwrite the RGB triple at
 /// `mode * 21`. Returns `None` when the group does not fit — the vendor
 /// silently no-ops; callers should treat `None` as "mode has no colour".
+/// Also `None` for a blob that is not a complete [`LIGHT_DATA_BYTES`]
+/// table: patching a short base would produce a short write-back that
+/// zero-pads over the missing groups (§Safety 6) — callers that need
+/// the precise reason run [`validate_light_data_base`] first.
 pub fn with_group_color(blob: &[u8], mode: u16, color: RgbTrip) -> Option<Vec<u8>> {
+    if validate_light_data_base(blob).is_err() {
+        return None;
+    }
     let mut out = blob.to_vec();
     let off = (mode as usize).checked_mul(LIGHT_GROUP_STRIDE)?;
     if off + LIGHT_GROUP_COLOR_LEN > out.len() {
@@ -395,31 +439,25 @@ pub fn with_group_color(blob: &[u8], mode: u16, color: RgbTrip) -> Option<Vec<u8
 /// `new Uint8Array([10,0,0,0,0,0,2,...])`). Distinct from the wireless
 /// chunked cmd 9 and from every query opcode.
 const CMD_LIGHT_DATA_WRITE: u8 = 10;
-/// Largest blob the fixed-marker packet can carry: payload starts at
-/// offset 7 and the `5A A5` marker is pinned at packet bytes 513/514, so
-/// data may occupy bytes 7..=512 (506 bytes). The real blob is 483 B.
-const LIGHT_DATA_MAX: usize = 506;
 
 impl Khub916 {
     /// Write the per-mode light colour blob (wired cmd 10, fire-and-forget
     /// feature report — the vendor JS never reads a reply). `data` is the
-    /// full ~483-byte blob as returned by [`Khub916::light_color_data`],
-    /// typically modified via [`with_group_color`].
+    /// full [`LIGHT_DATA_BYTES`]-byte blob as returned by
+    /// [`Khub916::light_color_data`], typically modified via
+    /// [`with_group_color`]. Any other length is refused before a packet
+    /// is sent (§Safety 6): this is a whole-table write, so a short blob
+    /// would zero-pad over the groups it does not carry.
     ///
     /// Wire layout (vendor-verified): header `[10,0,0,0,0,0,2]` — note
     /// byte 3 is `0x00`, **not** the usual `0x01` constant — blob at offset
     /// 7, zero-pad to 519, `5A A5` pinned at packet bytes 513/514.
     ///
-    /// Verify: cmd 138 read-back must reproduce `data` as a prefix (the
-    /// device may pad/normalise the tail). A mismatch returns `Err`
-    /// without poisoning the session.
+    /// Verify: cmd 138 read-back must equal `data` in full
+    /// ([`light_data_readback_matches`]) — not merely share a prefix.
+    /// A mismatch returns `Err` without poisoning the session.
     pub fn write_light_data(&mut self, data: &[u8]) -> Result<WriteOutcome> {
-        if data.is_empty() || data.len() > LIGHT_DATA_MAX {
-            bail!(
-                "khub916 light data write needs 1..={LIGHT_DATA_MAX} bytes, got {}",
-                data.len()
-            );
-        }
+        validate_light_data_base(data)?;
         let mut pkt = [0u8; FEATURE_PAYLOAD_BYTES];
         pkt[0] = CMD_LIGHT_DATA_WRITE;
         // Bytes 1..6 stay zero except the tag byte: [10,0,0,0,0,0,2].
@@ -431,7 +469,7 @@ impl Khub916 {
         pkt[514] = 0xA5;
         self.config_write(&pkt)?;
         let back = self.light_color_data()?;
-        if back.len() < data.len() || back[..data.len()] != data[..] {
+        if !light_data_readback_matches(data, &back) {
             bail!("khub916 light data write not verified: read-back differs");
         }
         Ok(WriteOutcome {
@@ -708,14 +746,49 @@ mod tests {
 
     #[test]
     fn light_data_write_rejects_bad_length() {
+        // §Safety 6: only the exact 483-byte table may be written — a
+        // short RMW base (even a group-aligned one) would zero-pad over
+        // the missing groups. Every rejection sends zero packets.
         let shared = Rc::new(RefCell::new(MockShared::default()));
         let link = MockLink {
             shared: shared.clone(),
         };
         let mut kb = Session::new(Box::new(link), 6);
-        assert!(kb.write_light_data(&[]).is_err());
-        assert!(kb.write_light_data(&vec![0u8; LIGHT_DATA_MAX + 1]).is_err());
+        for len in [0usize, 3, 21, 462, 482, 484, 504, 512] {
+            assert!(
+                kb.write_light_data(&vec![0u8; len]).is_err(),
+                "len {len} must be refused"
+            );
+            assert!(validate_light_data_base(&vec![0u8; len]).is_err());
+        }
+        assert!(validate_light_data_base(&vec![0u8; LIGHT_DATA_BYTES]).is_ok());
+        // Patching a short base is refused at the codec layer too.
+        assert!(with_group_color(&[0u8; 21], 0, RgbTrip { r: 1, g: 2, b: 3 }).is_none());
         assert!(shared.borrow().feature_writes.is_empty());
+    }
+
+    #[test]
+    fn light_data_verify_is_full_equality_not_prefix() {
+        let sent = vec![0x11u8; LIGHT_DATA_BYTES];
+        // Read-back = sent + non-zero tail: a prefix verify would pass,
+        // full equality must not (§Safety 8).
+        let mut back = sent.clone();
+        back.extend_from_slice(&[0x22; 16]);
+        let shared = Rc::new(RefCell::new(MockShared {
+            responses: vec![Ok(light_read_response(&back))].into(),
+            ..Default::default()
+        }));
+        let link = MockLink {
+            shared: shared.clone(),
+        };
+        let mut kb = Session::new(Box::new(link), 6);
+        assert!(kb.write_light_data(&sent).is_err());
+        // Zero transport padding past the blob is the only tolerated tail.
+        assert!(light_data_readback_matches(&sent, &sent));
+        let mut padded = sent.clone();
+        padded.resize(490, 0);
+        assert!(light_data_readback_matches(&sent, &padded));
+        assert!(!light_data_readback_matches(&sent, &sent[..482]));
     }
 
     #[test]

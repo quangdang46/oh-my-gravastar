@@ -155,21 +155,31 @@ export class MacroPage {
 
   // ── Data ────────────────────────────────────────────────────────────
 
+  /** Strict-parse error for the stored region, or null when trustworthy. */
+  private macroError(): string | null {
+    const snap = app.snapshot;
+    if (!snap) return null;
+    if (snap.macro.length !== MACRO_REGION_BYTES) {
+      return `macro region read ${snap.macro.length} bytes, expected exactly ${MACRO_REGION_BYTES}`;
+    }
+    try {
+      parseMacroRegion(snap.macro);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
+
   private entries(): MacroEntry[] {
     const snap = app.snapshot;
-    if (!snap) return [];
-    // Pad short reads to the fixed region so trailing space counts.
-    const view = new Uint8Array(MACRO_REGION_BYTES);
-    view.set(snap.macro.subarray(0, MACRO_REGION_BYTES));
-    return parseMacroRegion(view);
+    if (!snap || this.macroError() !== null) return [];
+    return parseMacroRegion(snap.macro);
   }
 
   private freeBytes(): number {
     const snap = app.snapshot;
-    if (!snap) return 0;
-    const view = new Uint8Array(MACRO_REGION_BYTES);
-    view.set(snap.macro.subarray(0, MACRO_REGION_BYTES));
-    return macroFreeSpace(view);
+    if (!snap || snap.macro.length !== MACRO_REGION_BYTES) return 0;
+    return macroFreeSpace(snap.macro);
   }
 
   // ── Render ──────────────────────────────────────────────────────────
@@ -198,6 +208,14 @@ export class MacroPage {
     const entries = this.entries();
     const c = el('section', 'card');
     c.append(el('h2', '', `Macros (${entries.length})`));
+    const macroErr = this.macroError();
+    if (macroErr !== null) {
+      const warn = el('p', 'hint warn');
+      warn.textContent =
+        `The stored macro data could not be read safely (${macroErr}). ` +
+        'Saving is disabled so the stored macros are not overwritten — press Refresh and try again.';
+      c.append(warn);
+    }
     const body = el('div', 'card-body');
     const used = macroRegionUsed(entries);
     body.append(
@@ -933,16 +951,15 @@ export class MacroPage {
 
   /**
    * §Safety 6 — the macro save/delete paths rewrite the WHOLE region.
-   * An empty cmd-133 read means the read did not complete; rebuilding
-   * from it would parse as "no macros" and wipe the stored list, so the
-   * write must abort. (A non-empty but truncated read is a known
-   * residual gap — cmd 133 has no fixed expected length to check.)
+   * The base must be the exact 512-byte wire read and strict-parse:
+   * an empty/short/malformed read aborts before any write, never
+   * parses as "no macros" and wipes the stored list.
    */
   private macroBaseOk(): boolean {
-    const n = app.snapshot?.macro.length ?? 0;
-    if (n === 0) {
+    const err = this.macroError();
+    if (err !== null) {
       setStatus(
-        'The keyboard returned an empty macro list — the read did not complete, so nothing was sent. Press Refresh and try again.',
+        `The keyboard returned untrustworthy macro data (${err}) — nothing was sent. Press Refresh and try again.`,
         true,
       );
       return false;
@@ -1174,7 +1191,6 @@ export class MacroPage {
         );
       }
       const nextVals = values.slice();
-      while (nextVals.length < KEYMAP_ENTRIES) nextVals.push(0);
       nextVals[slot] = value;
       await app.connected.session.writeKeymap(layer, 0, nextVals);
       // Refresh the cached decode for this arg.

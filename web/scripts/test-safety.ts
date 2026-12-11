@@ -55,12 +55,13 @@ function freshStorage(): KeyValueStorage {
 }
 
 const mockSource: SnapshotSource = {
-  keyValues: async (arg) => [0x00001000 + arg, 0x5aa5],
-  lightColorData: async () => new Uint8Array([1, 2, 3, 4]),
+  keyValues: async (arg) =>
+    Array.from({ length: 126 }, (_, i) => (i === 0 ? 0x00001000 + arg : i === 1 ? 0x5aa5 : 0)),
+  lightColorData: async () => new Uint8Array(483),
   customLightColors: async () =>
     Array.from({ length: 126 }, (_, i) => ({ r: i & 0xff, g: 0, b: 0 })),
   profile: async () => ({ raw: new Uint8Array(128).fill(7) }),
-  macroRegion: async () => new Uint8Array(512).fill(9),
+  macroRegion: async () => new Uint8Array(512),
 };
 
 /** Recording writer; `failOn` names a method that should throw. */
@@ -376,7 +377,8 @@ section('snapshots — capture / list / get / prune');
       snap.sections.lighting !== undefined &&
       snap.sections.macro !== undefined &&
       snap.sections.profile !== undefined);
-  check('keymap captured 8 args', Object.keys(snap.sections.keymap ?? {}).length === 8);
+  check('keymap captured trusted args 0-3 only', Object.keys(snap.sections.keymap ?? {}).join(',') === '0,1,2,3');
+  check('capture reports system args 4-7 skipped', (snap.skipped ?? []).length === 4 && snap.skipped!.every((n) => n.includes('skipped')));
   check('macro stored as 1024 hex chars', (snap.sections.macro ?? '').length === 1024);
 
   const got = store.get(snap.id);
@@ -551,15 +553,16 @@ section('rollback — restore snapshot, per-section results');
   check('tx completed + ok', res.tx.ok && res.tx.completed);
 
   const names = calls.map((c) => c.name);
-  check('keymap writes per arg (8 ops)', names.filter((n) => n === 'writeKeymap').length === 8);
+  check('keymap writes per trusted arg (4 ops)', names.filter((n) => n === 'writeKeymap').length === 4);
+  check('restore reports system args skipped', res.skipped.length === 4);
   check('lighting wrote lightData + colours', names.includes('writeLightData') && names.includes('writeCustomLightColors'));
   check('macro + profile written', names.includes('writeMacroRegion') && names.includes('writeProfile'));
 
   // arg packing: arg = layer | system<<2 → writeKeymap(layer, system)
   const km0 = calls.find((c) => c.name === 'writeKeymap' && c.args[2] !== undefined);
-  const arg7 = calls.filter((c) => c.name === 'writeKeymap')[7];
-  check('arg 7 splits to layer 3 system 1', arg7 !== undefined && arg7.args[0] === 3 && arg7.args[1] === 1);
-  check('keymap values round-tripped', JSON.stringify(arg7?.args[2]) === JSON.stringify([0x1007, 0x5aa5]));
+  const arg3 = calls.filter((c) => c.name === 'writeKeymap')[3];
+  check('arg 3 is layer 3 system 0', arg3 !== undefined && arg3.args[0] === 3 && arg3.args[1] === 0);
+  check('keymap values round-tripped', (arg3?.args[2] as number[])?.length === 126 && (arg3?.args[2] as number[])[0] === 0x1003);
   void km0;
 }
 
@@ -616,7 +619,7 @@ section('rollback — restore snapshot, per-section results');
   const { writer, calls } = mockWriter();
   const ops = planRestore(snap, writer);
   const plan = dryRun(ops);
-  check('planRestore covers all sections', plan.ops.length === 12, `got ${plan.ops.length}`);
+  check('planRestore covers all sections', plan.ops.length === 8, `got ${plan.ops.length}`);
   check('dryRun preview made no calls', calls.length === 0);
 }
 
@@ -757,6 +760,42 @@ section('rollbackSections — best-effort rollback of touched sections');
   const rb = await rollbackSections(snap, rbWriter, [...touched], { approve: approveAll });
   check('rollback restores only keymap', rb.rolledBack === 1 && rbCalls.every((c) => c.name === 'writeKeymap'));
   check('no macro/profile writes during rollback', !rbCalls.some((c) => c.name === 'writeMacroRegion' || c.name === 'writeProfile'));
+}
+
+section('rollback — old snapshot system args + short stored tables');
+{
+  // Old snapshot carrying args 4-7: only 0-3 written, 4-7 reported skipped.
+  const store = new SnapshotStore(freshStorage());
+  const snap = await store.capture(mockSource, 'old');
+  const table = Array.from({ length: 126 }, () => 4);
+  snap.sections.keymap = { '0': table, '4': table, '7': table };
+  const { writer, calls } = mockWriter();
+  const rb = await rollbackSections(snap, writer, ['keymap'], { approve: approveAll });
+  const km = calls.filter((c) => c.name === 'writeKeymap');
+  check('old snapshot: only arg 0 written', km.length === 1 && km[0]?.args[1] === 0);
+  check('old snapshot: args 4-7 skip reported', rb.skipped.some((n) => n.includes('key set 4')) && rb.skipped.some((n) => n.includes('key set 7')));
+}
+{
+  // Short stored keymap set: zero write packets, honest failure.
+  const store = new SnapshotStore(freshStorage());
+  const snap = await store.capture(mockSource, 'short');
+  snap.sections.keymap = { '0': [1, 2, 3] };
+  const { writer, calls } = mockWriter();
+  const rb = await rollbackSections(snap, writer, ['keymap'], { approve: approveAll });
+  check('short stored keymap: zero writes', calls.length === 0);
+  check('short stored keymap: rollback failed honestly', rb.failed === 1);
+}
+{
+  // Short/garbled capture reads fail their section, never stored writable.
+  const store = new SnapshotStore(freshStorage());
+  const short: SnapshotSource = {
+    ...mockSource,
+    keyValues: async () => [1, 2, 3],
+    macroRegion: async () => new Uint8Array(512).fill(9),
+  };
+  const snap = await store.capture(short, 'short-read');
+  check('short keymap capture not stored', snap.sections.keymap === undefined && snap.errors?.keymap !== undefined);
+  check('garbled macro capture not stored', snap.sections.macro === undefined && snap.errors?.macro !== undefined);
 }
 
 // ── Done ───────────────────────────────────────────────────────────────

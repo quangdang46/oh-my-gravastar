@@ -960,6 +960,8 @@ impl Khub916 {
     ///   missing reference aborts rather than trusting a non-empty read;
     /// - an edit addressing a slot outside the base is an error (the slot
     ///   does not exist on this model — refuse rather than grow the table);
+    /// - the edited table must keep the base length **exactly** — growing
+    ///   126→128 zero-pads invented slots, shrinking drops live ones;
     /// - **unknown-tag gate** (§Safety 6/7): after `edit`, every slot whose
     ///   value *changed* must decode to a known tag, and no untouched slot
     ///   may change. Opaque values (e.g. tag `0x08` on the Fn layer) are
@@ -1001,15 +1003,15 @@ impl Khub916 {
             );
         }
         edit(&mut values)?;
-        if values.len() > KEYMAP_ENTRIES {
+        // Exact length, no exceptions (§Safety 6): growing the table
+        // (e.g. a 126-slot K1 Pro base padded out to the 128-slot wire
+        // field) invents slots the device never reported, and shrinking
+        // drops live ones — `write_keymap` zero-pads either way and its
+        // read-back would still verify. Refuse both before any write.
+        if values.len() != base.len() {
             bail!(
-                "khub916 keymap edit grew the table to {} entries (max {KEYMAP_ENTRIES})",
-                values.len()
-            );
-        }
-        if values.len() < base.len() {
-            bail!(
-                "khub916 keymap edit shrank the table from {} to {} entries — refusing to write",
+                "khub916 keymap edit changed the table length from {} to {} entries — \
+                 RMW edits must keep the base length exactly, refusing to write",
                 base.len(),
                 values.len()
             );
@@ -2255,6 +2257,34 @@ mod tests {
             .to_string();
         assert!(err.contains("unknown tag"), "unexpected error: {err}");
         assert!(shared.borrow().feature_writes.is_empty());
+    }
+
+    #[test]
+    fn rmw_refuses_growing_or_shrinking_the_table() {
+        // §Safety 6: values.len() must equal base.len() exactly. Growing
+        // a 126-slot base to the 128-slot wire field zero-pads invented
+        // slots; shrinking drops live ones. Both refuse before any write.
+        let base: Vec<u32> = vec![0x0000_0004; 126];
+        for edit_len in [128usize, 127, 125, 60] {
+            let link = MockLink::new(vec![
+                Ok(keymap_read_response(0, &base)),
+                Ok(keymap_read_response(1, &base)),
+            ]);
+            let shared = link.shared();
+            let mut kb = Khub916::new(Box::new(link), 6);
+            let err = kb
+                .write_keymap_rmw(0, 0, |values| {
+                    values.resize(edit_len, 0);
+                    Ok(())
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exactly"), "len {edit_len}: {err}");
+            assert!(
+                shared.borrow().feature_writes.is_empty(),
+                "len {edit_len}: no write packet may be sent"
+            );
+        }
     }
 
     #[test]

@@ -14,9 +14,9 @@
  * already-implemented, read-back-verified commands; cmd 17 reset and the
  * other `→` writes stay blacklisted per AGENTS.md §2):
  *
- *   state.keymap        → cmd 3 `writeKeymap` per arg 0–7
- *                         (arg = layer&3 | system<<2 — all 4 layers ×
- *                         both system bits, matching `khub916_state`)
+ *   state.keymap        → cmd 3 `writeKeymap` per trusted arg 0–3 only;
+ *                         system args 4–7 in a file are skipped with an
+ *                         explicit report (garbled reads — keymap-guard)
  *   state.light_colors  → cmd 6 `writeCustomLightColors` (126 slots,
  *                         gaps filled from the live device)
  *   state.light_data_hex→ cmd 10 `writeLightData`
@@ -40,7 +40,9 @@ import {
   LIGHT_DATA_MAX,
   type Rgb,
 } from './proto/light.ts';
-import { MACRO_REGION_BYTES } from './proto/macro916.ts';
+import { MACRO_REGION_BYTES, parseMacroRegion } from './proto/macro916.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
+import { LIGHT_DATA_BYTES } from './proto/khub916.ts';
 import {
   FEATURE_PAYLOAD_BYTES,
   HEADER_LEN,
@@ -227,7 +229,9 @@ function planKeymap(
       bad.push(`key set '${argStr}' is not an integer 0..7`);
       continue;
     }
-    if (Array.isArray(raw)) {
+    if (arg >= 4) {
+      skipped.push(systemKeymapSkipReason(arg));
+    } else if (Array.isArray(raw)) {
       if (raw.length === 0) {
         skipped.push(`key set ${arg}: empty in the file — left unchanged`);
       } else {
@@ -257,6 +261,26 @@ function planKeymap(
     return null;
   }
 
+  // Whole-table writes: every imported set must be a complete
+  // 126..128-slot table and all sets must agree on length — a short
+  // set would zero-pad the tail on the wire (§Safety 6).
+  try {
+    let expectedLen: number | undefined;
+    for (const j of jobs) {
+      const table = guardKeymapBase(checked.values![j.arg] ?? [], {
+        arg: j.arg,
+        expectedLen,
+      });
+      expectedLen = table.length;
+      checked.values![j.arg] = table;
+    }
+  } catch (e) {
+    skipped.push(
+      `key assignments: ${e instanceof Error ? e.message : String(e)} — left unchanged`,
+    );
+    return null;
+  }
+
   if (!writer.writeKeymap) {
     skipped.push(`key assignments (${jobs.length} set(s)): ${PENDING}`);
     return null;
@@ -272,7 +296,7 @@ function planKeymap(
       let verified = true;
       for (const j of jobs) {
         const values = checked.values![j.arg] ?? [];
-        const out = await writeKeymap.call(writer, j.arg & 3, (j.arg >> 2) & 1, values);
+        const out = await writeKeymap.call(writer, j.arg & 3, 0, values);
         verified = verified && verifiedOf(out);
         done.push(`set ${(j.arg & 3) + 1}${verifiedOf(out) ? ' ✓' : ''}`);
       }
@@ -374,6 +398,22 @@ function planHexBlob(
   if (bytes.length > maxBytes) {
     skipped.push(
       `${what}: ${bytes.length} bytes in the file — the wire blob holds at most ${maxBytes}`,
+    );
+    return null;
+  }
+  if (method === 'writeMacroRegion') {
+    try {
+      parseMacroRegion(bytes); // malformed != empty — never write it
+    } catch (e) {
+      skipped.push(
+        `${what}: ${e instanceof Error ? e.message : String(e)} — left unchanged`,
+      );
+      return null;
+    }
+  }
+  if (method === 'writeLightData' && bytes.length !== LIGHT_DATA_BYTES) {
+    skipped.push(
+      `${what}: ${bytes.length} bytes in the file — a complete blob is exactly ${LIGHT_DATA_BYTES} — left unchanged`,
     );
     return null;
   }
@@ -567,7 +607,7 @@ export function planProfileImport(
     ...(fileCatalog ? { catalogModel: fileCatalog } : {}),
   }).reasons;
 
-  // ── Keymap (cmd 3 writes, args 0–7 = layer | system<<2) ──
+  // ── Keymap (cmd 3 writes, trusted args 0–3 only) ──
   const kmSection = planKeymap(state.keymap, w, skipped);
   if (kmSection) sections.push(kmSection);
 
@@ -629,6 +669,12 @@ export function planProfileImport(
           });
         }
       }
+    }
+  }
+
+  if (Array.isArray(state.keymap_skipped)) {
+    for (const note of state.keymap_skipped) {
+      if (typeof note === 'string') skipped.push(note);
     }
   }
 

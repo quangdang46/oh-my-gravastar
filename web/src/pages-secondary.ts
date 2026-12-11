@@ -42,6 +42,7 @@ import {
   type PlannedOp,
   type SnapshotSectionName,
 } from './safety/index.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
 import {
   planProfileImport,
   type ParsedImport,
@@ -132,8 +133,11 @@ export function snapshotToJson(snap: DeviceSnapshot): string {
 /**
  * Build a schema-v1 profile document for the connected khub916 device —
  * the web counterpart of `omg profile export --full` (crates/omg
- * profile.rs `khub916_state`). Reads keymaps for args 0–7 on demand;
- * per-section read failures land as `{"error": …}` like the Rust `sec()`.
+ * profile.rs `khub916_state`). Reads keymaps for trusted args 0–3 only
+ * (system args 4–7 read garbled — recorded in `keymap_skipped`, never
+ * exported as writable); per-section read failures land as
+ * `{"error": …}` like the Rust `sec()`. A short/inconsistent keymap
+ * read is an error section, not a writable table.
  */
 export async function buildProfileExport(): Promise<Record<string, unknown>> {
   const c = app.connected;
@@ -149,12 +153,19 @@ export async function buildProfileExport(): Promise<Record<string, unknown>> {
   };
 
   const keymap: Record<string, unknown> = {};
-  for (let arg = 0; arg < 8; arg++) {
-    keymap[String(arg)] = await sec(async () =>
-      (await c.session.keyValues(arg)).map(
+  const keymapSkipped = [4, 5, 6, 7].map((arg) => systemKeymapSkipReason(arg));
+  let expectedLen: number | undefined;
+  for (let arg = 0; arg < 4; arg++) {
+    keymap[String(arg)] = await sec(async () => {
+      const values = guardKeymapBase(await c.session.keyValues(arg), {
+        arg,
+        expectedLen,
+      });
+      expectedLen = values.length;
+      return values.map(
         (v) => `0x${(v >>> 0).toString(16).toUpperCase().padStart(8, '0')}`,
-      ),
-    );
+      );
+    });
   }
 
   const state = {
@@ -170,6 +181,7 @@ export async function buildProfileExport(): Promise<Record<string, unknown>> {
       };
     }),
     keymap,
+    keymap_skipped: keymapSkipped,
     profile: {
       bytes: snap.profile.raw.length,
       light_mode: snap.profile.lightMode,
@@ -278,7 +290,7 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
   const c = app.connected;
   const sections = p.sections;
   if (!c) return ['The keyboard disconnected — nothing was written.'];
-  const results: string[] = [];
+  const results: string[] = p.skipped.map((note) => `Skipped — ${note}`);
 
   // Model-mismatch override: the backup targets a different keyboard
   // model — require an explicit, informed confirm.
@@ -319,6 +331,9 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
     backupNote = missing.length
       ? ` Pre-write backup ${preSnap.id} is partial (no ${missing.join(', ')} captured).`
       : ` Pre-write backup ${preSnap.id} saved.`;
+    if (preSnap.skipped?.length) {
+      backupNote += ` Backup skipped: ${preSnap.skipped.join('; ')}.`;
+    }
   } catch (e) {
     results.push(
       `ABORTED before any write — could not save a backup: ${msg(e)}. ` +
@@ -411,6 +426,9 @@ export async function applyParsedImport(p: ParsedImport): Promise<string[]> {
                   .map((s) => `${s.section} (${s.detail ?? s.result})`),
                 ...rb.unavailable.map((u) => `${u.section} (${u.detail})`),
               ];
+              if (rb.skipped.length) {
+                results.push(`Rollback skipped — ${rb.skipped.join('; ')}`);
+              }
               if (stillBad.length === 0) {
                 results.push(
                   `Rolled back ${restored.length}/${rb.requested.length} section(s)` +
