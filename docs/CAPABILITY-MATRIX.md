@@ -56,7 +56,7 @@ Legend: ✅ live-verified · 🟡 code-tested · 🔵 code-verified only · ⚪ 
 | SOCD/RS snap-tap | ⚪ via advkey only | ⚪ | 🔵 | 🟡 `hk` modes | — | — |
 | Sleep timer / power saving | ✅ `set sleep`, `profile get` | 🟡 | 🔵 | 🟡 profile fields | — | 🟡 |
 | Profile export (schema v1) | ✅ `omg profile export` | 🟡 | 🔵 | ✅ export | ✅ export (read-only) | ✅ export |
-| Profile import / restore | ❌ export-only (no whole-profile mapping) | ❌ | ❌ | 🟡 `profile import` he-v2 | ❌ no write path | 🟡 import |
+| Profile import / restore | 🟡 `profile import` section-wise wired (keymap 0-3/profile/colours + full-export light/macro/adv; system args 4-7 never written) | ❌ skipped | ❌ skipped | 🟡 `profile import` he-v2 | ❌ no write path | 🟡 import |
 | Desired-state config apply (`omg config` + Web Custom config) | 🟡 keymap patch/replace, macros+binds, sleep_seconds — pre-write snapshot, per-section journal, `config rollback` with device-identity check (code-tested; no live apply evidence yet) | — (screen iface has own protocol id) | ❌ session gate refuses 916_wireLess | ⚪ schema-valid, apply-rejected (no lowering yet) | ❌ read-only | 🟡 settings/lighting replace |
 | Factory reset / firmware update | ⛔ blacklisted | ⛔ | ⛔ (cmd 6 not implemented, `wireless.rs:68`) | ⛔ `02 01/08/0A/10 02/02 0F 01/02 09`, cat `0x0C/0E/0F` | ⛔ no write path | ⛔ `05/06/09/31/B0–B7`, non-`WRITABLE` ranges |
 

@@ -127,7 +127,8 @@ enum Commands {
     /// Export captures every readable setting of all connected GravaStar
     /// devices (or the one selected by `--device`); import validates the
     /// file, matches devices by protocol + VID/PID, backs up the current
-    /// state, then applies writes. khub916 and sparkplayjoy are export-only.
+    /// state, then applies writes. khub916 wired, HE and mouse entries import;
+    /// khub916 wireless/screen and sparkplayjoy entries are skipped (unsupported).
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
@@ -6391,12 +6392,9 @@ fn backup_device(
     d: &DeviceInfo,
     backup_dir: &mut Option<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf> {
-    if backup_dir.is_none() {
-        *backup_dir = Some(backup_dir_slot());
-    }
-    let dir = backup_dir.as_ref().expect("set above");
-    std::fs::create_dir_all(dir)?;
-    let entry = export_device_entry(d, false);
+    // Full capture: a backup that omits the light-data/macro/adv
+    // sections cannot restore a whole-profile import.
+    let entry = export_device_entry(d, true);
     // Abort before any import write when the backup is incomplete.
     backup_entry_complete(&entry).map_err(|e| {
         anyhow::anyhow!(
@@ -6404,12 +6402,26 @@ fn backup_device(
             d.vid_pid()
         )
     })?;
+    write_backup_entry(d, &entry, backup_dir)
+}
+
+/// Persist one already-validated backup entry as a schema v1 document.
+fn write_backup_entry(
+    d: &DeviceInfo,
+    entry: &serde_json::Value,
+    backup_dir: &mut Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf> {
+    if backup_dir.is_none() {
+        *backup_dir = Some(backup_dir_slot());
+    }
+    let dir = backup_dir.as_ref().expect("set above");
+    std::fs::create_dir_all(dir)?;
     let doc = json!({
         "schema": profile::SCHEMA_VERSION,
         "exported_at": profile::utc_now(),
         "host": profile::host_name(),
         "purpose": "pre-import backup",
-        "devices": [entry],
+        "devices": [entry.clone()],
     });
     // Unique, never-overwriting filename (two identical devices in
     // one import, or a same-second rerun, must not clobber a backup).
@@ -6458,6 +6470,7 @@ fn import_entry(
     // ambiguity and requires --device.
     matching_entries_remaining: usize,
     dry_run: bool,
+    allow_unknown_model: bool,
     backup_dir: &mut Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value> {
     let protocol = entry["protocol"].as_str().unwrap_or("?");
@@ -6517,10 +6530,18 @@ fn import_entry(
     };
 
     match d.kind {
-        DeviceKind::Khub916Wired | DeviceKind::Khub916Wireless => Ok(json!({
+        DeviceKind::Khub916Wired => import_khub916(
+            &d,
+            state,
+            dry_run,
+            allow_unknown_model,
+            backup_dir,
+            &device_label,
+        ),
+        DeviceKind::Khub916Wireless => Ok(json!({
             "device": device_label,
             "status": "skipped",
-            "reason": profile::KHUB916_WRITE_SKIP,
+            "reason": profile::KHUB916_WIRELESS_WRITE_SKIP,
         })),
         DeviceKind::SparkPlayJoy => Ok(json!({
             "device": device_label,
@@ -6530,7 +6551,7 @@ fn import_entry(
         DeviceKind::Khub916Screen => Ok(json!({
             "device": device_label,
             "status": "skipped",
-            "reason": "khub916 screen interface is write-only; nothing to apply",
+            "reason": profile::KHUB916_SCREEN_WRITE_SKIP,
         })),
         DeviceKind::CompxMouse => import_mouse(&d, state, dry_run, backup_dir, &device_label),
         DeviceKind::HeKeyboardV2 => import_he(&d, state, dry_run, backup_dir, &device_label),
@@ -6626,6 +6647,116 @@ fn import_he(
     }))
 }
 
+/// Import one khub916 wired entry: plan (read-only diff), unknown-UUID
+/// gate, complete pre-import backup from the same session, then apply
+/// section-by-section. Wireless/screen entries never reach here.
+fn import_khub916(
+    d: &DeviceInfo,
+    state: &serde_json::Value,
+    dry_run: bool,
+    allow_unknown_model: bool,
+    backup_dir: &mut Option<std::path::PathBuf>,
+    label: &str,
+) -> Result<serde_json::Value> {
+    let mut link = d.open_link()?;
+    let report_id = khub::probe_report_id(&mut link)?;
+    let mut kb = khub::Khub916::new(Box::new(link), report_id);
+    kb.set_allow_unknown_model(allow_unknown_model);
+    let mut plan = profile::khub916_plan(&mut kb, state)?;
+    if dry_run {
+        return Ok(json!({
+            "device": label,
+            "status": "dry-run",
+            "partial": plan.incomplete(),
+            "changes": plan.changes(),
+            "notes": plan.notes(),
+            "sections": plan.sections_json(),
+        }));
+    }
+    if !plan.has_writes() {
+        let incomplete = plan.incomplete();
+        return Ok(json!({
+            "device": label,
+            "status": if incomplete { "partial" } else { "unchanged" },
+            "partial": incomplete,
+            "changes": plan.changes(),
+            "notes": plan.notes(),
+            "sections": plan.sections_json(),
+            "verified": !incomplete,
+        }));
+    }
+    // Unknown-UUID gate before the backup and before any write packet;
+    // --allow-unknown-model is distinct from --yes.
+    if let Err(e) = kb.ensure_writes_allowed() {
+        return Ok(json!({
+            "device": label,
+            "status": "error",
+            "error": format!("{e:#}"),
+            "changes": plan.changes(),
+            "notes": plan.notes(),
+            "sections": plan.sections_json(),
+            "verified": false,
+        }));
+    }
+    // Complete pre-import backup from the same session (full capture:
+    // light data, macro region and adv history included). An
+    // incomplete or unrestorable backup aborts before the first write.
+    let backup_state = match profile::khub916_state(&mut kb, true) {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(json!({
+                "device": label,
+                "status": "error",
+                "error": format!(
+                    "pre-import backup capture failed ({e:#}) — refusing to import without a restorable backup"
+                ),
+                "changes": plan.changes(),
+                "notes": plan.notes(),
+                "sections": plan.sections_json(),
+                "verified": false,
+            }));
+        }
+    };
+    let backup_entry = json!({
+        "protocol": profile::protocol_of(d.kind),
+        "vid": d.vid,
+        "pid": d.pid,
+        "usage_page": d.usage_page,
+        "usage": d.usage,
+        "model": d.product,
+        "profiles": [{ "name": "current", "state": backup_state }],
+    });
+    let backup_check = backup_entry_complete(&backup_entry)
+        .and_then(|()| profile::khub916_backup_restorable(&backup_entry["profiles"][0]["state"]));
+    if let Err(e) = backup_check {
+        return Ok(json!({
+            "device": label,
+            "status": "error",
+            "error": format!(
+                "pre-import backup for {} is incomplete ({e}) — refusing to import without a restorable backup",
+                d.vid_pid()
+            ),
+            "changes": plan.changes(),
+            "notes": plan.notes(),
+            "sections": plan.sections_json(),
+            "verified": false,
+        }));
+    }
+    let backup = write_backup_entry(d, &backup_entry, backup_dir)?;
+    profile::khub916_apply(&mut kb, &mut plan)?;
+    let incomplete = plan.incomplete();
+    Ok(json!({
+        "device": label,
+        "status": if incomplete { "partial" } else { "applied" },
+        "partial": incomplete,
+        "backup": backup,
+        "changes": plan.changes(),
+        "notes": plan.notes(),
+        "sections": plan.sections_json(),
+        "verified": plan.verified(),
+    }))
+}
+
 fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
     let dry_run = cli.dry_run;
     if dry_run && yes {
@@ -6670,6 +6801,7 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
             &mut candidates,
             matching_remaining,
             dry_run,
+            cli.allow_unknown_model,
             &mut backup_dir,
         ) {
             Ok(r) => r,
@@ -6688,7 +6820,14 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
             }
             Some("skipped") => any_skipped = true,
             Some("applied" | "unchanged" | "dry-run") => any_applied = true,
+            Some("partial") => {
+                any_applied = true;
+                any_error = true;
+            }
             _ => {}
+        }
+        if report["partial"].as_bool() == Some(true) {
+            any_error = true;
         }
         if report["verified"].as_bool() == Some(false) {
             any_error = true;
@@ -6719,6 +6858,16 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
                     for c in changes {
                         println!("    {}", c.as_str().unwrap_or("?"));
                     }
+                }
+            }
+            if let Some(sections) = r["sections"].as_array() {
+                for sec in sections {
+                    println!(
+                        "    [{}] {}: {}",
+                        sec["status"].as_str().unwrap_or("?"),
+                        sec["section"].as_str().unwrap_or("?"),
+                        sec["detail"].as_str().unwrap_or("?")
+                    );
                 }
             }
             if let Some(notes) = r["notes"].as_array() {
@@ -7133,6 +7282,10 @@ mod tests {
 
     #[test]
     fn import_consumes_candidates_and_requires_device_on_ambiguity() {
+        // Wireless entries match the khub916 protocol id and are
+        // skipped without opening a handle, so candidate consumption
+        // can be tested without hardware. (Wired entries now import
+        // and would try to open the fake path.)
         let dev = |path: &str| DeviceInfo {
             path: path.to_string(),
             vid: 0x258a,
@@ -7141,7 +7294,7 @@ mod tests {
             manufacturer: None,
             usage_page: 0xff00,
             usage: 0,
-            kind: DeviceKind::Khub916Wired,
+            kind: DeviceKind::Khub916Wireless,
         };
         let entry = json!({
             "protocol": "khub916", "vid": 0x258a, "pid": 0x010c,
@@ -7151,8 +7304,8 @@ mod tests {
         // Duplicate entries target distinct devices, in order.
         let mut candidates = vec![dev("/dev/hidraw3"), dev("/dev/hidraw4")];
         let mut backup_dir = None;
-        let r1 = import_entry(&entry, &mut candidates, 2, true, &mut backup_dir).unwrap();
-        let r2 = import_entry(&entry, &mut candidates, 1, true, &mut backup_dir).unwrap();
+        let r1 = import_entry(&entry, &mut candidates, 2, true, false, &mut backup_dir).unwrap();
+        let r2 = import_entry(&entry, &mut candidates, 1, true, false, &mut backup_dir).unwrap();
         assert!(
             r1["device"].as_str().unwrap().contains("/dev/hidraw3"),
             "{r1}"
@@ -7161,10 +7314,12 @@ mod tests {
             r2["device"].as_str().unwrap().contains("/dev/hidraw4"),
             "{r2}"
         );
+        assert_eq!(r1["status"], "skipped", "{r1}");
+        assert_eq!(r2["status"], "skipped", "{r2}");
         assert!(candidates.is_empty());
         // One entry, two matching devices: ambiguity, no silent pick.
         let mut candidates = vec![dev("/dev/hidraw3"), dev("/dev/hidraw4")];
-        let r = import_entry(&entry, &mut candidates, 1, true, &mut backup_dir).unwrap();
+        let r = import_entry(&entry, &mut candidates, 1, true, false, &mut backup_dir).unwrap();
         assert_eq!(r["status"], "error", "{r}");
         assert!(r["error"].as_str().unwrap().contains("--device"), "{r}");
         assert_eq!(candidates.len(), 2, "ambiguous match consumes nothing");

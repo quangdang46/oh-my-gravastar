@@ -237,7 +237,7 @@ separate editable *visual* layout layer.
 |---|---|---|
 | Multi-profile CRUD, switch | [missing] | device has fixed profile blob (cmd 132/4); no profile slots known for khub916 |
 | Per game/app/OS/user/work profiles | [missing] | — |
-| Full + section backup/restore | [partial] | `omg profile export/import` schema v1 — HE/mouse only for import; **khub916 export-only** (`crates/omg/src/profile.rs`, README) |
+| Full + section backup/restore | [partial] | `omg profile export/import` schema v1 — HE/mouse + khub916 wired section-wise import; wireless/screen/spark skipped (`crates/omg/src/profile.rs`, README) |
 | Compare, version history | [missing] | bead `th0` |
 | Auto-snapshot before write | [missing] | CLI `profile import` does snapshot to `~/.local/share/oh-my-gravastar/backups/`; **web UI does not** — bead `sid`/`th0` |
 | Import/export file | [shipped] | CLI + web config page (`snapshotToJson`, `pages-secondary.ts:97`) |

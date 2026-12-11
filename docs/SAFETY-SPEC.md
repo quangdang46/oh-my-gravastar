@@ -51,8 +51,9 @@ Every op is checked against the **capability registry**
   (e.g. advkey cmd-18 "sent but persistence unconfirmed").
 - Profile import additionally requires **model compatibility**: protocol +
   VID/PID + usage page match (existing behavior in `omg profile import`,
-  `crates/omg/src/profile.rs`); whole-profile import for khub916/SparkPlayJoy
-  is export-only until a mapping exists.
+  `crates/omg/src/profile.rs`); khub916 wired whole-profile import is
+  section-wise with a complete-backup gate, wireless/screen/SparkPlayJoy
+  entries are skipped.
 - Firmware/state checks: device must be in a writable state (not mid-stream,
   not already connected read-only); khub916 music/cmd-8 stream must be
   stopped and lighting restored before other light writes.
