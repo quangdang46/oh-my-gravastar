@@ -225,7 +225,7 @@ section('commitRemoveAdv — guarded whole-table write');
   await ed.commitRemoveAdv(ctx(10));
   check('keymap write sent once', recorded.keymapWrites.length === 1);
   const sent = recorded.keymapWrites[0] ?? [];
-  check('wire table padded to 128 slots', sent.length === 128);
+  check('wire table keeps exact device length (no zero-grow)', sent.length === 126);
   check('target slot zeroed', sent[10] === 0);
   check('other slots untouched', sent[4] === 0x0802_0000 && sent[5] === 0x0000_0004);
   check('status is not an error', app.statusError === false, app.status);

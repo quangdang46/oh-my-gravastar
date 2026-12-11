@@ -374,6 +374,17 @@ pub fn cmd(cli: &Cli, command: &Kb916Adv) -> Result<ExitCode> {
             // become the planning base.
             let blob = read_validated_blob(&mut kb)?;
             let keymap = kb.key_values(0)?;
+            // §Safety 6: the keymap half is a whole-table write that
+            // zero-pads to 128 slots — cross-check its length against a
+            // second arg (the Fn layer) before planning, so a truncated
+            // arg-0 read aborts here instead of wiping the tail slots.
+            // Opaque (unknown-tag, e.g. 0x08) bind targets are refused
+            // inside the planners (§Safety 7), still before any write.
+            let reference = kb.key_values(1)?;
+            advkey::validate_keymap_base(
+                &keymap,
+                (!reference.is_empty()).then_some(reference.len()),
+            )?;
             let plan = match command {
                 Kb916AdvSet::Mt {
                     key,

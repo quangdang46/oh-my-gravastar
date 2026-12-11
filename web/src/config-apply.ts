@@ -25,12 +25,19 @@ import type { DeviceSnapshot, SnapshotSectionName } from './safety/snapshots.ts'
 import {
   parseMacroRegion,
   buildMacroRegion,
+  MACRO_REGION_BYTES,
   parseStepsJson,
   macroKeyValue,
   type MacroEntry,
   type StepKind,
 } from './proto/macro916.ts';
-import { profileWithSleepSeconds, decodeKeyValue } from './proto/khub916.ts';
+import {
+  LIGHT_DATA_BYTES,
+  PROFILE_BYTES,
+  profileWithSleepSeconds,
+  decodeKeyValue,
+} from './proto/khub916.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
 import {
   COLOR_MODEL,
   CUSTOM_LIGHT_SLOTS,
@@ -146,6 +153,7 @@ export function configSemanticErrors(doc: Record<string, unknown>): string[] {
   if (km && typeof km === 'object') {
     const layer = typeof km.layer === 'number' ? km.layer : 0;
     const system = typeof km.system === 'number' ? km.system : 0;
+    if (system !== 0) errs.push(`keymap: ${systemKeymapSkipReason(keymapArg(layer, system))}`);
     const arg = keymapArg(layer, system);
     const entries = km.entries;
     if (Array.isArray(entries)) {
@@ -183,6 +191,9 @@ export function configSemanticErrors(doc: Record<string, unknown>): string[] {
       if (b && typeof b === 'object') {
         const layer = typeof b.layer === 'number' ? b.layer : 0;
         const system = typeof b.system === 'number' ? b.system : 0;
+        if (system !== 0) {
+          errs.push(`macros[${i}].bind: ${systemKeymapSkipReason(keymapArg(layer, system))}`);
+        }
         const key = typeof b.key === 'number' ? b.key : Number.MAX_SAFE_INTEGER;
         claim(keymapArg(layer, system), key, `macros[${i}].bind`);
       }
@@ -296,6 +307,23 @@ function keymapLayerSystem(km: Record<string, unknown>): { layer: number; system
   };
 }
 
+/**
+ * Guarded whole-table keymap base (§Safety 6): trusted arg 0–3 only,
+ * complete 126..128 slots, exact length cross-checked against a
+ * sibling trusted arg. Short/garbled reads throw before any write.
+ */
+async function guardedKeymapBase(
+  session: ConfigSession,
+  layer: number,
+  system: number,
+): Promise<number[]> {
+  const arg = keymapArg(layer, system);
+  if ((system & 1) !== 0) throw new Error(systemKeymapSkipReason(arg));
+  const values = guardKeymapBase(await session.keyValues(arg), { arg });
+  const reference = (await session.keyValues(arg ^ 1)).length;
+  return guardKeymapBase(values, { arg, expectedLen: reference });
+}
+
 /** Steps that cannot survive a region rebuild — mirrors the Rust
  *  `check_region_preservable` guard (StepKind::Other = numeric kind). */
 function hasOpaqueSteps(e: MacroEntry): string | null {
@@ -339,10 +367,7 @@ async function applyKeymapPatch(
     const idx = e.index as number;
     edits.set(idx, parseKeyValue(String(e.value)));
   }
-  const base = await session.keyValues(arg);
-  if (base.length === 0) {
-    throw new Error(`keymap read for arg ${arg} returned no entries — refusing to write`);
-  }
+  const base = await guardedKeymapBase(session, layer, system);
   const values = base.slice();
   for (const [idx, v] of edits) {
     if (idx >= values.length) {
@@ -363,10 +388,7 @@ async function applyKeymapReplace(
   const wants = ((km.values as unknown[] | undefined) ?? []).map((v) =>
     parseKeyValue(String(v)),
   );
-  const base = await session.keyValues(arg);
-  if (base.length === 0) {
-    throw new Error(`keymap read for arg ${arg} returned no entries — refusing to write`);
-  }
+  const base = await guardedKeymapBase(session, layer, system);
   if (wants.length !== base.length) {
     throw new Error(
       `keymap replace: config has ${wants.length} values but device reports ${base.length} slots`,
@@ -401,7 +423,12 @@ async function applyMacros(
   macros: Record<string, unknown>[],
 ): Promise<WriteOutcomeLike> {
   const raw = await session.macroRegion();
-  const entries = parseMacroRegion(raw);
+  if (raw.length !== MACRO_REGION_BYTES) {
+    throw new Error(
+      `macro region read ${raw.length} bytes, expected exactly ${MACRO_REGION_BYTES} — refusing to rebuild on a short base`,
+    );
+  }
+  const entries = parseMacroRegion(raw); // strict: malformed aborts pre-write
   const slots = resolveMacroIndices(macros, entries.length);
 
   // Two doc entries resolving to the same slot would overwrite each
@@ -467,7 +494,9 @@ async function applyMacros(
       const loops = typeof b.loop_count === 'number' ? b.loop_count : 0;
       if (loops < 1) throw new Error(`macros[${i}].bind: loop_count must be >= 1`);
       const arg = keymapArg(layer, system);
-      if (!argCache.has(arg)) argCache.set(arg, await session.keyValues(arg));
+      if (!argCache.has(arg)) {
+        argCache.set(arg, await guardedKeymapBase(session, layer, system));
+      }
       const base = argCache.get(arg)!;
       if (key >= base.length) {
         throw new Error(`macros[${i}].bind: key slot ${key} out of range`);
@@ -486,8 +515,10 @@ async function applyMacros(
 
   // binds: tag-3 keymap writes (macroKeyValue port of the vendor bind).
   for (const bp of bindPlans) {
-    const arg = keymapArg(bp.layer, bp.system);
-    const base = await session.keyValues(arg);
+    const base = await guardedKeymapBase(session, bp.layer, bp.system);
+    if (bp.key >= base.length) {
+      throw new Error(`macro bind key slot ${bp.key} out of range — nothing was sent`);
+    }
     const values = base.slice();
     values[bp.key] = bp.value;
     await session.writeKeymap(bp.layer, bp.system, values);
@@ -530,8 +561,23 @@ async function applyLighting(
     throw new Error('color_model must be 1 (monochrome) or 2 (mixing)');
   }
   const profile = await session.profile();
+  if (profile.raw.length !== PROFILE_BYTES) {
+    throw new Error(
+      `profile read ${profile.raw.length} bytes, expected exactly ${PROFILE_BYTES} — nothing was sent`,
+    );
+  }
   const lightBlob = await session.lightColorData();
+  if (lightBlob.length !== LIGHT_DATA_BYTES) {
+    throw new Error(
+      `light data read ${lightBlob.length} bytes, expected exactly ${LIGHT_DATA_BYTES} — nothing was sent`,
+    );
+  }
   const customNow = await session.customLightColors();
+  if (customNow.length !== CUSTOM_LIGHT_SLOTS) {
+    throw new Error(
+      `custom colours read ${customNow.length} slots, expected exactly ${CUSTOM_LIGHT_SLOTS} — nothing was sent`,
+    );
+  }
   const current = decodeLightState(profile.raw);
   if (current === null) {
     throw new Error('khub916 profile too short to decode light state');

@@ -48,7 +48,7 @@ function baseInput(over: Partial<ConfigStateInput> = {}): ConfigStateInput {
     pid: 268,
     usagePage: 65280,
     profile: fakeProfile(),
-    keyValues: [0x00000029, 0x00000035, 0x0000002b],
+    keyValues: Array.from({ length: 126 }, (_, i) => [0x29, 0x35, 0x2b][i] ?? 0),
     layer: 0,
     system: 0,
     macroRegion: null,

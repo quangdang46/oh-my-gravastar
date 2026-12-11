@@ -47,9 +47,11 @@ import {
   ADV_BLOB_BYTES,
   advKeyWritePacket,
   keyConfigurationWritePacket,
-  normalizeBlob,
 } from './proto/advkey916.ts';
 import { buildLightDataPacket, CUSTOM_LIGHT_SLOTS, type Rgb } from './proto/light.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from './keymap-guard.ts';
+import { parseMacroRegion as parseMacroEntries } from './proto/macro916.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES } from './proto/khub916.ts';
 import { GIF_FRAME_BYTES, gifFramePacket } from './proto/music.ts';
 
 // ── Device identity tables (spec §1, `Ts` table) ───────────────────────
@@ -170,10 +172,13 @@ export class Khub916Session {
    */
   writesBlocked = false;
 
-  constructor(
-    private readonly device: HIDDevice,
-    private readonly reportId: number,
-  ) {}
+  private readonly device: HIDDevice;
+  private readonly reportId: number;
+
+  constructor(device: HIDDevice, reportId: number) {
+    this.device = device;
+    this.reportId = reportId;
+  }
 
   get isPoisoned(): boolean {
     return this.poisoned;
@@ -320,56 +325,50 @@ export class Khub916Session {
   }
 
   /**
-   * Write the keymap (cmd 3, tags 248/1). `layer`/`system` pack into
-   * `arg = layer & 3 | (system & 1) << 2`. `values` is the u32 BE key
-   * list — at most 128; shorter lists are zero padded exactly like the
-   * vendor `formatKeyPayload` (see `keymapWritePacket`).
-   *
-   * Verify: re-reads cmd 131 with the same arg; every slot must match
-   * (missing tail entries count as 0). A mismatch throws — the session
-   * is *not* poisoned (the write landed, the data differs).
+   * Write the keymap (cmd 3, tags 248/1) for a trusted arg 0–3.
+   * `values` must be a complete 126..128-slot table; system args 4–7
+   * and short tables are refused before any byte is sent. Verify:
+   * cmd-131 read-back must match exactly (same length, same values).
    */
   async writeKeymap(layer: number, system: number, values: readonly number[]): Promise<WriteOutcome> {
     const arg = (layer & 3) | ((system & 1) << 2);
-    await this.configWrite(keymapWritePacket(layer, system, values));
-    const back = await this.keyValues(arg);
-    if (back.length > KEYMAP_ENTRIES) {
-      throw new Error('the keyboard returned an unexpected key list');
+    if ((system & 1) !== 0) {
+      // Args 4–7 read back garbled (byte-rotated) — never write them.
+      throw new Error(systemKeymapSkipReason(arg));
     }
-    // Compare zero-padded to the full 128-slot table: devices report
-    // only their populated slot count (K1 Pro: 126).
-    const matches = Array.from({ length: KEYMAP_ENTRIES }, (_, i) =>
-      (values[i] ?? 0) === (back[i] ?? 0),
-    ).every(Boolean);
-    if (!matches) {
+    // Whole-table write: only a complete 126..128-slot table may be sent;
+    // a short list would zero-pad the tail on the wire (§Safety 6).
+    const table = guardKeymapBase(values, { arg });
+    await this.configWrite(keymapWritePacket(layer, system, table));
+    const back = await this.keyValues(arg);
+    // Exact verify — no zero-padding either side before comparing: a
+    // short read-back is a failed verify, not a match.
+    if (back.length !== table.length || back.some((v, i) => v !== table[i])) {
       throw new Error('the key change was not saved — the keyboard did not confirm it');
     }
     return { command: CMD.keymapWrite, verified: true };
   }
 
   /**
-   * Write the macro region (cmd 5, tags `len&0xFF`/0 — vendor header
-   * `[5,0,0,1,0,len,0]`). `data` is the assembled region (see
-   * `buildMacroRegion`); it is zero-padded to the vendor's fixed
-   * 512-byte payload exactly like `setKeyBoardMacroIndependent` /
-   * `deleteKeyBoardMacroKey`.
-   *
-   * Verify: cmd-133 read-back, zero-padded/truncated to 512 bytes, must
-   * equal the sent payload. A mismatch throws without poisoning.
+   * Write the macro region (cmd 5). `data` is the assembled region
+   * (see `buildMacroRegion`); it is strict-parsed before sending and
+   * zero-padded to the vendor's fixed 512-byte wire payload. Verify:
+   * cmd-133 read-back must equal the sent 512-byte payload exactly.
    */
   async writeMacroRegion(data: Uint8Array): Promise<WriteOutcome> {
     if (data.length === 0 || data.length > 512) {
       throw new Error(`the macro data has an invalid size (${data.length} bytes)`);
     }
+    // Strict parse before any byte is sent: malformed != empty (§Safety 6).
+    parseMacroEntries(data);
     const payload = new Uint8Array(512);
     payload.set(data);
     await this.configWrite(macroWritePacket(data));
     const back = await this.macroRegion();
-    // Compare zero-padded to the fixed 512-byte region: the read may
-    // return fewer bytes (trailing zeros trimmed) — pad it the same way.
-    const backPad = new Uint8Array(512);
-    backPad.set(back.subarray(0, 512));
-    if (!bytesEqual(backPad, payload)) {
+    // Exact verify against the full 512-byte wire payload — the read-back
+    // is never zero-padded/truncated into a match (macroRegion() itself
+    // pins the read to exactly 512 bytes).
+    if (!bytesEqual(back, payload)) {
       throw new Error('the macros were not saved — the keyboard did not confirm it');
     }
     return { command: CMD.macroWrite, verified: true };
@@ -383,8 +382,10 @@ export class Khub916Session {
    * equal the sent bytes.
    */
   async writeProfile(profile: Uint8Array): Promise<WriteOutcome> {
-    if (profile.length === 0 || profile.length > FEATURE_PAYLOAD_BYTES - HEADER_LEN) {
-      throw new Error(`the saved settings have an invalid size (${profile.length} bytes)`);
+    if (profile.length !== PROFILE_BYTES) {
+      throw new Error(
+        `the saved settings have an invalid size (${profile.length} bytes, expected ${PROFILE_BYTES})`,
+      );
     }
     await this.configWrite(buildPacket(CMD.profileWrite, 0x00, 0x80, 0x00, profile));
     const back = await this.profile();
@@ -423,15 +424,19 @@ export class Khub916Session {
   }
 
   /**
-   * Write the per-mode light colour blob (wired cmd 10). `data` is the
-   * full ~483-byte blob from `lightColorData()`, typically modified via
-   * `withGroupColor`. Verify: cmd-138 read-back must reproduce `data` as
-   * a prefix (the device may pad/normalise the tail).
+   * Write the per-mode light colour blob (wired cmd 10). `data` must
+   * be the full 483-byte blob from `lightColorData()`. Verify: cmd-138
+   * read-back must equal `data` exactly (no prefix/pad tolerance).
    */
   async writeLightData(data: Uint8Array): Promise<WriteOutcome> {
+    if (data.length !== LIGHT_DATA_BYTES) {
+      throw new Error(
+        `the lighting data has an invalid size (${data.length} bytes, expected ${LIGHT_DATA_BYTES})`,
+      );
+    }
     await this.configWrite(buildLightDataPacket(data));
     const back = await this.lightColorData();
-    if (back.length < data.length || !bytesEqual(back.slice(0, data.length), data)) {
+    if (!bytesEqual(back, data)) {
       throw new Error('the lighting settings were not saved — the keyboard did not confirm it');
     }
     return { command: CMD.lightDataWrite, verified: true };
@@ -487,7 +492,7 @@ export class Khub916Session {
   /**
    * SOCD/MT/TGL history blob (cmd 146, tags 0/2 — vendor
    * `getKeyboardAdvancedKey`). Returns the raw payload; use
-   * `normalizeBlob` (proto/advkey916.ts) for a fixed 512-byte view.
+   * Callers must require exactly 512 bytes (`normalizeBlob` throws otherwise).
    */
   async advKeyConfig(): Promise<Uint8Array> {
     return this.query(CMD.advKeyRead, 0x00, 0x00, 0x02);
@@ -511,10 +516,11 @@ export class Khub916Session {
       throw new Error(`the advanced-key data has an invalid size (${blob.length} bytes)`);
     }
     await this.configWrite(advKeyWritePacket(blob));
-    const want = normalizeBlob(blob);
     let back = await this.advKeyConfig();
     for (let attempt = 0; attempt <= 10; attempt++) {
-      if (bytesEqual(normalizeBlob(back), want)) {
+      // Full-blob compare only: a short read-back is unverified, never
+      // zero-padded into a match.
+      if (back.length === ADV_BLOB_BYTES && bytesEqual(back, blob)) {
         return { command: CMD.advKeyWrite, verified: true };
       }
       if (attempt === 10) break;
@@ -528,38 +534,25 @@ export class Khub916Session {
   /**
    * Write the keymap through the vendor `sendKeyConfiguration` header
    * `[3,0,0,1,0,0,2]` — arg 0, tags 0/2 — used by every adv-key set
-   * operation (distinct from `writeKeymap`'s 248/1 header). `values` is
-   * the u32 BE key list (≤128, zero-padded, `5A A5` end marker).
-   *
-   * Verify: cmd-131 read-back on the same 0/2 channel
-   * (`keyConfiguration`) must match zero-padded to 128 entries. Same
-   * async-commit caveat as the cmd-18 history write: poll briefly
-   * before declaring a mismatch; a mismatch throws without poisoning.
+   * operation. `values` must be a complete 126..128-slot table.
+   * Verify: cmd-131 read-back on the same 0/2 channel must match
+   * exactly (same length; no zero-pad compare), polling briefly for
+   * the async commit. A mismatch throws without poisoning.
    */
   async writeKeyConfiguration(values: readonly number[]): Promise<WriteOutcome> {
-    if (values.length === 0 || values.length > KEYMAP_ENTRIES) {
-      throw new Error(
-        `advanced-key save needs between 1 and ${KEYMAP_ENTRIES} values, got ${values.length}`,
-      );
+    // Whole-table write on the arg-0 channel: complete table only.
+    const table = guardKeymapBase(values, { arg: 0 });
+    await this.configWrite(keyConfigurationWritePacket(table));
+    // Expected read-back = `table` exactly, except when it fills all 128
+    // slots the wire `5A A5` marker overwrites slot 127's low half.
+    const want = table.slice();
+    if (want.length === KEYMAP_ENTRIES) {
+      want[KEYMAP_ENTRIES - 1] =
+        (((want[KEYMAP_ENTRIES - 1] ?? 0) & 0xffff_0000) | 0x5aa5) >>> 0;
     }
-    await this.configWrite(keyConfigurationWritePacket(values));
-    // Expected read-back = `values` zero-padded to KEYMAP_ENTRIES with
-    // the same `5A A5` trailer the write payload carries (bytes
-    // 510/511 land inside u32 index 127). Port of advkey.rs.
-    const want = new Array<number>(KEYMAP_ENTRIES).fill(0);
-    values.forEach((v, i) => {
-      want[i] = v >>> 0;
-    });
-    want[KEYMAP_ENTRIES - 1] = ((want[KEYMAP_ENTRIES - 1] ?? 0) & 0xffff_0000 | 0x5aa5) >>> 0;
     for (let attempt = 0; attempt <= 10; attempt++) {
       const back = await this.keyConfiguration();
-      if (back.length > KEYMAP_ENTRIES) {
-        throw new Error(
-          `the keyboard returned an unexpected advanced-key reply (${back.length} bytes)`,
-        );
-      }
-      const matches = want.every((w, i) => w === (back[i] ?? 0));
-      if (matches) {
+      if (back.length === want.length && want.every((w, i) => w === back[i])) {
         return { command: CMD.keymapWrite, verified: true };
       }
       if (attempt === 10) break;

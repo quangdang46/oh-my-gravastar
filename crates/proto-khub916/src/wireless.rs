@@ -780,19 +780,17 @@ impl Khub916Wireless {
         })
     }
 
-    /// Write the per-mode light colour blob (cmd 9): the ~480 B blob padded
-    /// to 512 B → always 37 chunks; last-chunk marker `8` and the last
-    /// chunk's data bytes 2..4 are overwritten with `5A A5` (JS
-    /// `I[6]=90, I[7]=165` — inside an otherwise all-zero tail chunk).
-    /// Verify: cmd 73 read-back prefix equals `data`.
+    /// Write the per-mode light colour blob (cmd 9): the full
+    /// [`crate::light::LIGHT_DATA_BYTES`]-byte blob padded to 512 B →
+    /// always 37 chunks; last-chunk marker `8` and the last chunk's data
+    /// bytes 2..4 are overwritten with `5A A5` (JS `I[6]=90, I[7]=165` —
+    /// inside an otherwise all-zero tail chunk). Any other length is
+    /// refused before a chunk is sent (§Safety 6 whole-table base).
+    /// Verify: cmd 73 read-back equals `data` in full
+    /// ([`crate::light::light_data_readback_matches`]; zero chunk padding
+    /// past the blob is the only tolerated tail).
     pub fn write_light_color_data(&mut self, data: &[u8]) -> Result<WriteOutcome> {
-        if data.is_empty() || data.len() > KEYMAP_ENTRIES * 4 {
-            bail!(
-                "916_wireLess light data write needs 1..={} bytes, got {}",
-                KEYMAP_ENTRIES * 4,
-                data.len()
-            );
-        }
+        crate::light::validate_light_data_base(data)?;
         let mut payload = vec![0u8; KEYMAP_ENTRIES * 4];
         payload[..data.len()].copy_from_slice(data);
         self.with_retries(|s| {
@@ -801,7 +799,7 @@ impl Khub916Wireless {
                 body[7] = 0xA5; // packet byte 7 = data byte 3
             })?;
             let back = s.light_color_data()?;
-            if back.len() < data.len() || back[..data.len()] != data[..] {
+            if !crate::light::light_data_readback_matches(data, &back) {
                 bail!("916_wireLess light data write not verified: read-back differs");
             }
             Ok(WriteOutcome {
@@ -1207,26 +1205,19 @@ mod tests {
 
     #[test]
     fn light_data_write_marker_and_patch() {
-        // 480-byte blob padded to 512 → 37 chunks; last marker 8 and the
-        // last chunk's data bytes 2..4 = 5A A5 (body bytes 6..8).
-        let data = vec![0x77u8; 480];
-        // Read-back: return the same 480 bytes (35 packets of 14 = 490 ≥480
-        // → expected=480? light_color_data passes None → needs `total`
-        // reports all present. Provide ceil(480/14)=35 packets? Reassembly
-        // total comes from the FIRST response report's byte1; we control it.
-        // Use total=35, indices 0..34 carrying 480 bytes (34*14=476, last
-        // carries 4 + pad → contiguous 480 bytes exactly? 35 packets ×14 =
-        // 490 payload bytes; assembled = 490 bytes incl. padding. Our verify
-        // compares back[..480] == data → ok since padding is zeros after
-        // byte 480? No — data is 480 bytes; payload beyond 480 in the last
-        // report is zeros, and back.len()=490 ≥480, prefix matches.
+        // Full 483-byte blob padded to 512 → 37 chunks; last marker 8 and
+        // the last chunk's data bytes 2..4 = 5A A5 (body bytes 6..8).
+        let data = vec![0x77u8; crate::light::LIGHT_DATA_BYTES];
+        // Read-back: ceil(483/14)=35 packets reassemble to 490 bytes —
+        // the blob plus 7 zero padding bytes, which full-equality verify
+        // tolerates (a non-zero tail would fail; see light.rs tests).
         let mut incoming = Vec::new();
         let total = 35u8;
         for i in 0..35usize {
             let start = i * 14;
-            let end = (start + 14).min(480);
+            let end = (start + 14).min(data.len());
             let mut p = [0u8; 14];
-            if start < 480 {
+            if start < data.len() {
                 p[..end - start].copy_from_slice(&data[start..end]);
             }
             incoming.push(report(total, i as u8, &p));
@@ -1289,6 +1280,11 @@ mod tests {
             .is_err());
         assert!(kb.write_adv_key_history(&[0u8; 513]).is_err());
         assert!(kb.write_light_color_data(&[0u8; 513]).is_err());
+        // Short light-data base: refused before any chunk (§Safety 6).
+        let sent_before = state.lock().unwrap().sent.len();
+        assert!(kb.write_light_color_data(&[0u8; 462]).is_err());
+        assert!(kb.write_light_color_data(&[]).is_err());
+        assert_eq!(state.lock().unwrap().sent.len(), sent_before);
     }
 
     #[test]

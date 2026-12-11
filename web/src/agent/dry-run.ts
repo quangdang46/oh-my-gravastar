@@ -226,7 +226,7 @@ const SNAPSHOT_SECTION_WRITES: Record<
   keymap: [
     {
       method: 'writeKeymap',
-      detail: 'keymap: one writeKeymap per stored keymap set (args 0–7)',
+      detail: 'keymap: one writeKeymap per stored trusted keymap set (args 0–3; args 4–7 skipped)',
     },
   ],
   lighting: [
@@ -259,11 +259,17 @@ function predictRestoreSnapshot(
       // planRestore emits one writeKeymap per stored arg — an empty
       // record produces zero writes.
       const args = Object.keys(snap.sections.keymap);
-      if (args.length === 0) continue;
+      const trusted = args.filter((a) => Number(a) >= 0 && Number(a) <= 3);
+      const skippedArgs = args.filter((a) => Number(a) >= 4 && Number(a) <= 7);
+      if (trusted.length === 0 && skippedArgs.length === 0) continue;
       out.push({
         method: 'writeKeymap',
         section: 'keymap',
-        detail: `keymap: restore ${args.length} stored keymap set(s) (${args.join(',')})`,
+        detail:
+          `keymap: restore ${trusted.length} stored trusted keymap set(s) (${trusted.join(',')})` +
+          (skippedArgs.length
+            ? `; skipped system arg(s) ${skippedArgs.join(',')} (garbled reads, never written)`
+            : ''),
       });
       continue;
     }

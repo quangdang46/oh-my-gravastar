@@ -13,7 +13,7 @@
  * - cmd-134/6 custom per-key colours = 126 slots in R/G/B planes.
  */
 
-import { CUSTOM_LIGHT_ENTRIES, FEATURE_PAYLOAD_BYTES, HEADER_LEN } from './khub916.ts';
+import { CUSTOM_LIGHT_ENTRIES, FEATURE_PAYLOAD_BYTES, HEADER_LEN, LIGHT_DATA_BYTES, PROFILE_BYTES } from './khub916.ts';
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -143,8 +143,10 @@ export function withLightMode(
   if (speed > 20 || bright > 20) {
     throw new Error('khub916 light mode: speed/brightness must be ≤ 20 (vendor limit)');
   }
-  if (profileRaw.length < 11) {
-    throw new Error(`khub916 profile too short for light mode: ${profileRaw.length} bytes`);
+  if (profileRaw.length !== PROFILE_BYTES) {
+    throw new Error(
+      `khub916 profile: ${profileRaw.length} bytes, expected exactly ${PROFILE_BYTES} — refusing a short base`,
+    );
   }
   const v = profileRaw.slice();
   v[9] = (mode & 0xff00) >> 8;
@@ -212,6 +214,11 @@ export function groupColor(blob: Uint8Array, mode: number): Rgb | null {
  * silently no-ops; callers treat null as "mode has no colour").
  */
 export function withGroupColor(blob: Uint8Array, mode: number, color: Rgb): Uint8Array | null {
+  if (blob.length !== LIGHT_DATA_BYTES) {
+    throw new Error(
+      `khub916 light data: ${blob.length} bytes, expected exactly ${LIGHT_DATA_BYTES} — refusing a short base`,
+    );
+  }
   const out = blob.slice();
   const off = mode * LIGHT_GROUP_STRIDE;
   if (off + LIGHT_GROUP_COLOR_LEN > out.length) return null;
@@ -377,6 +384,11 @@ export function buildCustomColors(
       to: spec.to,
     });
   } else {
+    if (current.length !== CUSTOM_LIGHT_SLOTS) {
+      throw new Error(
+        `custom colours base has ${current.length} slots, expected exactly ${CUSTOM_LIGHT_SLOTS} — refusing to zero-pad a short table`,
+      );
+    }
     out = current.map((c) => ({ ...c }));
   }
   if (spec.entries !== undefined) {
@@ -400,6 +412,9 @@ export function buildCustomColors(
       }
       out[idx] = parseColor(e.color, `keys.entries[${i}].color`);
     }
+  }
+  if (out.length !== CUSTOM_LIGHT_SLOTS || out.some((c) => c === undefined)) {
+    throw new Error(`custom colours table is incomplete (${out.length} slots) — nothing was sent`);
   }
   return out;
 }

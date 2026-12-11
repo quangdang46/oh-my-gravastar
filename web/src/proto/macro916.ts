@@ -180,6 +180,9 @@ function u16le(b: Uint8Array, i: number): number {
  * `nibble = b0 >> 4`, `duration = (b0&15)<<16 | b1<<8 | b2`, `usage = b3`.
  */
 export function decodeStep(b: Uint8Array, i = 0): MacroStep {
+  if (!Number.isInteger(i) || i < 0 || i + 4 > b.length) {
+    throw new Error(`malformed macro step: need 4 bytes at offset ${i}, region has ${b.length}`);
+  }
   const b0 = b[i] ?? 0;
   const nibble = b0 >> 4;
   // Vendor action map {0:0,1:0,8:1,9:1,2:0,10:1} — everything else → 0.
@@ -201,65 +204,118 @@ export function decodeStep(b: Uint8Array, i = 0): MacroStep {
 }
 
 /**
- * Parse the raw cmd-133 region into macro entries. Mirrors the vendor
- * `extractPossibleHeaders` scan exactly: `r = u16le(region[0..2])` is the
- * header-table length; headers are read while `s+3 < r`, a header is
- * accepted only when `len>0 && len<10000 && offset>=r && offset<len(region)
- * && offset+len<=len(region)` (scan stops at the first rejected header),
- * then bodies are consumed sequentially from `r`.
+ * Parse the raw cmd-133 region into macro entries — STRICT (§Safety 6/7).
  *
- * An all-zero or empty region yields `[]` — the vendor treats it as "no
- * macros". Malformed entries are decoded leniently rather than failing
- * the whole region.
+ * Layout: `r = u16le(region[0..2])` is the header-table length; exactly
+ * `r/4` headers follow, bodies are concatenated sequentially from `r`
+ * (each header offset must name that sequential position), and every
+ * byte after the last body must be zero padding.
+ *
+ * An all-zero region (≥4 bytes — the 512-byte wire form or the 4-byte
+ * assembled empty table) is the ONLY "no macros" shape and yields `[]`.
+ * Anything else malformed — empty/short/oversize region, bad header
+ * table, implausible or non-sequential header, truncated body, name
+ * length past the body, zero bytes or invalid UTF-8 in a name, a step
+ * tail that is not a multiple of 4, non-zero trailing bytes — THROWS.
+ * Malformed must never parse as empty/lossy: a rebuild on that base
+ * would silently wipe or rewrite the stored macros. Callers that
+ * rebuild/apply must let the throw abort before any write; display
+ * callers surface it as an error/warning.
  */
 export function parseMacroRegion(region: Uint8Array): MacroEntry[] {
-  if (region.length < 4) return [];
+  if (region.length === 0) {
+    throw new Error('malformed macro region: empty read (0 bytes) — not a trustworthy base');
+  }
+  if (region.length > MACRO_REGION_BYTES) {
+    throw new Error(
+      `malformed macro region: ${region.length} bytes exceeds the ${MACRO_REGION_BYTES}-byte region`,
+    );
+  }
+  if (region.every((b) => b === 0)) {
+    if (region.length < 4) {
+      throw new Error(`malformed macro region: ${region.length}-byte all-zero read is truncated`);
+    }
+    return [];
+  }
+  if (region.length < 4) {
+    throw new Error(`malformed macro region: ${region.length} bytes is too short for a header`);
+  }
   const r = u16le(region, 0);
-  if (r < 4 || r > region.length || r % 4 !== 0) return [];
-  // Header scan (vendor: break on first invalid header).
+  if (r < 4 || r > region.length || r % 4 !== 0) {
+    throw new Error(
+      `malformed macro region: header-table length ${r} (region ${region.length} bytes)`,
+    );
+  }
   const headers: [number, number][] = []; // (offset, length)
-  let s = 0;
-  while (s + 3 < r) {
+  for (let s = 0; s < r; s += 4) {
     const off = u16le(region, s);
     const len = u16le(region, s + 2);
-    const plausible =
-      len > 0 &&
-      len < MAX_ENTRY_LEN &&
-      off >= r &&
-      off < region.length &&
-      off + len <= region.length;
-    if (plausible) {
-      headers.push([off, len]);
-      s += 4;
-    } else {
-      break;
+    if (len === 0 || len >= MAX_ENTRY_LEN || off < r || off + len > region.length) {
+      throw new Error(
+        `malformed macro region: header ${s / 4} offset ${off} length ${len} ` +
+          `does not fit the ${region.length}-byte region`,
+      );
     }
+    headers.push([off, len]);
   }
-  // Bodies are consumed sequentially from `r`, ignoring `offset` for
-  // positioning (vendor `a.slice(o, o+len)`), exactly like the JS.
   const out: MacroEntry[] = [];
   let o = r;
-  for (const [, len] of headers) {
-    if (o + len > region.length) break;
-    const body = region.subarray(o, o + len);
+  for (let i = 0; i < headers.length; i++) {
+    const [off, len] = headers[i]!;
+    if (off !== o) {
+      throw new Error(
+        `malformed macro region: header ${i} offset ${off}, expected sequential body at ${o}`,
+      );
+    }
+    out.push(decodeBody(region.subarray(o, o + len), i));
     o += len;
-    out.push(decodeBody(body));
+  }
+  for (let i = o; i < region.length; i++) {
+    if (region[i] !== 0) {
+      throw new Error(
+        `malformed macro region: non-zero trailing byte at ${i} after the last macro body`,
+      );
+    }
   }
   return out;
 }
 
-/** Decode one entry body `[nameLen][name][steps…]` (lenient on truncation). */
-function decodeBody(body: Uint8Array): MacroEntry {
-  if (body.length === 0) return { name: '', steps: [] };
+/** Decode one entry body `[nameLen][name][steps…]` — strict: the name
+ *  must fit, contain no zero bytes, and be valid UTF-8 that re-encodes
+ *  byte-identical (no stripping, no lossy replacement); the step tail
+ *  must be a whole number of 4-byte steps. */
+function decodeBody(body: Uint8Array, index: number): MacroEntry {
+  if (body.length === 0) {
+    throw new Error(`malformed macro entry ${index}: empty body`);
+  }
   const nameLen = body[0] ?? 0;
-  const nameBytes = body.subarray(1, Math.min(body.length, 1 + nameLen));
-  // Vendor strips zero bytes before the UTF-8 decode.
-  const cleaned = nameBytes.filter((b) => b !== 0);
-  const name = new TextDecoder('utf-8', { fatal: false }).decode(cleaned);
-  const stepsStart = 1 + nameLen;
-  const stepsRaw = stepsStart <= body.length ? body.subarray(stepsStart) : new Uint8Array(0);
+  if (1 + nameLen > body.length) {
+    throw new Error(
+      `malformed macro entry ${index}: name length ${nameLen} exceeds body ${body.length} bytes`,
+    );
+  }
+  const nameBytes = body.subarray(1, 1 + nameLen);
+  if (nameBytes.includes(0)) {
+    throw new Error(`malformed macro entry ${index}: name contains a zero byte`);
+  }
+  let name: string;
+  try {
+    name = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(nameBytes);
+  } catch {
+    throw new Error(`malformed macro entry ${index}: name is not valid UTF-8`);
+  }
+  const reEncoded = new TextEncoder().encode(name);
+  if (reEncoded.length !== nameBytes.length || reEncoded.some((b, i) => b !== nameBytes[i])) {
+    throw new Error(`malformed macro entry ${index}: name does not round-trip as UTF-8`);
+  }
+  const stepsRaw = body.subarray(1 + nameLen);
+  if (stepsRaw.length % 4 !== 0) {
+    throw new Error(
+      `malformed macro entry ${index}: ${stepsRaw.length} step bytes is not a multiple of 4`,
+    );
+  }
   const steps: MacroStep[] = [];
-  for (let i = 0; i + 3 < stepsRaw.length; i += 4) {
+  for (let i = 0; i < stepsRaw.length; i += 4) {
     steps.push(decodeStep(stepsRaw, i));
   }
   return { name, steps };
@@ -273,28 +329,48 @@ function decodeBody(body: Uint8Array): MacroEntry {
  * Other nibble) writes it verbatim and ignores `action`.
  */
 export function encodeStep(step: MacroStep): Uint8Array {
-  if (step.action > 1) {
+  if (!Number.isInteger(step.action) || step.action < 0 || step.action > 1) {
     throw new Error(`macro step action must be 0 or 1, got ${step.action}`);
   }
-  if (step.delayMs > MAX_STEP_DURATION) {
+  if (!Number.isInteger(step.delayMs) || step.delayMs < 0 || step.delayMs > MAX_STEP_DURATION) {
     throw new Error(
       `macro step delay ${step.delayMs} ms exceeds 20-bit max ${MAX_STEP_DURATION}`,
     );
   }
+  if (!Number.isInteger(step.usage) || step.usage < 0 || step.usage > 0xff) {
+    throw new Error(`macro step usage must be a byte 0..255, got ${step.usage}`);
+  }
   const base = kindBase(step.kind);
   const nibble = base === null ? (step.kind as number) : base + step.action * 8;
+  if (!Number.isInteger(nibble) || nibble < 0 || nibble > 0x0f) {
+    throw new Error(`macro step kind nibble must be 0..15, got ${String(step.kind)}`);
+  }
   const d = step.delayMs;
   return new Uint8Array([
     ((nibble & 0x0f) << 4) | ((d >> 16) & 0x0f),
     (d >> 8) & 0xff,
     d & 0xff,
-    step.usage & 0xff,
+    step.usage,
   ]);
+}
+
+/** UTF-8 name bytes, rejecting names that cannot round-trip (zero
+ *  bytes, lone surrogates TextEncoder would lossily replace). */
+function encodeMacroName(name: string): Uint8Array {
+  if (name.includes('\0')) {
+    throw new Error('macro name contains a zero byte — it cannot round-trip');
+  }
+  const bytes = new TextEncoder().encode(name);
+  const back = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (back !== name) {
+    throw new Error('macro name is not well-formed Unicode — it cannot round-trip as UTF-8');
+  }
+  return bytes;
 }
 
 /** Body length: 1 (nameLen) + name bytes + 4·steps. */
 export function entryBodyLen(e: MacroEntry): number {
-  const nameLen = new TextEncoder().encode(e.name).length;
+  const nameLen = encodeMacroName(e.name).length;
   if (nameLen > 0xff) {
     throw new Error(`macro name too long: ${nameLen} bytes (max 255)`);
   }
@@ -312,11 +388,11 @@ export function entryBodyLen(e: MacroEntry): number {
  * [`padMacroRegion`].
  */
 export function buildMacroRegion(entries: MacroEntry[]): Uint8Array {
+  if (entries.length === 0) return new Uint8Array(4); // assembled empty table
   // Validate + encode bodies first.
   const bodies: Uint8Array[] = [];
-  const enc = new TextEncoder();
   for (const e of entries) {
-    const nameBytes = enc.encode(e.name);
+    const nameBytes = encodeMacroName(e.name);
     if (nameBytes.length > 0xff) {
       throw new Error(`macro name too long: ${nameBytes.length} bytes (max 255)`);
     }

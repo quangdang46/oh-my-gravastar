@@ -18,7 +18,21 @@ export const FEATURE_PAYLOAD_BYTES = 519;
 /** Echoed request header length; payload starts right after it. */
 export const HEADER_LEN = 7;
 export const KEYMAP_ENTRIES = 128;
+/**
+ * Populated keymap slots on the live-verified K1 Pro (504 payload bytes;
+ * docs/protocol-khub916.md §5/§8). A complete read is 126..128 entries —
+ * anything shorter is a truncated/garbled whole-table base (§Safety 6),
+ * never a table to zero-pad. Exact length is additionally cross-checked
+ * against a sibling arg wherever a write is built on the read.
+ */
+export const KEYMAP_MIN_ENTRIES = 126;
 export const CUSTOM_LIGHT_ENTRIES = 126;
+/** Profile/config blob size (cmd 132, live-verified 128 B). */
+export const PROFILE_BYTES = 128;
+/** Light-data blob size (cmd 138: 23 mode groups × 21 B). */
+export const LIGHT_DATA_BYTES = 483;
+/** Macro region wire size (cmd 133 full-size response payload). */
+export const MACRO_REGION_WIRE_BYTES = 512;
 
 /** Wired query opcodes (decimal values from spec §6). */
 export const CMD = {
@@ -192,10 +206,17 @@ export function parsePower(p: Uint8Array): PowerInfo {
   return { percent: p[0] ?? 0, flags: p[1] ?? 0 };
 }
 
-/** Parse cmd-131 payload: N × u32 big-endian key values. */
+/** Parse cmd-131 payload: 126..128 × u32 big-endian key values. Short
+ *  payloads are rejected, not zero-grown (§Safety 6). */
 export function parseKeyValues(p: Uint8Array): number[] {
   if (p.length % 4 !== 0) {
     throw new Error(`khub916 keymap: payload ${p.length} bytes not a multiple of 4`);
+  }
+  if (p.length < KEYMAP_MIN_ENTRIES * 4 || p.length > KEYMAP_ENTRIES * 4) {
+    throw new Error(
+      `khub916 keymap: payload ${p.length} bytes — a complete table is ` +
+        `${KEYMAP_MIN_ENTRIES * 4}..${KEYMAP_ENTRIES * 4} bytes, refusing a short/garbled read`,
+    );
   }
   const out: number[] = [];
   for (let i = 0; i + 3 < p.length; i += 4) {
@@ -214,17 +235,16 @@ export interface ProfileInfo {
   sleepSeconds: number | null;
 }
 
-/** Wrap the cmd-132 profile/config blob (~128 B). */
+/** Wrap the cmd-132 profile/config blob (exactly 128 B — a short blob
+ *  must never become the base of a whole-blob profile write). */
 export function parseProfile(raw: Uint8Array): ProfileInfo {
-  let lightMode: number | null = null;
-  if (raw.length >= 11) {
-    lightMode = raw[9] !== 0 ? ((raw[9] ?? 0) << 8) | (raw[10] ?? 0) : (raw[10] ?? 0);
+  if (raw.length !== PROFILE_BYTES) {
+    throw new Error(
+      `khub916 profile: payload ${raw.length} bytes, expected exactly ${PROFILE_BYTES} — refusing a short/garbled read`,
+    );
   }
-  return {
-    raw,
-    lightMode,
-    sleepSeconds: raw.length > 24 ? (raw[24] ?? null) : null,
-  };
+  const lightMode = raw[9] !== 0 ? ((raw[9] ?? 0) << 8) | (raw[10] ?? 0) : (raw[10] ?? 0);
+  return { raw, lightMode, sleepSeconds: raw[24] ?? null };
 }
 
 /**
@@ -235,8 +255,10 @@ export function parseProfile(raw: Uint8Array): ProfileInfo {
  * u8. Pure function; the caller owns the cmd-4 write + read-back verify.
  */
 export function profileWithSleepSeconds(raw: Uint8Array, seconds: number): Uint8Array {
-  if (raw.length <= 24) {
-    throw new Error(`khub916 profile too short for sleep field: ${raw.length} bytes`);
+  if (raw.length !== PROFILE_BYTES) {
+    throw new Error(
+      `khub916 profile: ${raw.length} bytes, expected exactly ${PROFILE_BYTES} — refusing a short base`,
+    );
   }
   if (!Number.isInteger(seconds) || seconds < 0 || seconds > 255) {
     throw new Error(`khub916 sleep seconds out of range: ${seconds}`);
@@ -259,8 +281,10 @@ export interface LightColor {
  * Parse cmd-134 payload: 378 bytes = 126 R + 126 G + 126 B plane bytes.
  */
 export function parseCustomLightColors(p: Uint8Array): LightColor[] {
-  if (p.length < CUSTOM_LIGHT_ENTRIES * 3) {
-    throw new Error(`khub916 custom light: short payload ${p.length} bytes`);
+  if (p.length !== CUSTOM_LIGHT_ENTRIES * 3) {
+    throw new Error(
+      `khub916 custom light: payload ${p.length} bytes, expected exactly ${CUSTOM_LIGHT_ENTRIES * 3}`,
+    );
   }
   const out: LightColor[] = [];
   for (let i = 0; i < CUSTOM_LIGHT_ENTRIES; i++) {
@@ -280,6 +304,11 @@ export function parseCustomLightColors(p: Uint8Array): LightColor[] {
  * `mode*21`). Returned raw — layout interpretation is stubbed in the MVP.
  */
 export function parseLightColorData(p: Uint8Array): Uint8Array {
+  if (p.length !== LIGHT_DATA_BYTES) {
+    throw new Error(
+      `khub916 light data: payload ${p.length} bytes, expected exactly ${LIGHT_DATA_BYTES} — refusing a short/garbled read`,
+    );
+  }
   return p.slice();
 }
 
@@ -288,6 +317,11 @@ export function parseLightColorData(p: Uint8Array): Uint8Array {
  * with `proto/macro916.ts::parseMacroRegion` (spec §6).
  */
 export function parseMacroRegion(p: Uint8Array): Uint8Array {
+  if (p.length !== MACRO_REGION_WIRE_BYTES) {
+    throw new Error(
+      `khub916 macro region: payload ${p.length} bytes, expected exactly ${MACRO_REGION_WIRE_BYTES} — refusing a short/garbled read`,
+    );
+  }
   return p.slice();
 }
 

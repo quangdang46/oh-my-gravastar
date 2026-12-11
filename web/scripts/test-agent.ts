@@ -26,7 +26,7 @@ import {
   type DeviceContext,
 } from '../src/agent/index.ts';
 import { memoryStorage, SnapshotStore, type SnapshotSource } from '../src/safety/index.ts';
-import { buildMacroRegion, type MacroEntry } from '../src/proto/macro916.ts';
+import { buildMacroRegion, padMacroRegion, type MacroEntry } from '../src/proto/macro916.ts';
 import type { WriteOutcomeLike } from '../src/safety/transaction.ts';
 
 let failures = 0;
@@ -114,7 +114,7 @@ function mockSession(opts: { failWrites?: string[] } = {}): {
       b[42] = 255; // mode-2 group colour offset (2*21)
       return b;
     },
-    macroRegion: async () => buildMacroRegion(MACRO_ENTRIES),
+    macroRegion: async () => padMacroRegion(buildMacroRegion(MACRO_ENTRIES)),
     advKeyConfig: async () => new Uint8Array(512),
     keyConfiguration: async () => new Array<number>(128).fill(0),
     writeKeymap: rec('writeKeymap') as AgentSession['writeKeymap'],
@@ -580,9 +580,9 @@ section('validator — capability / policy / conflicts / storage');
   // Snapshot existence: capture one, then ask for a bogus id.
   const store = new SnapshotStore(memoryStorage());
   const src: SnapshotSource = {
-    keyValues: async () => [1, 2],
-    lightColorData: async () => new Uint8Array(4),
-    customLightColors: async () => [],
+    keyValues: async () => Array.from({ length: 126 }, () => 1),
+    lightColorData: async () => new Uint8Array(483),
+    customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
     profile: async () => ({ raw: new Uint8Array(128) }),
     macroRegion: async () => new Uint8Array(512),
   };
@@ -1035,11 +1035,11 @@ section('executor — dry-run / approval / transaction');
   // restore_snapshot end-to-end through planRestore.
   const store = new SnapshotStore(memoryStorage());
   const src: SnapshotSource = {
-    keyValues: async (arg) => [0x1000 + arg, 0x5aa5],
-    lightColorData: async () => new Uint8Array([1, 2, 3, 4]),
+    keyValues: async (arg) => Array.from({ length: 126 }, (_, i) => (i === 0 ? 0x1000 + arg : 0)),
+    lightColorData: async () => new Uint8Array(483),
     customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 1, g: 2, b: 3 })),
     profile: async () => ({ raw: new Uint8Array(128).fill(7) }),
-    macroRegion: async () => new Uint8Array(512).fill(9),
+    macroRegion: async () => new Uint8Array(512),
   };
   const snap = await store.capture(src, 'before');
   const ctx = await khubContext(store);
@@ -1051,7 +1051,7 @@ section('executor — dry-run / approval / transaction');
   const res = await executePlan(plan, { session, context: ctx, snapshots: store, approve: approveAll });
   check('restore executes', res.ok === true, res.errors.join(';'));
   check('restore wrote keymap + macro only',
-    calls.filter((c) => c.name === 'writeKeymap').length === 8 &&
+    calls.filter((c) => c.name === 'writeKeymap').length === 4 &&
       calls.filter((c) => c.name === 'writeMacroRegion').length === 1 &&
       !calls.some((c) => c.name === 'writeProfile'),
     calls.map((c) => c.name).join(','));
@@ -1061,9 +1061,9 @@ section('executor — dry-run / approval / transaction');
   // Dry-run of a restore still expands sections but writes nothing.
   const store = new SnapshotStore(memoryStorage());
   const src: SnapshotSource = {
-    keyValues: async () => [1],
-    lightColorData: async () => new Uint8Array(4),
-    customLightColors: async () => [],
+    keyValues: async () => Array.from({ length: 126 }, () => 1),
+    lightColorData: async () => new Uint8Array(483),
+    customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
     profile: async () => ({ raw: new Uint8Array(128) }),
     macroRegion: async () => new Uint8Array(512),
   };
@@ -1156,9 +1156,9 @@ section('dry-run report — predicted writes');
   // supplied; without one it reports generically.
   const store = new SnapshotStore(memoryStorage());
   const src: SnapshotSource = {
-    keyValues: async () => [1, 2],
-    lightColorData: async () => new Uint8Array(4),
-    customLightColors: async () => [],
+    keyValues: async () => Array.from({ length: 126 }, () => 1),
+    lightColorData: async () => new Uint8Array(483),
+    customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
     profile: async () => ({ raw: new Uint8Array(128) }),
     macroRegion: async () => new Uint8Array(512),
   };
@@ -1173,7 +1173,7 @@ section('dry-run report — predicted writes');
   const restore = withStore.ops[0];
   check('restore report ok', withStore.ok === true, withStore.validation.errors.join(';'));
   const kmWrite = restore?.writes.find((w) => w.method === 'writeKeymap');
-  check('restore expands keymap args', kmWrite?.detail.includes('8 stored keymap set'), kmWrite?.detail);
+  check('restore expands keymap args', kmWrite?.detail.includes('4 stored trusted keymap set'), kmWrite?.detail);
   check(
     'restore predicts light+macro+profile writes',
     ['writeLightData', 'writeMacroRegion', 'writeProfile'].every((m) =>

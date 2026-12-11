@@ -762,13 +762,30 @@ impl HeKeyboard {
         VIDS.contains(&vid) && PIDS.contains(&pid) && usage_page == USAGE_PAGE
     }
 
-    /// Sends a request and returns the answer whose first `match_len` bytes echo the request.
+    /// Sends a request and returns the answer whose first `match_len`
+    /// bytes echo the request.
+    ///
+    /// `match_len` only identifies the reply; it is NOT a length
+    /// guarantee. `min_reply_len` is the fail-closed floor (AGENTS.md
+    /// safety §6): every call site derives it from the highest byte it
+    /// (or its parser) actually consumes — or, for write acks that
+    /// consume nothing, from the request length, since the echo mirrors
+    /// the request layout (as `set_higher_key`'s echo parsing already
+    /// assumes). Replies are documented as 64-byte reports
+    /// (docs/protocol-he-v2.md, transport table), so a shorter matching
+    /// reply means a truncated/broken transport: it is an immediate
+    /// error, never zero-padded into a plausible read-modify-write
+    /// base, and never retried (retrying would re-send a write whose
+    /// ack was merely short). Only a missing/non-matching reply is
+    /// retried, as before.
     fn request_matching(
         &mut self,
         payload: &[u8],
         timeout_ms: u64,
         match_len: usize,
+        min_reply_len: usize,
     ) -> Result<[u8; 64]> {
+        debug_assert!(min_reply_len >= match_len && min_reply_len <= 64);
         let mut pkt = [0u8; 64];
         let n = payload.len().min(64);
         pkt[..n].copy_from_slice(&payload[..n]);
@@ -781,6 +798,14 @@ impl HeKeyboard {
                 |r| r.len() >= match_len && r[..match_len] == pkt[..match_len],
             )?;
             if let Some(r) = answer {
+                ensure!(
+                    r.len() >= min_reply_len,
+                    "short reply to {:02x} {:02x}: got {} bytes, need at least {} (refusing to zero-pad)",
+                    pkt[0],
+                    pkt[1],
+                    r.len(),
+                    min_reply_len
+                );
                 let mut out = [0u8; 64];
                 let m = r.len().min(64);
                 out[..m].copy_from_slice(&r[..m]);
@@ -790,20 +815,26 @@ impl HeKeyboard {
         Err(NoAnswer(format!("{:02x} {:02x}", pkt[0], pkt[1])).into())
     }
 
-    /// Request matched on category and command.
-    fn request(&mut self, payload: &[u8], timeout_ms: u64) -> Result<[u8; 64]> {
-        self.request_matching(payload, timeout_ms, 2)
+    /// Request matched on category and command; `min_reply_len` as in
+    /// [`Self::request_matching`].
+    fn request(
+        &mut self,
+        payload: &[u8],
+        timeout_ms: u64,
+        min_reply_len: usize,
+    ) -> Result<[u8; 64]> {
+        self.request_matching(payload, timeout_ms, 2, min_reply_len)
     }
 
-    fn req(&mut self, payload: &[u8]) -> Result<[u8; 64]> {
-        self.request(payload, 600)
+    fn req(&mut self, payload: &[u8], min_reply_len: usize) -> Result<[u8; 64]> {
+        self.request(payload, 600, min_reply_len)
     }
 
     // ── Device ─────────────────────────────────────────────────────────
 
     pub fn info(&mut self) -> Result<KeyboardInfo> {
-        let proto = self.req(&[DEVICE, 1])?;
-        let d = self.req(&[DEVICE, 2])?;
+        let proto = self.req(&[DEVICE, 1], 4)?; // proto[2], proto[3]
+        let d = self.req(&[DEVICE, 2], 45)?; // fields to 16, build time 29..45
         let ts: String = d[29..]
             .iter()
             .take_while(|&&b| b != 0)
@@ -837,7 +868,7 @@ impl HeKeyboard {
     pub fn key_slots(&mut self) -> Result<Vec<KeySlot>> {
         let mut slots = Vec::new();
         for row in 0..8u8 {
-            let d = self.req(&[LAYOUT, KEY_LAYOUT_STYLE, row])?;
+            let d = self.req(&[LAYOUT, KEY_LAYOUT_STYLE, row], 45)?; // 21 x u16 from byte 3
             if d[2] == 0xff {
                 break;
             }
@@ -848,7 +879,7 @@ impl HeKeyboard {
 
     /// 16-bit keycodes of one matrix row (21 columns).
     pub fn key_codes(&mut self, layer: u8, row: u8) -> Result<[u16; 21]> {
-        let d = self.req(&[LAYOUT, KEY_ROW_READ, layer, row])?;
+        let d = self.req(&[LAYOUT, KEY_ROW_READ, layer, row], 46)?; // 21 x u16 from byte 4
         Ok(std::array::from_fn(|i| rd16(&d, 4 + 2 * i)))
     }
 
@@ -859,14 +890,14 @@ impl HeKeyboard {
         for &c in codes {
             ensure!(!keycode_blacklisted(c), "keycode {c:#06x} is blacklisted");
         }
-        self.req(&key_row_write_packet(layer, row, codes))
-            .map(|_| ())
+        let pkt = key_row_write_packet(layer, row, codes);
+        self.req(&pkt, pkt.len()).map(|_| ()) // ack must echo the row
     }
 
     /// Reads the keycode of a single key (`03 03`).
     /// Hardware-unverified: inferred from the vendor JS.
     pub fn key_code(&mut self, layer: u8, row: u8, col: u8) -> Result<u16> {
-        let d = self.request_matching(&[LAYOUT, KEY_CODE_READ, layer, row, col], 600, 5)?;
+        let d = self.request_matching(&[LAYOUT, KEY_CODE_READ, layer, row, col], 600, 5, 7)?; // rd16(5)
         Ok(rd16(&d, 5))
     }
 
@@ -878,8 +909,8 @@ impl HeKeyboard {
             !keycode_blacklisted(code),
             "keycode {code:#06x} is blacklisted"
         );
-        self.req(&key_code_write_packet(layer, row, col, code))
-            .map(|_| ())
+        let pkt = key_code_write_packet(layer, row, col, code);
+        self.req(&pkt, pkt.len()).map(|_| ())
     }
 
     /// Factory-default keycodes of one row for a system/function
@@ -892,7 +923,7 @@ impl HeKeyboard {
         row: u8,
     ) -> Result<DefaultKeyLayout> {
         ensure!(system < 16 && func < 16, "system/func must fit a nibble");
-        let d = self.request_matching(&default_layout_packet(system, func, row), 600, 4)?;
+        let d = self.request_matching(&default_layout_packet(system, func, row), 600, 4, 46)?; // 21 x u16 from byte 4
         Ok(DefaultKeyLayout {
             system: d[2] >> 4,
             func: d[2] & 15,
@@ -904,33 +935,33 @@ impl HeKeyboard {
     // ── Global ─────────────────────────────────────────────────────────
 
     pub fn report_rates(&mut self) -> Result<Vec<u8>> {
-        let d = self.req(&[GLOBAL, REPORT_RATE, READ_LIST])?;
+        let d = self.req(&[GLOBAL, REPORT_RATE, READ_LIST], 20)?; // count + up to 16 ids from byte 4
         let n = (d[3] as usize).min(16);
         Ok(d[4..4 + n].to_vec())
     }
 
     pub fn report_rate(&mut self) -> Result<u8> {
-        Ok(self.req(&[GLOBAL, REPORT_RATE, READ])?[3])
+        Ok(self.req(&[GLOBAL, REPORT_RATE, READ], 4)?[3])
     }
 
     /// The keyboard restarts afterwards and may drop off the bus before answering.
     pub fn set_report_rate(&mut self, id: u8) -> Result<()> {
-        match self.request(&[GLOBAL, REPORT_RATE, WRITE, id], 800) {
+        match self.request(&[GLOBAL, REPORT_RATE, WRITE, id], 800, 4) {
             Err(e) if e.is::<NoAnswer>() => Ok(()),
             other => other.map(|_| ()),
         }
     }
 
     pub fn profile_count(&mut self) -> Result<u8> {
-        Ok(self.req(&[GLOBAL, CONFIG, READ_LIST])?[3])
+        Ok(self.req(&[GLOBAL, CONFIG, READ_LIST], 4)?[3])
     }
 
     pub fn profile(&mut self) -> Result<u8> {
-        Ok(self.req(&[GLOBAL, CONFIG, READ])?[3])
+        Ok(self.req(&[GLOBAL, CONFIG, READ], 4)?[3])
     }
 
     pub fn set_profile(&mut self, index: u8) -> Result<()> {
-        self.request(&[GLOBAL, CONFIG, WRITE, index], 1500)?;
+        self.request(&[GLOBAL, CONFIG, WRITE, index], 1500, 4)?;
         // The firmware reloads the profile; give it a moment before reading again.
         sleep(Duration::from_millis(1500));
         Ok(())
@@ -938,20 +969,20 @@ impl HeKeyboard {
 
     /// 0 = Windows, 1 = macOS.
     pub fn system(&mut self) -> Result<u8> {
-        Ok(self.req(&[GLOBAL, SYSTEM, READ])?[3])
+        Ok(self.req(&[GLOBAL, SYSTEM, READ], 4)?[3])
     }
 
     pub fn set_system(&mut self, value: u8) -> Result<()> {
-        self.req(&[GLOBAL, SYSTEM, WRITE, value]).map(|_| ())
+        self.req(&[GLOBAL, SYSTEM, WRITE, value], 4).map(|_| ())
     }
 
     /// Finest rapid-trigger step in millimetres.
     pub fn rt_precision(&mut self) -> Result<f32> {
-        Ok(self.req(&[GLOBAL, RT_PRECISION, 0])?[3] as f32 / 1000.0)
+        Ok(self.req(&[GLOBAL, RT_PRECISION, 0], 4)?[3] as f32 / 1000.0)
     }
 
     pub fn lighting_areas(&mut self) -> Result<Vec<LightingArea>> {
-        let d = self.req(&[GLOBAL, LIGHTING_AREAS, 0])?;
+        let d = self.req(&[GLOBAL, LIGHTING_AREAS, 0], 58)?; // count + up to 14 x 4-byte areas from byte 4
         Ok((0..(d[3] as usize).min(14))
             .map(|i| LightingArea {
                 index: d[4 + 4 * i],
@@ -962,24 +993,25 @@ impl HeKeyboard {
 
     /// Lighting sleep timeout in minutes (0 = never).
     pub fn lighting_sleep(&mut self) -> Result<u16> {
-        Ok(rd16(&self.req(&[GLOBAL, LIGHTING_SLEEP, 1])?, 3))
+        Ok(rd16(&self.req(&[GLOBAL, LIGHTING_SLEEP, 1], 5)?, 3))
     }
 
     pub fn set_lighting_sleep(&mut self, minutes: u16) -> Result<()> {
         let [lo, hi] = u16le(minutes);
-        self.req(&[GLOBAL, LIGHTING_SLEEP, 0, lo, hi]).map(|_| ())
+        self.req(&[GLOBAL, LIGHTING_SLEEP, 0, lo, hi], 5)
+            .map(|_| ())
     }
 
     /// Start (true) or finish (false) travel calibration.
     pub fn calibration(&mut self, start: bool) -> Result<()> {
-        self.request(&[GLOBAL, CALIBRATION, if start { 0 } else { 1 }], 2000)
+        self.request(&[GLOBAL, CALIBRATION, if start { 0 } else { 1 }], 2000, 3)
             .map(|_| ())
     }
 
     /// Macro storage capacity (`02 0E 00`). Query this before allocating
     /// macro ids. Hardware-unverified: inferred from the vendor JS.
     pub fn macro_space_info(&mut self) -> Result<MacroSpaceInfo> {
-        let d = self.req(&[GLOBAL, MACRO_SPACE_INFO, 0])?;
+        let d = self.req(&[GLOBAL, MACRO_SPACE_INFO, 0], 6)?; // d[3], rd16(4)
         Ok(MacroSpaceInfo {
             macro_count: d[3],
             macro_number: rd16(&d, 4),
@@ -989,19 +1021,20 @@ impl HeKeyboard {
     // ── Performance ────────────────────────────────────────────────────
 
     pub fn key_perf(&mut self, row: u8, col: u8) -> Result<KeyPerf> {
-        let d = self.req(&[PERFORMANCE, 1, row, col])?;
+        let d = self.req(&[PERFORMANCE, 1, row, col], 27)?; // parse_key_perf reads to rd16(25)
         Ok(parse_key_perf(&d))
     }
 
     pub fn set_key_perf(&mut self, row: u8, col: u8, p: &KeyPerf) -> Result<()> {
-        self.req(&key_perf_packet(row, col, p)).map(|_| ())
+        let pkt = key_perf_packet(row, col, p);
+        self.req(&pkt, pkt.len()).map(|_| ())
     }
 
     /// Live travel of every key in a matrix row (mm) and whether each key is
     /// currently actuated. Used for the travel display while keys are pressed.
     pub fn live_row(&mut self, row: u8) -> Result<[(f32, bool); 21]> {
-        let travel = self.request_matching(&[PERFORMANCE, 3, 1, row], 300, 4)?;
-        let status = self.request_matching(&[PERFORMANCE, 3, 3, row], 300, 4)?;
+        let travel = self.request_matching(&[PERFORMANCE, 3, 1, row], 300, 4, 46)?; // 21 x u16 from byte 4
+        let status = self.request_matching(&[PERFORMANCE, 3, 3, row], 300, 4, 46)?; // 21 x u16 from byte 4
         Ok(std::array::from_fn(|i| {
             (mm(&travel, 4 + 2 * i), rd16(&status, 4 + 2 * i) != 0)
         }))
@@ -1016,7 +1049,7 @@ impl HeKeyboard {
     /// (`HK_NONE`…`HK_RS`). The reply's own mode byte selects the decode,
     /// matching the driver.
     pub fn higher_key(&mut self, row: u8, col: u8, mode: u8) -> Result<HigherKeyConfig> {
-        let d = self.request_matching(&[HIGHER_KEY, HK_READ, row, col, mode], 600, 5)?;
+        let d = self.request_matching(&[HIGHER_KEY, HK_READ, row, col, mode], 600, 5, 21)?; // worst-case mode DKS: parse_higher_key reads to mm(19)
         parse_higher_key(&d)
             .ok_or_else(|| anyhow::anyhow!("unknown higher-key reply mode {}", d[4]))
     }
@@ -1038,7 +1071,7 @@ impl HeKeyboard {
         }
         let mut out = Vec::new();
         for pkt in higher_key_packets(row, col, params) {
-            let d = self.req(&pkt)?;
+            let d = self.req(&pkt, pkt.len())?; // echo layout == write packet; parse reads all of it
             out.push(
                 parse_higher_key(&d)
                     .ok_or_else(|| anyhow::anyhow!("unknown higher-key reply mode {}", d[4]))?,
@@ -1054,7 +1087,7 @@ impl HeKeyboard {
 
     /// Reads the mode header of macro slot `id` (`07 01`).
     pub fn macro_mode(&mut self, id: u8) -> Result<MacroMode> {
-        let d = self.request_matching(&[MACRO, MACRO_MODE_READ, id], 600, 3)?;
+        let d = self.request_matching(&[MACRO, MACRO_MODE_READ, id], 600, 3, 9)?; // reads to d[8]
         Ok(MacroMode {
             macro_id: d[2],
             valid: d[3] == 1,
@@ -1066,13 +1099,14 @@ impl HeKeyboard {
 
     /// Writes the mode header of macro slot `id` (`07 02`).
     pub fn set_macro_mode(&mut self, m: &MacroMode) -> Result<()> {
-        self.req(&macro_mode_packet(m)).map(|_| ())
+        let pkt = macro_mode_packet(m);
+        self.req(&pkt, pkt.len()).map(|_| ())
     }
 
     /// Reads one page (up to 15 actions) of macro `id` at `offset`
     /// (`07 03`).
     pub fn macro_data(&mut self, id: u8, offset: u8) -> Result<MacroPage> {
-        let d = self.request_matching(&[MACRO, MACRO_DATA_READ, id, offset], 600, 4)?;
+        let d = self.request_matching(&[MACRO, MACRO_DATA_READ, id, offset], 600, 4, 64)?; // 15 x u32 from byte 4 fills the report
         Ok(parse_macro_page(&d))
     }
 
@@ -1082,13 +1116,13 @@ impl HeKeyboard {
     /// Hardware-unverified: inferred from the vendor JS.
     pub fn set_macro_data(&mut self, id: u8, offset: u8, actions: &[MacroAction]) -> Result<()> {
         let pkt = macro_data_packet(id, offset, actions)?;
-        self.req(&pkt).map(|_| ())
+        self.req(&pkt, pkt.len()).map(|_| ())
     }
 
     // ── Lighting ───────────────────────────────────────────────────────
 
     pub fn lighting(&mut self, area: u8) -> Result<LightingBase> {
-        let d = self.req(&[LIGHTING, READ, area, 0])?;
+        let d = self.req(&[LIGHTING, READ, area, 0], 10)?; // reads to d[9]
         Ok(LightingBase {
             on: d[4] != 0,
             mode: d[5],
@@ -1100,24 +1134,27 @@ impl HeKeyboard {
     }
 
     pub fn set_lighting(&mut self, area: u8, l: &LightingBase) -> Result<()> {
-        self.req(&[
-            LIGHTING,
-            WRITE,
-            area,
-            0,
-            l.on as u8,
-            l.mode,
-            l.brightness,
-            l.speed,
-            l.direction,
-            l.color_index,
-        ])
+        self.req(
+            &[
+                LIGHTING,
+                WRITE,
+                area,
+                0,
+                l.on as u8,
+                l.mode,
+                l.brightness,
+                l.speed,
+                l.direction,
+                l.color_index,
+            ],
+            10,
+        )
         .map(|_| ())
     }
 
     /// The 8 preset colours a lighting mode can pick from (wire order B, G, R, H).
     pub fn palette(&mut self, area: u8) -> Result<Vec<Rgb>> {
-        let d = self.req(&[LIGHTING, READ, area, 1])?;
+        let d = self.req(&[LIGHTING, READ, area, 1], 35)?; // 8 x (B,G,R,H) from byte 4, reads to d[34]
         Ok((0..8)
             .map(|i| Rgb {
                 b: d[4 + 4 * i],
@@ -1132,7 +1169,7 @@ impl HeKeyboard {
         for c in colors.iter().take(8) {
             pkt.extend_from_slice(&[c.b, c.g, c.r, 0]);
         }
-        self.req(&pkt).map(|_| ())
+        self.req(&pkt, pkt.len()).map(|_| ())
     }
 }
 
@@ -1851,6 +1888,181 @@ mod tests {
             assert!(kb.set_higher_key(0, 0, &p).is_err());
             assert!(shared.borrow().written.is_empty());
         }
+    }
+
+    /// A reply of `len` bytes whose first bytes echo `prefix` (the rest
+    /// zero) — a truncated echo, down to prefix-only.
+    fn short_reply(prefix: &[u8], len: usize) -> Vec<u8> {
+        let mut r = vec![0u8; len];
+        let n = prefix.len().min(len);
+        r[..n].copy_from_slice(&prefix[..n]);
+        r
+    }
+
+    #[test]
+    fn short_replies_error_instead_of_zero_padding() {
+        // (call, matching prefix, short lengths incl. prefix-only and
+        // one below the per-command minimum)
+        type Call = fn(&mut HeKeyboard) -> Result<()>;
+        let cases: &[(Call, &[u8], &[usize])] = &[
+            // keymap row: 21 x u16 from byte 4, min 46
+            (
+                |kb| kb.key_codes(0, 1).map(|_| ()),
+                &[LAYOUT, KEY_ROW_READ, 0, 1],
+                &[2, 4, 20, 45],
+            ),
+            // geometry row: 21 x u16 from byte 3, min 45
+            (
+                |kb| kb.key_slots().map(|_| ()),
+                &[LAYOUT, KEY_LAYOUT_STYLE, 0],
+                &[2, 44],
+            ),
+            // single keycode: rd16(5), min 7; prefix is 5 bytes
+            (
+                |kb| kb.key_code(0, 1, 2).map(|_| ()),
+                &[LAYOUT, KEY_CODE_READ, 0, 1, 2],
+                &[5, 6],
+            ),
+            // default layout row: min 46
+            (
+                |kb| kb.default_key_layout(0, 0, 1).map(|_| ()),
+                &[LAYOUT, KEY_LAYOUT_DEFAULT, 0, 1],
+                &[4, 45],
+            ),
+            // perf (RMW base incl. switch echo fields): min 27
+            (
+                |kb| kb.key_perf(1, 2).map(|_| ()),
+                &[PERFORMANCE, 1, 1, 2],
+                &[2, 4, 26],
+            ),
+            // live row travel: min 46
+            (
+                |kb| kb.live_row(1).map(|_| ()),
+                &[PERFORMANCE, 3, 1, 1],
+                &[4, 45],
+            ),
+            // higher-key: worst-case DKS decode, min 21; prefix is 5
+            (
+                |kb| kb.higher_key(1, 2, HK_DKS).map(|_| ()),
+                &[HIGHER_KEY, HK_READ, 1, 2, HK_DKS],
+                &[5, 20],
+            ),
+            // macro mode header: min 9; prefix is 3
+            (
+                |kb| kb.macro_mode(0).map(|_| ()),
+                &[MACRO, MACRO_MODE_READ, 0],
+                &[3, 8],
+            ),
+            // macro page: 15 x u32 from byte 4, min 64; prefix is 4
+            (
+                |kb| kb.macro_data(0, 0).map(|_| ()),
+                &[MACRO, MACRO_DATA_READ, 0, 0],
+                &[4, 32, 63],
+            ),
+            // palette: 8 x 4 bytes from byte 4, min 35
+            (
+                |kb| kb.palette(0).map(|_| ()),
+                &[LIGHTING, READ, 0, 1],
+                &[2, 34],
+            ),
+            // lighting base: min 10
+            (
+                |kb| kb.lighting(0).map(|_| ()),
+                &[LIGHTING, READ, 0, 0],
+                &[2, 9],
+            ),
+            // scalar global read: value at byte 3, min 4
+            (
+                |kb| kb.profile().map(|_| ()),
+                &[GLOBAL, CONFIG, READ],
+                &[2, 3],
+            ),
+            // write ack must echo the whole request (7 bytes here)
+            (
+                |kb| kb.set_key_code(0, 1, 2, 0x04),
+                &[LAYOUT, KEY_CODE_WRITE, 0, 1, 2],
+                &[2, 5, 6],
+            ),
+        ];
+        for (call, prefix, lens) in cases {
+            for &len in *lens {
+                let link = MockLink::new(vec![Ok(short_reply(prefix, len))]);
+                let shared = link.shared();
+                let mut kb = HeKeyboard::new(Box::new(link));
+                let err = call(&mut kb).unwrap_err();
+                assert!(
+                    err.to_string().contains("short reply"),
+                    "prefix {prefix:02x?} len {len}: {err}"
+                );
+                // Immediate error: the request is not re-sent (a short
+                // write ack must not duplicate the write).
+                assert_eq!(shared.borrow().written.len(), 1, "len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_rmw_base_read_sends_no_write_packet() {
+        // Keymap RMW shape (as the CLI does it): read a row, edit, write
+        // it back only if the read succeeded. A short base read must
+        // abort before any `03 02` write is sent.
+        let link = MockLink::new(vec![Ok(short_reply(&[LAYOUT, KEY_ROW_READ, 0, 1], 10))]);
+        let shared = link.shared();
+        let mut kb = HeKeyboard::new(Box::new(link));
+        if let Ok(mut codes) = kb.key_codes(0, 1) {
+            codes[0] = 0x04;
+            kb.set_key_codes(0, 1, &codes).unwrap();
+        }
+        let w = shared.borrow();
+        assert_eq!(w.written.len(), 1);
+        assert_eq!(&w.written[0][..2], &[LAYOUT, KEY_ROW_READ]);
+
+        // Same for perf RMW: short `04 01` base (switch echo fields
+        // would be invented zeros) => no `04 02` write.
+        let link = MockLink::new(vec![Ok(short_reply(&[PERFORMANCE, 1, 1, 2], 19))]);
+        let shared = link.shared();
+        let mut kb = HeKeyboard::new(Box::new(link));
+        if let Ok(mut perf) = kb.key_perf(1, 2) {
+            perf.normal_press = 1.0;
+            kb.set_key_perf(1, 2, &perf).unwrap();
+        }
+        let w = shared.borrow();
+        assert_eq!(w.written.len(), 1);
+        assert_eq!(&w.written[0][..2], &[PERFORMANCE, 1]);
+    }
+
+    #[test]
+    fn minimum_and_full_length_replies_still_work() {
+        // Exactly the per-command minimum (not necessarily 64).
+        let mut row = vec![0u8; 46];
+        row[..4].copy_from_slice(&[LAYOUT, KEY_ROW_READ, 0, 1]);
+        row[4..6].copy_from_slice(&0x04u16.to_le_bytes());
+        row[44..46].copy_from_slice(&0xF101u16.to_le_bytes());
+        let mut kb = HeKeyboard::new(Box::new(MockLink::new(vec![Ok(row)])));
+        let codes = kb.key_codes(0, 1).unwrap();
+        assert_eq!(codes[0], 0x04);
+        assert_eq!(codes[20], 0xF101);
+
+        let mut one = vec![0u8; 7];
+        one[..5].copy_from_slice(&[LAYOUT, KEY_CODE_READ, 0, 1, 2]);
+        one[5..7].copy_from_slice(&0x1234u16.to_le_bytes());
+        let mut kb = HeKeyboard::new(Box::new(MockLink::new(vec![Ok(one)])));
+        assert_eq!(kb.key_code(0, 1, 2).unwrap(), 0x1234);
+
+        // Full 64-byte replies (the documented report size).
+        let mut page = vec![0u8; 64];
+        page[..4].copy_from_slice(&[MACRO, MACRO_DATA_READ, 3, 1]);
+        let mut kb = HeKeyboard::new(Box::new(MockLink::new(vec![Ok(page)])));
+        let page = kb.macro_data(3, 1).unwrap();
+        assert_eq!((page.macro_id, page.offset, page.actions.len()), (3, 1, 15));
+
+        let mut perf = vec![0u8; 64];
+        perf[..4].copy_from_slice(&[PERFORMANCE, 1, 1, 2]);
+        perf[19] = 3;
+        perf[21..23].copy_from_slice(&13232u16.to_le_bytes());
+        let mut kb = HeKeyboard::new(Box::new(MockLink::new(vec![Ok(perf)])));
+        let perf = kb.key_perf(1, 2).unwrap();
+        assert_eq!((perf.axis, perf.axis_v2_id), (3, 13232));
     }
 
     #[test]

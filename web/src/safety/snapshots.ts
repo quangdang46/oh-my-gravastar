@@ -4,9 +4,13 @@
  *
  * `SnapshotStore` keeps restore points in Web Storage under the
  * `omg.snap.` prefix. A snapshot captures every writable section the
- * khub916 session can read — keymap layers (args 0–7), the per-mode
- * lighting blob + 126 custom colours, the macro region and the profile
- * blob — hex-encoded so the JSON stays storage-safe.
+ * khub916 session can read — keymap layers (trusted args 0–3 only;
+ * system args 4–7 read garbled and are recorded in `skipped`, never
+ * captured as writable), the per-mode lighting blob + 126 custom
+ * colours, the macro region and the profile blob — hex-encoded so the
+ * JSON stays storage-safe. Every captured section is length-pinned:
+ * a short/garbled read fails that section instead of being stored as
+ * a restorable whole-table base (§Safety 6).
  *
  * Reads go through the small `SnapshotSource` interface, which
  * `Khub916Session` satisfies structurally (`profile()` returns
@@ -16,6 +20,9 @@
  */
 
 import { hexToBytes, toHex } from './validation.ts';
+import { guardKeymapBase, systemKeymapSkipReason } from '../keymap-guard.ts';
+import { LIGHT_DATA_BYTES, PROFILE_BYTES } from '../proto/khub916.ts';
+import { MACRO_REGION_BYTES, parseMacroRegion } from '../proto/macro916.ts';
 
 export const SNAPSHOT_PREFIX = 'omg.snap.';
 const INDEX_KEY = `${SNAPSHOT_PREFIX}index`;
@@ -48,8 +55,9 @@ function defaultStorage(): KeyValueStorage {
 
 // ── Snapshot shape ─────────────────────────────────────────────────────
 
-/** Keymap args captured per snapshot (layer | system<<2, args 0–7). */
-export const SNAPSHOT_KEYMAP_ARGS = 8;
+/** Trusted keymap args captured per snapshot (args 0–3, system bit 0).
+ *  Args 4–7 are never captured/written — see `DeviceSnapshot.skipped`. */
+export const SNAPSHOT_KEYMAP_ARGS = 4;
 
 export interface SnapshotRgb {
   r: number;
@@ -58,7 +66,7 @@ export interface SnapshotRgb {
 }
 
 export interface SnapshotSections {
-  /** arg ("0".."7") → u32 key values. */
+  /** arg ("0".."3") → u32 key values (complete 126..128-slot tables). */
   keymap?: Record<string, number[]>;
   /** Per-mode light blob (hex) + custom 126-slot colours. */
   lighting?: {
@@ -81,6 +89,8 @@ export interface DeviceSnapshot {
   sections: SnapshotSections;
   /** Section → read error, when a capture read failed (snapshot is partial). */
   errors?: Partial<Record<SnapshotSectionName, string>>;
+  /** Explicit skip report (e.g. system keymap args 4–7) — never silent. */
+  skipped?: string[];
 }
 
 export interface SnapshotMeta {
@@ -152,11 +162,20 @@ export class SnapshotStore {
       errors[name] = msg(e);
     };
 
-    // Keymap layers — args 0..7, like `khub916_state` in profile.rs.
+    const skipped: string[] = [4, 5, 6, 7].map((arg) => systemKeymapSkipReason(arg));
+
+    // Keymap layers — trusted args 0..3 only. Each read must be a
+    // complete table and all args must agree on the slot count.
     try {
       const keymap: Record<string, number[]> = {};
+      let expectedLen: number | undefined;
       for (let arg = 0; arg < SNAPSHOT_KEYMAP_ARGS; arg++) {
-        keymap[String(arg)] = await source.keyValues(arg);
+        const values = guardKeymapBase(await source.keyValues(arg), {
+          arg,
+          expectedLen,
+        });
+        expectedLen = values.length;
+        keymap[String(arg)] = values;
       }
       sections.keymap = keymap;
     } catch (e) {
@@ -165,7 +184,15 @@ export class SnapshotStore {
 
     try {
       const lightData = await source.lightColorData();
+      if (lightData.length !== LIGHT_DATA_BYTES) {
+        throw new Error(
+          `light data read ${lightData.length} bytes, expected exactly ${LIGHT_DATA_BYTES}`,
+        );
+      }
       const colors = await source.customLightColors();
+      if (colors.length !== 126) {
+        throw new Error(`custom colours read ${colors.length} slots, expected exactly 126`);
+      }
       sections.lighting = {
         lightData: toHex(lightData),
         colors: colors.map((c) => ({ r: c.r & 0xff, g: c.g & 0xff, b: c.b & 0xff })),
@@ -175,13 +202,26 @@ export class SnapshotStore {
     }
 
     try {
-      sections.macro = toHex(await source.macroRegion());
+      const macro = await source.macroRegion();
+      if (macro.length !== MACRO_REGION_BYTES) {
+        throw new Error(
+          `macro region read ${macro.length} bytes, expected exactly ${MACRO_REGION_BYTES}`,
+        );
+      }
+      parseMacroRegion(macro); // malformed != empty — never store as restorable
+      sections.macro = toHex(macro);
     } catch (e) {
       failed('macro', e);
     }
 
     try {
-      sections.profile = toHex((await source.profile()).raw);
+      const profile = (await source.profile()).raw;
+      if (profile.length !== PROFILE_BYTES) {
+        throw new Error(
+          `profile read ${profile.length} bytes, expected exactly ${PROFILE_BYTES}`,
+        );
+      }
+      sections.profile = toHex(profile);
     } catch (e) {
       failed('profile', e);
     }
@@ -191,6 +231,7 @@ export class SnapshotStore {
       label,
       ts: new Date().toISOString(),
       sections,
+      skipped,
       ...(Object.keys(errors).length > 0 ? { errors } : {}),
     };
     this.storage.setItem(this.snapKey(snap.id), JSON.stringify(snap));

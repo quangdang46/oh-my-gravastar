@@ -262,13 +262,76 @@ fn base_address(region: &[u8], slot: usize, base: u32) -> u32 {
     }
 }
 
-/// Reject a keymap value whose type tag is macro/SOCD/MT/TGL (the vendor
-/// `s=[3,32,33,34]` check before binding a position).
+/// Reject a keymap value that must not be bound over: macro/SOCD/MT/TGL
+/// tags (the vendor `s=[3,32,33,34]` check before binding a position)
+/// and any **unknown tag** (AGENTS.md §Safety 7 — e.g. the undocumented
+/// tag `0x08` Fn-layer values are opaque, read-only and byte-preserved;
+/// binding over one would destroy a value we cannot name or restore).
 fn check_bindable(value: u32, what: &str) -> Result<()> {
     let tag = (value >> 24) as u8;
     if ADV_FORBIDDEN_TAGS.contains(&tag) {
         bail!(
             "{what}: keymap value 0x{value:08X} already carries a macro/adv-key tag — unbind it first"
+        );
+    }
+    if matches!(decode_key_value(value), KeyValue::Unknown { .. }) {
+        bail!(
+            "{what}: keymap value 0x{value:08X} carries opaque unknown tag 0x{tag:02X} — \
+             refusing to bind over it; opaque slots are read-only and byte-preserved \
+             (AGENTS.md §Safety 7)"
+        );
+    }
+    Ok(())
+}
+
+/// Reject a *supplied/stored* key value (MT tap/hold, TGL toggle target)
+/// whose tag is unknown: writing an undocumented encoding into the
+/// history blob is the same §Safety 7 violation as binding over one.
+fn check_known_value(value: u32, what: &str) -> Result<()> {
+    if matches!(decode_key_value(value), KeyValue::Unknown { .. }) {
+        bail!(
+            "{what}: key value 0x{value:08X} carries opaque unknown tag 0x{:02X} — \
+             refusing to store an undocumented encoding (AGENTS.md §Safety 7)",
+            (value >> 24) as u8
+        );
+    }
+    Ok(())
+}
+
+/// Validate the arg-0 keymap read an adv set will rewrite against the
+/// slot count a *different* keymap arg reports for the same keyboard
+/// (AGENTS.md §Safety 6, same cross-arg completeness reference as
+/// `write_keymap_rmw`). The adv keymap write zero-pads to the 128-slot
+/// wire field, so a truncated base (e.g. 60 of 126 slots) would wipe
+/// every slot past the cut and still verify. A missing/empty reference
+/// aborts too — without it a short read is indistinguishable from a
+/// complete one. Callers must run this before any write packet.
+pub fn validate_keymap_base(keymap: &[u32], reference_len: Option<usize>) -> Result<()> {
+    if keymap.is_empty() {
+        bail!(
+            "khub916 adv-key keymap read returned no entries — refusing to write \
+             without a trustworthy base (AGENTS.md §Safety 6)"
+        );
+    }
+    if keymap.len() > crate::KEYMAP_ENTRIES {
+        bail!(
+            "khub916 adv-key keymap read returned {} entries (> {}) — malformed base",
+            keymap.len(),
+            crate::KEYMAP_ENTRIES
+        );
+    }
+    let Some(expected) = reference_len.filter(|&n| n > 0) else {
+        bail!(
+            "khub916 adv-key keymap completeness reference reads empty — refusing to \
+             write without a trustworthy base (AGENTS.md §Safety 6)"
+        );
+    };
+    if keymap.len() != expected {
+        bail!(
+            "khub916 adv-key keymap read returned {} entries but this keyboard \
+             reports {expected} for its other key sets — the read looks incomplete, \
+             refusing to write (AGENTS.md §Safety 6)",
+            keymap.len()
         );
     }
     Ok(())
@@ -305,7 +368,17 @@ fn plan(
 ) -> Result<AdvPlan> {
     // §Safety 6: plan only on a trustworthy base — a short/garbled cmd-146
     // read aborts here instead of being zero-padded into a fabricated
-    // 512-byte write-back.
+    // 512-byte write-back. The keymap half gets the same treatment: an
+    // empty/oversized table can never be a complete base (the exact
+    // expected length is cross-checked by `validate_keymap_base`, which
+    // the CLI runs against a second arg before planning).
+    if keymap.is_empty() || keymap.len() > crate::KEYMAP_ENTRIES {
+        bail!(
+            "khub916 adv-key keymap base has {} entries (want 1..={}) — refusing to plan",
+            keymap.len(),
+            crate::KEYMAP_ENTRIES
+        );
+    }
     let mut b = validate_blob_base(blob)?;
     // Vendor clears TGL region bytes 110/111 (= blob 510/511) on every
     // adv-key write, whatever kind is being set.
@@ -407,6 +480,8 @@ pub fn plan_mt(
 ) -> Result<AdvPlan> {
     check_index(keymap, key, "MT bind key")?;
     check_bindable(keymap[key], "MT bind key")?;
+    check_known_value(tap, "MT tap")?;
+    check_known_value(hold, "MT hold")?;
     let entry = u32s_to_bytes(&[tap, hold]);
     plan(blob, keymap, AdvKind::Mt, &entry, |base, km| {
         km[key] = base + time as u32;
@@ -421,6 +496,9 @@ pub fn plan_tgl(blob: &[u8], keymap: &[u32], key: usize, toggle: usize) -> Resul
     check_index(keymap, key, "TGL bind key")?;
     check_index(keymap, toggle, "TGL toggle key")?;
     check_bindable(keymap[key], "TGL bind key")?;
+    // The toggle slot's current value is copied into history; an opaque
+    // value there cannot be proven restorable, so refuse it too.
+    check_known_value(keymap[toggle], "TGL toggle key")?;
     let entry = u32s_to_bytes(&[keymap[toggle]]);
     plan(blob, keymap, AdvKind::Tgl, &entry, |base, km| {
         km[key] = base;
@@ -832,6 +910,51 @@ mod tests {
         assert!(plan_tgl(&blob, &km, 1, 99).is_err());
         assert!(plan_socd(&blob, &km, 2, 2, 0).is_err()); // same key twice
         assert!(plan_socd(&blob, &km, 2, 3, 4).is_err()); // bad direction
+    }
+
+    #[test]
+    fn plan_refuses_binding_over_opaque_unknown_tag_slots() {
+        // Tag 0x08 Fn-layer values are undocumented/opaque (§Safety 7):
+        // every planner must refuse to bind over one, and MT/TGL must
+        // refuse to store one — byte-preserved means never overwritten.
+        let blob = zeros(ADV_BLOB_BYTES);
+        let mut km = vec![0x0000_0004u32; 126];
+        km[4] = 0x0802_0000; // opaque tag-0x08 slot
+        for err in [
+            plan_socd(&blob, &km, 4, 5, 0).unwrap_err().to_string(),
+            plan_socd(&blob, &km, 5, 4, 0).unwrap_err().to_string(),
+            plan_mt(&blob, &km, 4, 4, 5, 50).unwrap_err().to_string(),
+            plan_tgl(&blob, &km, 4, 5).unwrap_err().to_string(),
+            // Opaque value as MT tap/hold or TGL toggle target.
+            plan_mt(&blob, &km, 5, 0x0802_0000, 5, 50)
+                .unwrap_err()
+                .to_string(),
+            plan_tgl(&blob, &km, 5, 4).unwrap_err().to_string(),
+        ] {
+            assert!(err.contains("opaque"), "unexpected error: {err}");
+        }
+        // An untouched opaque slot elsewhere is carried byte-identical.
+        let plan = plan_mt(&blob, &km, 5, 4, 5, 50).unwrap();
+        assert_eq!(plan.keymap[4], 0x0802_0000);
+        assert_eq!(plan.keymap.len(), km.len());
+    }
+
+    #[test]
+    fn validate_keymap_base_requires_exact_reference_length() {
+        let full = vec![0x29u32; 126];
+        assert!(validate_keymap_base(&full, Some(126)).is_ok());
+        // Short base vs the model's slot count: abort (§Safety 6).
+        assert!(validate_keymap_base(&full[..60], Some(126)).is_err());
+        // Longer than the reference is equally untrustworthy.
+        assert!(validate_keymap_base(&vec![0x29; 128], Some(126)).is_err());
+        // Empty base / missing reference: fail closed.
+        assert!(validate_keymap_base(&[], Some(126)).is_err());
+        assert!(validate_keymap_base(&full, None).is_err());
+        assert!(validate_keymap_base(&full, Some(0)).is_err());
+        // Planners also refuse an empty/oversized base on their own.
+        let blob = zeros(ADV_BLOB_BYTES);
+        assert!(plan_mt(&blob, &[], 0, 4, 5, 50).is_err());
+        assert!(plan_mt(&blob, &vec![0x29; 129], 0, 4, 5, 50).is_err());
     }
 
     #[test]

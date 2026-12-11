@@ -19,7 +19,7 @@
  * under plain Node.
  */
 
-import { decodeKeyValue } from './proto/khub916.ts';
+import { decodeKeyValue, KEYMAP_ENTRIES, KEYMAP_MIN_ENTRIES } from './proto/khub916.ts';
 
 export interface KeymapGuardOptions {
   /**
@@ -55,6 +55,17 @@ export function guardKeymapBase(
   const where = opts.arg === undefined ? 'the keymap' : `keymap arg ${opts.arg}`;
   if (values.length === 0) {
     throw new Error(`the keyboard returned an empty ${where} — the read looks incomplete, so nothing was sent`);
+  }
+  // Short (not just empty) reads are untrustworthy bases: the populated
+  // table is 126 slots on the live-verified K1 Pro and the protocol cap
+  // is 128, so anything below 126 is a truncated/garbled read whose tail
+  // must never be invented with zeros (§Safety 6). Callers with a sibling
+  // reference additionally pin the exact length via `expectedLen`.
+  if (values.length < KEYMAP_MIN_ENTRIES || values.length > KEYMAP_ENTRIES) {
+    throw new Error(
+      `${where} read back ${values.length} keys — a complete table has ` +
+        `${KEYMAP_MIN_ENTRIES}..${KEYMAP_ENTRIES} — the read looks incomplete, so nothing was sent`,
+    );
   }
   if (opts.expectedLen !== undefined && values.length !== opts.expectedLen) {
     throw new Error(
@@ -149,3 +160,19 @@ export const SYSTEM_ARG_LOCK_REASON =
   'the keyboard does not return a readable key table for the system-variant ' +
   'key sets (args 4–7) — the read comes back garbled, so editing is disabled ' +
   'until the encoding is understood';
+
+/** Explicit skip report for a system keymap arg (4–7) in capture /
+ *  export / import / restore paths — never silently dropped or written. */
+export function systemKeymapSkipReason(arg: number): string {
+  return (
+    `key set ${arg} (system-variant arg ${arg}): skipped — ${SYSTEM_ARG_LOCK_REASON}; ` +
+    'left unchanged'
+  );
+}
+
+/** Throw when `arg` is a locked system keymap arg (4–7). */
+export function assertTrustedKeymapArg(arg: number): void {
+  if (!SYSTEM_KEYMAP_ARGS_TRUSTED && isSystemKeymapArg(arg)) {
+    throw new Error(systemKeymapSkipReason(arg));
+  }
+}

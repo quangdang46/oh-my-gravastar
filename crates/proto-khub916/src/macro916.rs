@@ -322,78 +322,140 @@ fn decode_step(b: &[u8]) -> MacroStep {
     }
 }
 
-/// Parse the raw cmd-133 region into macro entries. Mirrors the vendor
-/// `extractPossibleHeaders` scan exactly: `r = u16le(region[0..2])` is the
-/// header-table length; headers are read while `s+3 < r`, a header is
-/// accepted only when `len>0 && len<10000 && offset>=r && offset+len<=len(region)`
-/// (scan stops at the first rejected header), then bodies are consumed
-/// sequentially from `r`.
+/// Parse the raw cmd-133 region into macro entries, fail-closed
+/// (AGENTS.md §Safety 6/7): callers rebuild and rewrite the whole region
+/// from this model, so anything the model cannot represent byte-for-byte
+/// is an `Err`, never a silently shortened/emptied entry list.
 ///
-/// An all-zero or empty region yields `Ok(vec![])` — the vendor treats it
-/// as "no macros". Malformed entries (short bodies, bad name length) are
-/// decoded leniently rather than failing the whole region.
+/// Layout checks, all mandatory for a non-erased region:
+/// `r = u16le(region[0..2])` is the header-table length (≥4, multiple of
+/// 4, within the region); every one of the `r/4` headers must carry the
+/// exact sequential body offset `r + Σ len[j<i]` the vendor assembler
+/// writes and a body length that fits the region; each body must hold a
+/// complete `[nameLen][name][steps×4]` (strict UTF-8 name, no zero bytes
+/// in the name — the vendor's zero-stripping/lossy decode is *not*
+/// mirrored because it changes bytes on rebuild — and no truncated
+/// trailing step); bytes past the last body must be zero padding.
+///
+/// The one legitimately-empty representation is an **erased region**:
+/// all zero bytes (the vendor zero-pads the 512-byte payload; deleting
+/// the last macro writes exactly that). That yields `Ok(vec![])`. An
+/// empty slice is *not* erased — it is a failed/short read — and any
+/// other malformed non-empty region is `Err`, so "malformed" can never
+/// be mistaken for "no macros" and rebuilt over the device's table.
 pub fn parse_macro_region(region: &[u8]) -> Result<Vec<MacroEntry>> {
-    if region.len() < 4 {
+    if region.is_empty() {
+        bail!(
+            "khub916 macro region read returned no bytes — refusing to treat a \
+             failed read as an empty macro table (AGENTS.md §Safety 6)"
+        );
+    }
+    if region.iter().all(|&b| b == 0) {
+        // Erased region: the only legitimate "no macros" encoding.
         return Ok(Vec::new());
+    }
+    if region.len() > MACRO_REGION_BYTES {
+        bail!(
+            "khub916 macro region is {} bytes (> {MACRO_REGION_BYTES}) — malformed read",
+            region.len()
+        );
+    }
+    if region.len() < 4 {
+        bail!(
+            "khub916 macro region is {} bytes of non-zero data — too short for a header",
+            region.len()
+        );
     }
     let r = u16le(region, 0) as usize;
     if r < 4 || r > region.len() || r % 4 != 0 {
-        return Ok(Vec::new());
+        bail!(
+            "khub916 macro region header-table length {r} is invalid for a {}-byte region \
+             (want ≥4, multiple of 4, within the region) — refusing to rebuild on a \
+             malformed base (AGENTS.md §Safety 6)",
+            region.len()
+        );
     }
-    // Header scan (vendor: break on first invalid header).
-    let mut headers: Vec<(usize, usize)> = Vec::new(); // (offset, length)
-    let mut s = 0usize;
-    while s + 3 < r {
-        let off = u16le(region, s) as usize;
-        let len = u16le(region, s + 2) as usize;
-        let plausible = len > 0
-            && len < MAX_ENTRY_LEN
-            && off >= r
-            && off < region.len()
-            && off + len <= region.len();
-        if plausible {
-            headers.push((off, len));
-            s += 4;
-        } else {
-            break;
+    // Every header in the table must be well-formed and point at the
+    // exact sequential body position; a rejected header aborts the whole
+    // parse instead of truncating the entry list (vendor behaviour).
+    let mut headers: Vec<(usize, usize)> = Vec::with_capacity(r / 4); // (offset, length)
+    let mut cursor = r;
+    for i in 0..r / 4 {
+        let off = u16le(region, i * 4) as usize;
+        let len = u16le(region, i * 4 + 2) as usize;
+        if len == 0 || len >= MAX_ENTRY_LEN {
+            bail!("khub916 macro header {i} has invalid body length {len}");
         }
+        if off != cursor {
+            bail!(
+                "khub916 macro header {i} offset {off} != expected sequential body \
+                 offset {cursor} — region layout is not the vendor-assembled table, \
+                 refusing to rebuild it"
+            );
+        }
+        if off + len > region.len() {
+            bail!(
+                "khub916 macro header {i} body [{off}..{}) overruns the {}-byte region",
+                off + len,
+                region.len()
+            );
+        }
+        headers.push((off, len));
+        cursor += len;
     }
-    // Bodies are consumed sequentially from `r`, ignoring `offset` for
-    // positioning (vendor `a.slice(o, o+len)`), exactly like the JS.
+    // Anything past the last body is zero padding on the wire; non-zero
+    // trailing bytes are data this model would drop on rebuild.
+    if region[cursor..].iter().any(|&b| b != 0) {
+        bail!(
+            "khub916 macro region has non-zero trailing bytes after the last body \
+             (offset {cursor}) — refusing to rebuild and drop them"
+        );
+    }
     let mut out = Vec::with_capacity(headers.len());
-    let mut o = r;
-    for &(_off, len) in &headers {
-        if o + len > region.len() {
-            break;
-        }
-        let body = &region[o..o + len];
-        o += len;
-        out.push(decode_body(body));
+    for (i, &(off, len)) in headers.iter().enumerate() {
+        out.push(decode_body(i, &region[off..off + len])?);
     }
     Ok(out)
 }
 
-/// Decode one entry body `[nameLen][name][steps…]` (lenient on truncation).
-fn decode_body(body: &[u8]) -> MacroEntry {
+/// Decode one entry body `[nameLen][name][steps…]`, strictly: the name
+/// must fit, be valid UTF-8 with no zero bytes, and the step tail must
+/// be a whole number of 4-byte steps. Any deviation is `Err` — a
+/// lenient decode here would rewrite the entry with different bytes.
+fn decode_body(index: usize, body: &[u8]) -> Result<MacroEntry> {
     if body.is_empty() {
-        return MacroEntry {
-            name: String::new(),
-            steps: Vec::new(),
-        };
+        bail!("khub916 macro[{index}] body is empty (no name-length byte)");
     }
     let name_len = body[0] as usize;
-    let name_bytes = &body[1..body.len().min(1 + name_len)];
-    // Vendor strips zero bytes before the UTF-8 decode.
-    let name_bytes: Vec<u8> = name_bytes.iter().copied().filter(|&b| b != 0).collect();
-    let name = String::from_utf8_lossy(&name_bytes).into_owned();
-    let steps_start = 1 + name_len;
-    let steps_raw = if steps_start <= body.len() {
-        &body[steps_start..]
-    } else {
-        &[][..]
-    };
+    if 1 + name_len > body.len() {
+        bail!(
+            "khub916 macro[{index}] name length {name_len} overruns its {}-byte body",
+            body.len()
+        );
+    }
+    let name_bytes = &body[1..1 + name_len];
+    if name_bytes.contains(&0) {
+        bail!(
+            "khub916 macro[{index}] name contains a zero byte — refusing to strip it \
+             and rebuild the entry with different bytes"
+        );
+    }
+    let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| {
+        anyhow::anyhow!(
+            "khub916 macro[{index}] name is not valid UTF-8 — refusing a lossy decode \
+             that would change its bytes on rebuild"
+        )
+    })?;
+    let steps_raw = &body[1 + name_len..];
+    if steps_raw.len() % 4 != 0 {
+        bail!(
+            "khub916 macro[{index}] has {} step bytes (not a multiple of 4) — \
+             truncated step, refusing to drop it",
+            steps_raw.len()
+        );
+    }
     let steps = steps_raw.chunks_exact(4).map(decode_step).collect();
-    MacroEntry { name, steps }
+    Ok(MacroEntry { name, steps })
 }
 
 // ── Encode (vendor `assembleGroupsWithLog` write path) ──────────────────
@@ -439,6 +501,11 @@ pub fn build_macro_region(entries: &[MacroEntry]) -> Result<Vec<u8>> {
         let name_bytes = e.name.as_bytes();
         if name_bytes.len() > u8::MAX as usize {
             bail!("macro name too long: {} bytes (max 255)", name_bytes.len());
+        }
+        if name_bytes.contains(&0) {
+            // parse_macro_region rejects zero bytes in names fail-closed;
+            // never write a region our own read-back cannot parse.
+            bail!("macro name must not contain a zero byte");
         }
         let mut body = Vec::with_capacity(e.body_len()?);
         body.push(name_bytes.len() as u8);
@@ -570,15 +637,99 @@ mod tests {
     }
 
     #[test]
-    fn empty_region_parses_empty() {
-        assert!(parse_macro_region(&[]).unwrap().is_empty());
+    fn erased_region_parses_empty_but_malformed_does_not() {
+        // Erased = all-zero region (vendor zero-padded payload; deleting
+        // the last macro writes exactly this) — the only Ok(vec![]).
         assert!(parse_macro_region(&[0u8; 512]).unwrap().is_empty());
-        // r < 4 → empty.
-        assert!(parse_macro_region(&[2, 0, 0, 0]).unwrap().is_empty());
-        // r odd → empty.
-        assert!(parse_macro_region(&[3, 0, 0, 0, 0, 0, 0, 0])
-            .unwrap()
-            .is_empty());
+        assert!(parse_macro_region(&[0u8; 4]).unwrap().is_empty());
+        // An empty slice is a failed/short read, not an erased table.
+        assert!(parse_macro_region(&[]).is_err());
+        // Malformed non-empty regions must not collapse to "no macros":
+        // r < 4, r not a multiple of 4, r past the region, short garbage.
+        assert!(parse_macro_region(&[2, 0, 0, 0]).is_err());
+        assert!(parse_macro_region(&[3, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(parse_macro_region(&[8, 0, 0, 0]).is_err());
+        assert!(parse_macro_region(&[0xFF, 0x01]).is_err());
+        assert!(parse_macro_region(&vec![0xAB; 513]).is_err());
+    }
+
+    #[test]
+    fn malformed_headers_names_and_steps_are_errors() {
+        // One valid entry to mutate: header [4, 10], body [1,'A', 2 steps].
+        let good = build_macro_region(&[MacroEntry {
+            name: "A".into(),
+            steps: vec![step(0, 8, 4, StepKind::Key), step(1, 0, 4, StepKind::Key)],
+        }])
+        .unwrap();
+        let padded = pad_macro_region(&good).unwrap();
+        assert_eq!(parse_macro_region(&padded).unwrap().len(), 1);
+
+        // Header body length overruns the region.
+        let mut bad = padded.clone();
+        bad[2] = 0xFF;
+        bad[3] = 0x01;
+        assert!(parse_macro_region(&bad).is_err());
+        // Header length 0 (vendor scan would stop and report fewer/no
+        // macros — here it is malformed, not empty).
+        let mut bad = padded.clone();
+        bad[2] = 0;
+        bad[3] = 0;
+        assert!(parse_macro_region(&bad).is_err());
+        // Header offset not the sequential body position.
+        let mut bad = padded.clone();
+        bad[0] = 8; // r becomes 8: two headers claimed, second is body bytes
+        assert!(parse_macro_region(&bad).is_err());
+        // Non-zero trailing bytes past the last body would be dropped.
+        let mut bad = padded.clone();
+        bad[100] = 0x01;
+        assert!(parse_macro_region(&bad).is_err());
+        // Name length overruns the body.
+        let mut bad = padded.clone();
+        bad[4] = 200;
+        assert!(parse_macro_region(&bad).is_err());
+        // Zero byte inside the name (vendor strips it — we refuse).
+        let mut bad = padded.clone();
+        bad[4] = 3; // nameLen 3: name = ['A', step0[0]=0, step0[1]=0]
+        assert!(parse_macro_region(&bad).is_err());
+        // Invalid UTF-8 name (lossy decode would change bytes).
+        let mut bad = padded.clone();
+        bad[5] = 0xFF;
+        assert!(parse_macro_region(&bad).is_err());
+        // Truncated step tail: shrink the body by one byte via the header.
+        let mut bad = padded.clone();
+        bad[2] = 9; // body 9 B = nameLen+name+7 step bytes
+        assert!(parse_macro_region(&bad).is_err());
+    }
+
+    #[test]
+    fn untouched_entries_roundtrip_losslessly() {
+        // Includes an opaque Other-nibble step and a multi-byte UTF-8
+        // name: parse -> build must reproduce the assembled bytes exactly
+        // (§Safety 8), so a rebuild that edits a sibling cannot silently
+        // alter this entry.
+        let entries = vec![
+            MacroEntry {
+                name: "héllo→".into(),
+                steps: vec![
+                    step(0, 0xABCDE, 4, StepKind::Other(11)),
+                    step(1, 5, 225, StepKind::Modifier),
+                ],
+            },
+            MacroEntry {
+                name: String::new(),
+                steps: vec![],
+            },
+        ];
+        let region = build_macro_region(&entries).unwrap();
+        let parsed = parse_macro_region(&pad_macro_region(&region).unwrap()).unwrap();
+        assert_eq!(parsed, entries);
+        assert_eq!(build_macro_region(&parsed).unwrap(), region);
+        // Names with zero bytes are refused on build too.
+        assert!(build_macro_region(&[MacroEntry {
+            name: "a\0b".into(),
+            steps: vec![],
+        }])
+        .is_err());
     }
 
     #[test]

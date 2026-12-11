@@ -41,10 +41,10 @@ import {
 import {
   MACRO_REGION_BYTES,
   macroFreeSpace,
-  padMacroRegion,
   parseMacroRegion,
 } from '../proto/macro916.ts';
 import type { SnapshotMeta, SnapshotStore } from '../safety/snapshots.ts';
+import { guardKeymapBase } from '../keymap-guard.ts';
 
 // ── Read-side session contract ─────────────────────────────────────────
 
@@ -274,26 +274,32 @@ export async function buildDeviceContext(
   );
   if (macroRegion) {
     try {
+      if (macroRegion.length !== MACRO_REGION_BYTES) {
+        throw new Error(
+          `macro region read ${macroRegion.length} bytes, expected exactly ${MACRO_REGION_BYTES}`,
+        );
+      }
       const entries = parseMacroRegion(macroRegion);
       ctx.macros = entries.map((e) => ({ name: e.name, steps: e.steps.length }));
       ctx.state.macroEntries = entries.length;
-      // Free space is measured on the fixed 512-byte wire region: the
-      // cmd-133 read may be trimmed, so zero-pad before scanning for the
-      // vendor's ≥4-zero run (macro916.ts::macroFreeSpace).
-      const regionView =
-        macroRegion.length >= MACRO_REGION_BYTES
-          ? macroRegion
-          : padMacroRegion(macroRegion);
-      ctx.state.macroFreeBytes = macroFreeSpace(regionView);
+      ctx.state.macroFreeBytes = macroFreeSpace(macroRegion);
     } catch (e) {
       warnings.push(`macro region decode: ${msg(e)}`);
     }
   }
 
   // ── Keymap summaries (layers 0–3, system 0) ────────────────────────
+  let keymapLen: number | undefined;
   for (let arg = 0; arg < KEYMAP_ARG_COUNT; arg++) {
     const summary = await readKeymapArg(session, arg, warnings);
-    if (summary) ctx.keymaps.push(summary);
+    if (!summary) continue;
+    try {
+      guardKeymapBase(summary.values, { arg, expectedLen: keymapLen });
+      keymapLen = summary.values.length;
+      ctx.keymaps.push(summary);
+    } catch (e) {
+      warnings.push(`keymap arg ${arg}: ${msg(e)}`);
+    }
   }
 
   // ── Snapshot availability ──────────────────────────────────────────

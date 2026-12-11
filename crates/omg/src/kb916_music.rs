@@ -339,6 +339,8 @@ pub(crate) fn open_stream(cli: &Cli) -> Result<StreamOpen> {
     // Snapshot lighting state for restore (same contract as `light stream`).
     let profile = kb.profile()?;
     let light_blob = kb.light_color_data()?;
+    // §Safety 6: refuse to stream on a short/garbled restore snapshot.
+    omg_proto_khub916::light::validate_light_data_base(&light_blob)?;
     if let Some(w) = crate::kb916_light::snapshot_sanity_warning(&profile) {
         eprintln!("warning: {w}");
     }

@@ -1057,7 +1057,6 @@ export class BehaviorEditor {
         );
       }
       const values = base.slice();
-      while (values.length < KEYMAP_ENTRIES) values.push(0);
       values[ctx.index] = 0;
       await app.connected.session.writeKeymap(0, 0, values);
       app.snapshot?.keymaps.delete(0);

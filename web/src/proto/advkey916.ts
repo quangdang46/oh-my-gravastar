@@ -105,13 +105,21 @@ export interface AdvPlan {
 
 // ── Blob normalization / region access ─────────────────────────────────
 
-/** Copy `blob` into a fixed 512-byte view, zero-padding a short read
- *  (the device may trim trailing zeros; equivalent because the trimmed
- *  bytes are always zero). */
+/**
+ * Copy `blob` into a fixed 512-byte view. §Safety 6: a short (or long)
+ * read is NOT zero-padded/truncated into a trustworthy whole-table base —
+ * the missing tail would be invented zeros and the next history write
+ * would silently wipe those slots. Throws instead; every caller must
+ * fail closed (no write) on a non-512-byte blob.
+ */
 export function normalizeBlob(blob: Uint8Array): Uint8Array {
-  const out = new Uint8Array(ADV_BLOB_BYTES);
-  out.set(blob.subarray(0, ADV_BLOB_BYTES));
-  return out;
+  if (blob.length !== ADV_BLOB_BYTES) {
+    throw new Error(
+      `khub916 adv-key blob: ${blob.length} bytes, expected exactly ${ADV_BLOB_BYTES} — ` +
+        'refusing to zero-pad a short/garbled read into a write base',
+    );
+  }
+  return blob.slice();
 }
 
 function regionRange(kind: AdvKind): [number, number] {

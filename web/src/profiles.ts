@@ -355,7 +355,10 @@ async function restoreDoc(
     ];
   }
   if (parsed.sections.length === 0) {
-    return [`Snapshot "${entry.name}" has no writable sections selected.`];
+    return [
+      `Snapshot "${entry.name}" has no writable sections selected.`,
+      ...parsed.skipped.map((note) => `Skipped — ${note}`),
+    ];
   }
   return applyParsedImport(parsed);
 }

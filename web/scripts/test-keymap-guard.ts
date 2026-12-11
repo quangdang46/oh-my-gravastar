@@ -123,9 +123,16 @@ section('guardKeymapBase — opaque tags pass verbatim (§Safety 7)');
   check('opaque values preserved byte-identical', out[4] === table[4] && out[79] === table[79]);
 }
 {
-  const out = guardKeymapBase([0xdeadbeef, 0x00000004, 0], { arg: 0 });
+  const table = Array.from({ length: 126 }, () => 0);
+  table[0] = 0xdeadbeef; table[1] = 0x00000004;
+  const out = guardKeymapBase(table, { arg: 0 });
   check('arbitrary unknown high-byte tags pass', out[0] === 0xdeadbeef);
 }
+checkThrows(
+  'short base without expectedLen throws (not just empty)',
+  () => guardKeymapBase(GOOD_TABLE.slice(0, 60), { arg: 0 }),
+  /60.*126/,
+);
 
 section('isOpaqueKeymapValue');
 check('tag 0x08 is opaque', isOpaqueKeymapValue(0x08020000) === true);
@@ -159,16 +166,33 @@ section('keymapBase — mocked session');
 }
 {
   mockSession(async () => GOOD_TABLE.slice(0, 60)); // short read, no reference yet
-  const out = await keymapBase(0);
-  check('first short read passes (no cross-arg reference yet)', out.length === 60);
-
-  // Now seed another arg at the "real" length and re-read arg 0 short.
-  (app.snapshot?.keymaps as Map<number, KeyEntry[]>).set(1, entriesOf(GOOD_TABLE));
-  (app.snapshot?.keymaps as Map<number, KeyEntry[]>).delete(0);
   await checkThrowsAsync(
-    'short read vs cached sibling arg aborts',
+    'first short read aborts (short, not just empty)',
     () => keymapBase(0),
-    /60.*126|126.*60/,
+    /60.*126/,
+  );
+}
+{
+  // Cross-check: arg 0 reads 126 but sibling arg 1 reads 127 — mismatch aborts.
+  (app as { connected: unknown }).connected = {
+    session: {
+      keymap: async (arg: number) =>
+        entriesOf(arg === 0 ? GOOD_TABLE : [...GOOD_TABLE, 0]),
+    },
+  };
+  (app as { snapshot: unknown }).snapshot = { keymaps: new Map() };
+  await checkThrowsAsync(
+    'length mismatch vs sibling arg aborts',
+    () => keymapBase(0),
+    /126.*127|127.*126/,
+  );
+}
+{
+  mockSession(async () => GOOD_TABLE);
+  await checkThrowsAsync(
+    'system arg 4 base refused',
+    () => keymapBase(4),
+    /skipped|system/,
   );
 }
 {

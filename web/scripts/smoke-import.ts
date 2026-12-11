@@ -86,6 +86,14 @@ function u32hex(n: number): string {
   return `0x${(n >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
 }
 
+/** Complete 126-slot table with the given head values. */
+function table(head: number[]): string[] {
+  return Array.from({ length: 126 }, (_, i) => u32hex(head[i] ?? 0));
+}
+function tableValues(head: number[]): number[] {
+  return Array.from({ length: 126 }, (_, i) => head[i] ?? 0);
+}
+
 /** A full schema-v1 doc shaped exactly like buildProfileExport(). */
 function fullDoc(profileState: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -110,10 +118,10 @@ function fullState(): Record<string, unknown> {
   return {
     device_info: { uuid: '0x030000000197', catalog_model: '916_K1_PRO' },
     keymap: {
-      '0': [u32hex(0x00070004), u32hex(0x0000001e)],
-      '1': [u32hex(0x00070005)],
-      '4': [u32hex(0x0d000000)], // arg 4 = layer 0, system 1
-      '7': [u32hex(0x0020001d)], // arg 7 = layer 3, system 1
+      '0': table([0x00070004, 0x0000001e]),
+      '1': table([0x00070005]),
+      '4': table([0x0d000000]), // system arg — must be skipped, never written
+      '7': table([0x0020001d]), // system arg — must be skipped, never written
     },
     profile: {
       bytes: FILE_PROFILE.length,
@@ -126,8 +134,8 @@ function fullState(): Record<string, unknown> {
       { index: 0, pos: 8, r: 255, g: 0, b: 0 },
       { index: 5, pos: 28, r: 0, g: 255, b: 0 },
     ],
-    light_data_hex: hex(new Uint8Array([9, 8, 7, 6, 5])),
-    macro_hex: hex(new Uint8Array([1, 2, 3, 4])),
+    light_data_hex: hex((() => { const b = new Uint8Array(483); b.set([9, 8, 7, 6, 5]); return b; })()),
+    macro_hex: hex(new Uint8Array(512)),
   };
 }
 
@@ -213,13 +221,15 @@ section('full profile → all five sections planned');
   }
 
   const kmCalls = calls.filter((c) => c.method === 'writeKeymap');
-  check('keymap: 4 args written', kmCalls.length === 4, String(kmCalls.length));
-  // arg → (layer, system): 0→(0,0), 1→(1,0), 4→(0,1), 7→(3,1)
+  check('keymap: only trusted args 0-1 written', kmCalls.length === 2, String(kmCalls.length));
+  check(
+    'system args 4+7 reported skipped',
+    p.skipped.some((n) => n.includes('key set 4')) && p.skipped.some((n) => n.includes('key set 7')),
+    p.skipped.join(' | '),
+  );
   const want: [number, number, number[]][] = [
-    [0, 0, [0x00070004, 0x0000001e]],
-    [1, 0, [0x00070005]],
-    [0, 1, [0x0d000000]],
-    [3, 1, [0x0020001d]],
+    [0, 0, tableValues([0x00070004, 0x0000001e])],
+    [1, 0, tableValues([0x00070005])],
   ];
   want.forEach(([layer, system, values], i) => {
     const c = kmCalls[i];
@@ -247,12 +257,13 @@ section('full profile → all five sections planned');
   const ldCall = calls.find((c) => c.method === 'writeLightData');
   check(
     'light data bytes verbatim',
-    ldCall !== undefined && hex(ldCall.args[0] as Uint8Array) === '0908070605',
+    ldCall !== undefined && (ldCall.args[0] as Uint8Array).length === 483 &&
+      hex((ldCall.args[0] as Uint8Array).subarray(0, 5)) === '0908070605',
   );
   const mxCall = calls.find((c) => c.method === 'writeMacroRegion');
   check(
     'macro bytes verbatim',
-    mxCall !== undefined && hex(mxCall.args[0] as Uint8Array) === '01020304',
+    mxCall !== undefined && (mxCall.args[0] as Uint8Array).length === 512,
   );
   const profCall = calls.find((c) => c.method === 'writeProfile');
   check(
@@ -275,7 +286,7 @@ section('partial keymap export ({error} + empty args)');
   // arg still imports.
   const state = fullState();
   state.keymap = {
-    '0': [u32hex(0x00070004)],
+    '0': table([0x00070004]),
     '2': { error: 'timeout reading set' },
     '3': [],
   };
@@ -302,7 +313,7 @@ section('partial keymap export ({error} + empty args)');
 
   // An out-of-range arg is malformed → the whole section is rejected.
   const bad = fullState();
-  bad.keymap = { '0': [u32hex(1)], '9': 'garbage' };
+  bad.keymap = { '0': table([1]), '9': 'garbage' };
   const { writer: w2, calls: c2 } = mockWriter();
   const p2 = planProfileImport(fullDoc(bad), 'bad.json', ctx(w2));
   check(

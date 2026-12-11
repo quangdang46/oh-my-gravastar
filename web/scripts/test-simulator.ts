@@ -20,7 +20,7 @@ import {
   type DeviceContext,
 } from '../src/agent/index.ts';
 import { keyValueLabelOf } from '../src/proto/khub916.ts';
-import { buildMacroRegion, type MacroEntry } from '../src/proto/macro916.ts';
+import { buildMacroRegion, padMacroRegion, type MacroEntry } from '../src/proto/macro916.ts';
 import type { WriteOutcomeLike } from '../src/safety/transaction.ts';
 
 let failures = 0;
@@ -100,7 +100,7 @@ function mockSession(): { session: AgentSession; calls: { name: string; args: un
       b[42] = 255;
       return b;
     },
-    macroRegion: async () => buildMacroRegion(MACRO_ENTRIES),
+    macroRegion: async () => padMacroRegion(buildMacroRegion(MACRO_ENTRIES)),
     advKeyConfig: async () => new Uint8Array(512),
     keyConfiguration: async () => new Array<number>(128).fill(0),
     writeKeymap: rec('writeKeymap') as AgentSession['writeKeymap'],

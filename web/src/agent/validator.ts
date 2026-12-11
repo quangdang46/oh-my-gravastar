@@ -182,6 +182,11 @@ function conflictChecks(
         writeCount++;
         const layer = op.layer;
         const system = op.system ?? 0;
+        if (system !== 0) {
+          errors.push(
+            `${who}: system keymap args 4-7 are locked (garbled byte-rotated reads) — refusing to write arg ${keymapArgOf(layer, system)}`,
+          );
+        }
         const target = `${layer}:${system}`;
         const cur = keymapTargets.get(target) ?? { count: 0 };
         cur.count++;

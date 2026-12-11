@@ -129,7 +129,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
   const calls = { writeKeymap: [] as unknown[][], writeMacroRegion: 0, writeProfile: 0 };
   return {
     calls,
-    keyValues: async () => [0x00000004, 0x00000005, 0x00000006], // tag-0x00 Normal slots
+    keyValues: async () => Array.from({ length: 126 }, (_, i) => [4, 5, 6][i] ?? 0),
     writeKeymap: async (l: number, s: number, v: readonly number[]) => {
       calls.writeKeymap.push([l, s, ...v]);
       return { verified: true };
@@ -145,7 +145,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
       return { verified: true };
     },
     lightColorData: async () => new Uint8Array(483),
-    customLightColors: async () => [],
+    customLightColors: async () => Array.from({ length: 126 }, () => ({ r: 0, g: 0, b: 0 })),
     writeCustomLightColors: async () => ({ verified: true }),
     writeLightData: async () => ({ verified: true }),
     ...over,
@@ -187,7 +187,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
   }
   check(
     'keymap replace length mismatch throws before write',
-    /reports 3 slots/.test(threw) && s.calls.writeKeymap.length === 0,
+    /reports 126 slots/.test(threw) && s.calls.writeKeymap.length === 0,
     threw,
   );
 }
@@ -263,7 +263,7 @@ function mockSession(over: Partial<ConfigSession> = {}): MockSession {
       macros: [{
         index: 'next',
         steps: [{ action: 'down', key: 'KeyA' }],
-        bind: { layer: 0, system: 0, key: 99, macro_type: 1, loop_count: 1 },
+        bind: { layer: 0, system: 0, key: 200, macro_type: 1, loop_count: 1 },
       }],
     }),
     s,
