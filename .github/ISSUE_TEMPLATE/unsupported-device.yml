@@ -1,0 +1,60 @@
+name: Unsupported / undetected device
+description: Report a GravaStar (or look-alike) board that omg does not detect or support yet
+title: "[unsupported-device] "
+labels: ["unsupported-device"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please attach a diagnose report so the
+        exact USB identity and HID collections are visible:
+
+        ```sh
+        omg diagnose --output diagnose.txt
+        # or, if you know the hex VID:PID:
+        omg diagnose --device 258a:010c --output diagnose.txt
+        ```
+
+        `diagnose` is enumeration-only: it opens no device handle,
+        sends no protocol commands, and omits HID paths and serial
+        numbers, so the report is safe to attach to a public issue.
+  - type: input
+    id: model
+    attributes:
+      label: Exact model name
+      description: As printed on the box/device, e.g. "Mercury K1 Pro"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options:
+        - Wired USB
+        - 2.4 GHz receiver/dongle
+        - Bluetooth
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: e.g. "Ubuntu 24.04", "macOS 15", "Windows 11"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: Diagnose report
+      description: Paste the contents of diagnose.txt (or attach the file). Do not add serial numbers or HID paths.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what happened instead?
+      description: Include the exact command and error/exit code if you have them.
+    validations:
+      required: false

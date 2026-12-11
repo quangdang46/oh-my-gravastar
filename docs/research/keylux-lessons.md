@@ -65,19 +65,28 @@ for K1 hardware until live-verified here.
    effect"). The file header documents the keystroke-visibility
    caveat (udev cannot filter by usage page). SparkPlayJoy is
    excluded — no sourced VID:PID table exists.
+4. **`omg diagnose` enumeration-only export** (batch 2,
+   `feat/keylux-diagnose`). `list_all_collections()` in
+   `crates/hid/src/diagnose.rs` enumerates *all* HID collections —
+   not just classified ones — opening no handle and reading no path
+   or serial; pure assessment annotates supported / unsupported
+   (khub916 wireless + screen, hardware-unverified) / near-miss
+   (known VID unknown PID, known VID:PID on the wrong usage page,
+   family usage page with unknown identity) / unknown, including
+   the shared-identity warnings for `258a:010c` (also AULA F75) and
+   `3554:fa09` (keylux's `0xFF04` trap collection vs `0xFF02` output
+   collection, hypothesis until live-verified on a K1 dongle).
+   CLI: `omg diagnose [--device VID:PID] [--output FILE] [--json]`,
+   report written even on no match, exit 0 supported matched / 2 no
+   match / 3 only unsupported or near-miss. Synthetic-tested only;
+   no hardware claim. A sourced shared-identity registry is included;
+   no unsupported-variant entries were invented without a source.
 
 ## Staged follow-ups (not in this batch)
 
 Ordered roughly by safety value; each needs its own issue/PR and,
 where marked, hardware verification.
 
-- **`omg diagnose` enumeration-only export** for unsupported variants:
-  list *all* HID collections (not just classified ones), redact
-  paths/serials, annotate classify/near-miss reasons, `--json` /
-  `--output`, exit 2 no match / 3 unsupported, report written even on
-  failure. Keylux `diagnose` + `compatibility.rs` is the model,
-  including refusing known-unsupported variants before opening
-  hardware. Skipped in this batch to keep it reviewable.
 - **Unknown-UUID write gate.** `258a:010c` can be an AULA F75, not a
   GravaStar. Before any wired write, require a known catalog UUID or
   an explicit unknown-model override distinct from `--yes`. Needs the

@@ -40,10 +40,11 @@ sweep).
 | `--dry-run` | bool | Preview a write without sending (generic interception via `schema::is_write_path`/`has_native_dry_run`) | KEEP |
 | `--yes` (flattened `Yes`, every write command) | bool | Confirms a write; without it the command bails before device open | KEEP |
 
-## 1. `omg devices` / `omg probe` / `omg device *`
+## 1. `omg devices` / `omg diagnose` / `omg probe` / `omg device *`
 
 | Command | Flag | Type | What it does | Disposition |
 |---|---|---|---|---|
+| `diagnose` | `--output` | `Option<String>` (file) | Also write the enumeration-only report to a file (written even on no match); global `--device` is restricted to a hex `VID:PID` filter here | KEEP |
 | `probe` | `--deep` | bool | Includes heavier SparkPlayJoy travel-matrix read | KEEP |
 | `device inspect`/`capabilities`/`status`/`list` | (none beyond global) | — | — | — |
 
