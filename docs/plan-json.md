@@ -127,7 +127,7 @@ Three ops accept inline payloads instead of file paths:
 |---|---|---|
 | L0 | read-only op | allowed; executed like any step |
 | L2 | standard write | allowed; `apply` needs `--yes` |
-| L3 | disruptive write | allowed with warning: `kb polling set` (keyboard restarts), `kb calibration start|stop`, `kb916 light stream` |
+| L3 | disruptive write | allowed with warning: `kb polling set` (keyboard restarts), `kb calibration start|stop` |
 | L4 | forbidden | **refused** — `kb916 reset`, `kb916 screen push|clock`, `kb916 wireless`, and any op whose path contains a blacklist segment (`factory*`, `firmware`, `pairing`, `bootloader`, `rf-channel`, `wipe`, `reset`) |
 
 ## Validation
@@ -160,14 +160,27 @@ Plan ids look like `plan-20261124T183450Z-64d2`.
 
 ## Apply semantics
 
-Steps run **in order**. Before the first write touching a section, a
-snapshot is captured; the journal is flushed after every step, so a
-crash or failure leaves an exact record of what landed. Statuses:
+Steps run **in order**. Every rollback snapshot is captured and the
+journal + snapshots are persisted atomically (temp file + fsync +
+rename) **before the first step**; a capture failure aborts with zero
+steps run. Each apply is a fresh generation — journal/snapshots from
+a previous apply are never reused, and rollback refuses a
+generation-mismatched pair. The journal is flushed after every step,
+so a crash or failure leaves an exact record of what landed.
+Statuses:
 
 - `success` — exit 0 and read-back verified (or no verify field).
 - `unverified` — the command reported `verified:false` (e.g. polling
-  restart dropping off the bus) — reported, not an error.
-- `failed` — error or non-zero exit; **the plan stops here**.
+  restart dropping off the bus); **the plan stops here** and exits 1 —
+  later steps never build on unconfirmed state.
+- `failed` — error or non-zero exit code (including a command that
+  returns `Ok` with exit 1/2/3); **the plan stops here**.
+
+Write steps with no rollback coverage are refused at validation,
+before `--yes` execution: `kb916 macro delete`, `kb916 adv set *`,
+`kb hk set`, `profile import`, `profile watch`, and light-streaming
+steps (`light stream|gif|music|pixel-art`, `light effect play`) run
+outside plans.
 
 ## Rollback — coverage and honest limits
 
@@ -188,10 +201,12 @@ plan touched, in reverse order. Coverage:
     reported as a snapshot note;
   - `macro set <i>` → the previous entry rewritten via `macro set`
     (the `macro get` JSON is the same schema `set` accepts);
-  - `macro set next` → the appended entry deleted via `macro delete`;
-  - `macro delete`, `adv set *`, `light stream` → **no restore path**,
-    listed as `skipped` with the reason. There is no factory-reset
-    shortcut — rollback only ever writes back captured values.
+  - `macro set next` → every appended entry deleted via `macro delete`
+    (highest index first, so multiple appends all roll back);
+  - `macro delete`, `adv set *`, `light stream` → refused at plan
+    validation (no restore path), never executed. There is no
+    factory-reset shortcut — rollback only ever writes back captured
+    values.
 - **HE keyboard / Compx mouse** — whole-profile restore: a
   `profile export`-shaped snapshot is taken before the first write and
   restored via `profile import` (which does its own backup + verify).
@@ -199,16 +214,19 @@ plan touched, in reverse order. Coverage:
   value — including changes made outside the plan after the snapshot.
   `kb keys set`/`set-row` are additionally restored per-key/per-row
   (profile import has no keymap write). `kb hk set` (advanced keys) has
-  no restore path → `skipped`.
+  no restore path → refused at plan validation.
 - Restore argvs are pinned to the snapshot's device path
   (`--device <path>`), so multi-device plans cannot write to the wrong
-  device. `profile import` steps inside a plan are not snapshot-
-  restored (the import path keeps its own backups under
-  `~/.local/share/oh-my-gravastar/backups/`).
+  device. `profile import`/`profile watch` steps are refused inside
+  plans (no per-device snapshot/rollback; the import path keeps its
+  own backups under `~/.local/share/oh-my-gravastar/backups/`).
 
 Every restore is itself a verified write through the normal command
 path; results land in the journal under `rollback.results` with
-`success|unverified|failed|skipped`.
+`success|unverified|failed|skipped`. The overall status is
+`rolled-back` (exit 0) only when at least one restore ran and every
+result succeeded — skipped/unverified/failed entries, or an empty
+rollback, are `rollback-partial` with exit 1.
 
 ## Relationship to `omg config` (desired-state)
 

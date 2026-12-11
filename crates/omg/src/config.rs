@@ -758,12 +758,10 @@ fn store_path(id: &str, kind: &str) -> Result<PathBuf> {
     Ok(crate::plan::plans_dir().join(format!("{id}.{kind}")))
 }
 
-fn save_store_json(path: &PathBuf, v: &Value) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, serde_json::to_string_pretty(v)? + "\n")?;
-    Ok(())
+fn save_store_json(path: &std::path::Path, v: &Value) -> Result<()> {
+    // Atomic temp+fsync+rename (shared with plan journals): a crash
+    // mid-write must not tear the snapshot/journal rollback needs.
+    crate::plan::save_json(path, v)
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -791,12 +789,26 @@ fn light_snapshot(l: &omg_proto_mouse::Light) -> Value {
 }
 
 fn light_from_snapshot(v: &Value) -> Result<omg_proto_mouse::Light> {
+    // Strict: a snapshot field that is missing/mistyped is corrupt
+    // data, never a licence to substitute defaults (§Safety 6/7).
+    let u8_field = |k: &str| -> Result<u8> {
+        v[k].as_u64()
+            .filter(|n| *n <= u8::MAX as u64)
+            .map(|n| n as u8)
+            .ok_or_else(|| anyhow::anyhow!("light snapshot: '{k}' missing or out of range"))
+    };
     Ok(omg_proto_mouse::Light {
-        on: v["on"].as_bool().unwrap_or(false),
-        mode: v["mode_id"].as_u64().unwrap_or(0) as u8,
-        color: hex_color(v["color"].as_str().unwrap_or("#000000"))?,
-        speed: v["speed"].as_u64().unwrap_or(1) as u8,
-        brightness: v["brightness"].as_u64().unwrap_or(1) as u8,
+        on: v["on"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("light snapshot: 'on' missing or not a bool"))?,
+        mode: u8_field("mode_id")?,
+        color: hex_color(
+            v["color"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("light snapshot: 'color' missing"))?,
+        )?,
+        speed: u8_field("speed")?,
+        brightness: u8_field("brightness")?,
     })
 }
 
@@ -1556,44 +1568,278 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
 /// Restore the snapshot written by `config apply --yes`. Each stored
 /// section is written back through the same verified write paths; the
 /// result is journaled to `<id>.rollback.json`.
+/// Validate an entire rollback snapshot BEFORE any device session or
+/// write. Every problem is collected (unknown section/kind, missing
+/// or mistyped args, corrupt hex/blobs) so one bad section never
+/// surfaces mid-rollback after earlier sections already landed, and
+/// nothing is silently skipped.
+fn validate_rollback_snapshot(snaps: &Value) -> Vec<String> {
+    let mut errs: Vec<String> = Vec::new();
+    let protocol = snaps["device"]["protocol"].as_str().unwrap_or("");
+    if !matches!(protocol, "khub916" | "compx") {
+        errs.push(format!("unknown rollback protocol '{protocol}'"));
+    }
+    if snaps["device"]["vid"].as_u64().is_none() || snaps["device"]["pid"].as_u64().is_none() {
+        errs.push("snapshot has no device identity (vid/pid)".into());
+    }
+    let Some(sections) = snaps["sections"].as_object() else {
+        errs.push("snapshot has no 'sections' object".into());
+        return errs;
+    };
+    if sections.is_empty() {
+        errs.push("snapshot recorded no sections — nothing to restore".into());
+        return errs;
+    }
+    let u64_in = |v: &Value, max: u64| v.as_u64().filter(|n| *n <= max);
+    let hex_field = |sec: &str, v: &Value, field: &str, errs: &mut Vec<String>| -> Vec<u8> {
+        match v[field].as_str() {
+            Some(h) => match unhex(h) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    errs.push(format!("{sec}.{field}: empty hex blob"));
+                    Vec::new()
+                }
+                Err(e) => {
+                    errs.push(format!("{sec}.{field}: invalid hex: {e:#}"));
+                    Vec::new()
+                }
+            },
+            None => {
+                errs.push(format!("{sec}.{field}: missing hex string"));
+                Vec::new()
+            }
+        }
+    };
+    for (name, sec) in sections {
+        let kind = sec["kind"].as_str().unwrap_or("");
+        let want_kind = match (protocol, name.as_str()) {
+            ("khub916", "keymap") => "khub916-keymap",
+            ("khub916", "macros") => "khub916-macros",
+            ("khub916", "settings") => "khub916-profile",
+            ("khub916", "lighting") => "khub916-lighting",
+            ("compx", "settings") => "compx-settings",
+            ("compx", "lighting") => "compx-lighting",
+            _ => {
+                errs.push(format!(
+                    "unknown section '{name}' for protocol '{protocol}'"
+                ));
+                continue;
+            }
+        };
+        if kind != want_kind {
+            errs.push(format!(
+                "section '{name}': kind '{kind}' (want '{want_kind}')"
+            ));
+            continue;
+        }
+        match (protocol, name.as_str()) {
+            ("khub916", "keymap") => match sec["args"].as_array() {
+                Some(args) if !args.is_empty() => {
+                    for (i, a) in args.iter().enumerate() {
+                        let layer = u64_in(&a["layer"], 3);
+                        let system = u64_in(&a["system"], 1);
+                        if layer.is_none() || system.is_none() {
+                            errs.push(format!(
+                                "keymap.args[{i}]: layer/system missing or out of range"
+                            ));
+                        }
+                        match a["values"].as_array() {
+                            Some(vals) if !vals.is_empty() && vals.len() <= 128 => {
+                                if vals.iter().any(|x| u64_in(x, u32::MAX as u64).is_none()) {
+                                    errs.push(format!("keymap.args[{i}].values: non-u32 entry"));
+                                }
+                            }
+                            _ => errs.push(format!(
+                                "keymap.args[{i}].values: missing, empty or >128 entries"
+                            )),
+                        }
+                    }
+                }
+                _ => errs.push("keymap.args: missing or empty array".into()),
+            },
+            ("khub916", "macros") => {
+                let region = hex_field(name, sec, "region", &mut errs);
+                if !region.is_empty() {
+                    if let Err(e) = macro916::parse_macro_region(&region) {
+                        errs.push(format!("macros.region: unparseable: {e:#}"));
+                    }
+                }
+                match sec["binds"].as_array() {
+                    Some(binds) => {
+                        for (i, b) in binds.iter().enumerate() {
+                            if u64_in(&b["layer"], 3).is_none()
+                                || u64_in(&b["system"], 1).is_none()
+                                || b["key"].as_u64().is_none()
+                                || u64_in(&b["value"], u32::MAX as u64).is_none()
+                            {
+                                errs.push(format!(
+                                    "macros.binds[{i}]: missing/out-of-range layer/system/key/value"
+                                ));
+                            }
+                        }
+                    }
+                    None => errs.push("macros.binds: missing array".into()),
+                }
+            }
+            ("khub916", "settings") => {
+                let raw = hex_field(name, sec, "raw", &mut errs);
+                if !raw.is_empty() {
+                    if let Err(e) = omg_proto_khub916::validate_profile_blob(&raw) {
+                        errs.push(format!("settings.raw: {e:#}"));
+                    }
+                }
+            }
+            ("khub916", "lighting") => {
+                let profile = hex_field(name, sec, "profile", &mut errs);
+                if !profile.is_empty() {
+                    if let Err(e) = omg_proto_khub916::validate_profile_blob(&profile) {
+                        errs.push(format!("lighting.profile: {e:#}"));
+                    }
+                }
+                let blob = hex_field(name, sec, "light_data", &mut errs);
+                if !blob.is_empty() {
+                    if let Err(e) = omg_proto_khub916::light::validate_light_data_base(&blob) {
+                        errs.push(format!("lighting.light_data: {e:#}"));
+                    }
+                }
+                match sec["custom"].as_array() {
+                    Some(custom) if custom.len() == omg_proto_khub916::CUSTOM_LIGHT_ENTRIES => {
+                        if custom.iter().any(|c| {
+                            ["r", "g", "b"]
+                                .iter()
+                                .any(|k| u64_in(&c[*k], 255).is_none())
+                        }) {
+                            errs.push("lighting.custom: entry missing r/g/b in 0..=255".into());
+                        }
+                    }
+                    _ => errs.push(format!(
+                        "lighting.custom: want exactly {} entries",
+                        omg_proto_khub916::CUSTOM_LIGHT_ENTRIES
+                    )),
+                }
+            }
+            ("compx", "settings") => {
+                if let Err(e) = crate::profile::mouse_config_from_json(&sec["state"]) {
+                    errs.push(format!("settings.state: {e:#}"));
+                }
+            }
+            ("compx", "lighting") => {
+                if let Err(e) = light_from_snapshot(&sec["light"]) {
+                    errs.push(format!("lighting.light: {e:#}"));
+                }
+            }
+            _ => unreachable!("kind gate above"),
+        }
+    }
+    errs
+}
+
 fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
     let path = store_path(id, "snapshots.json")?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("cannot read snapshot '{}': {e}", path.display()))?;
     let snaps: Value =
         serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("snapshot is not JSON: {e}"))?;
-    let sections = snaps["sections"]
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("snapshot has no 'sections' object"))?;
-    if sections.is_empty() {
-        bail!("snapshot '{id}' recorded no applied sections — nothing to restore");
-    }
     let protocol = snaps["device"]["protocol"]
         .as_str()
         .unwrap_or("")
         .to_string();
+    // Validate the WHOLE snapshot before opening a session or writing.
+    let validation_errors = validate_rollback_snapshot(&snaps);
     if !yes {
         println!("rollback plan for config apply '{id}' ({protocol}):");
-        for name in sections.keys() {
-            println!("  {name}");
+        if let Some(sections) = snaps["sections"].as_object() {
+            for name in sections.keys() {
+                println!("  {name}");
+            }
         }
-        println!("re-run with --yes to restore the snapshot");
-        return Ok(ExitCode::SUCCESS);
+        if validation_errors.is_empty() {
+            println!("re-run with --yes to restore the snapshot");
+            return Ok(ExitCode::SUCCESS);
+        }
+        for e in &validation_errors {
+            println!("  invalid: {e}");
+        }
+        return Ok(ExitCode::FAILURE);
     }
 
     let mut results: Vec<Value> = Vec::new();
-    let mut any_failed = false;
+    // Journal is ALWAYS written with the outcome — validation failure,
+    // no device, device mismatch, partial and success alike.
+    let finish = |results: Vec<Value>, code: ExitCode| -> Result<ExitCode> {
+        let rolled = results
+            .iter()
+            .filter(|r| r["status"].as_str() == Some("rolled_back"))
+            .count();
+        let status = if !results.is_empty() && rolled == results.len() {
+            "rolled_back"
+        } else if rolled > 0 {
+            "partial"
+        } else {
+            "failed"
+        };
+        let journal = json!({ "id": id, "status": status, "results": results });
+        let journal_ok =
+            match store_path(id, "rollback.json").and_then(|p| save_store_json(&p, &journal)) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("warning: could not write rollback journal: {e:#}");
+                    false
+                }
+            };
+        if cli.json {
+            print_json(&journal)?;
+        } else {
+            for r in journal["results"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  {:<15} {} — {}",
+                    r["section"].as_str().unwrap_or("?"),
+                    r["status"].as_str().unwrap_or("?"),
+                    r["detail"]
+                );
+            }
+            println!("rollback {status}");
+        }
+        Ok(if journal_ok && status == "rolled_back" {
+            code
+        } else if code == ExitCode::SUCCESS {
+            ExitCode::FAILURE
+        } else {
+            code
+        })
+    };
+
+    if !validation_errors.is_empty() {
+        for e in &validation_errors {
+            results.push(json!({
+                "section": "validation", "status": "failed", "detail": e,
+            }));
+        }
+        return finish(results, ExitCode::FAILURE);
+    }
+    let sections = snaps["sections"].as_object().expect("validated");
+
     match protocol.as_str() {
         "khub916" => {
             let (d, mut kb) = match kb916_session(cli)? {
                 Ok(s) => s,
-                Err(code) => return Ok(code),
+                Err(code) => {
+                    results.push(json!({
+                        "section": "device", "status": "failed",
+                        "detail": "no khub916 device session",
+                    }));
+                    return finish(results, code);
+                }
             };
-            // Never restore onto a different device than the one the
-            // snapshot was taken from.
-            verify_rollback_device(&snaps["device"], &d)?;
+            if let Err(e) = verify_rollback_device(&snaps["device"], &d) {
+                results.push(json!({
+                    "section": "device", "status": "failed", "detail": format!("{e:#}"),
+                }));
+                return finish(results, ExitCode::FAILURE);
+            }
             // Keymap args first (macro binds live in keymap slots), then
-            // the macro region, then the profile blob.
+            // the macro region, then the profile blob. Per-section
+            // errors are collected; later sections still attempt.
             if let Some(k) = sections.get("keymap") {
                 for a in k["args"].as_array().cloned().unwrap_or_default() {
                     let layer = a["layer"].as_u64().unwrap_or(0) as u8;
@@ -1607,6 +1853,13 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                         })
                         .unwrap_or_default();
                     let r = kb.write_keymap_rmw(layer, system, |cur| {
+                        if cur.len() != values.len() {
+                            bail!(
+                                "keymap snapshot has {} values, device table has {} — refusing whole-table restore",
+                                values.len(),
+                                cur.len()
+                            );
+                        }
                         *cur = values.clone();
                         Ok(())
                     });
@@ -1615,23 +1868,17 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                             "section":"keymap","status":"rolled_back",
                             "detail":format!("layer {layer} system {system}"),
                         })),
-                        Ok(_) => {
-                            any_failed = true;
-                            results.push(json!({"section":"keymap","status":"failed","detail":"read-back mismatch"}));
-                        }
-                        Err(e) => {
-                            any_failed = true;
-                            results.push(json!({"section":"keymap","status":"failed","detail":format!("{e:#}")}));
-                        }
+                        Ok(_) => results.push(json!({"section":"keymap","status":"failed","detail":"read-back mismatch"})),
+                        Err(e) => results.push(json!({"section":"keymap","status":"failed","detail":format!("{e:#}")})),
                     }
                 }
             }
             if let Some(m) = sections.get("macros") {
-                let region = unhex(m["region"].as_str().unwrap_or(""))?;
+                let region = unhex(m["region"].as_str().unwrap_or("")).unwrap_or_default();
                 match kb.write_macro_region(&region) {
                     Ok(o) if o.verified => {
-                        // Restore bind slots to their pre-apply values.
-                        for b in m["binds"].as_array().cloned().unwrap_or_default() {
+                        let binds = m["binds"].as_array().cloned().unwrap_or_default();
+                        for b in &binds {
                             let layer = b["layer"].as_u64().unwrap_or(0) as u8;
                             let system = b["system"].as_u64().unwrap_or(0) as u8;
                             let key = b["key"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -1643,108 +1890,89 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                                 cur[key] = old;
                                 Ok(())
                             });
-                            if r.map(|o| o.verified).unwrap_or(false) {
-                                results.push(json!({"section":"macros","status":"rolled_back","detail":format!("bind layer {layer} system {system} key {key}")}));
-                            } else {
-                                any_failed = true;
-                                results.push(json!({"section":"macros","status":"failed","detail":"bind restore failed"}));
+                            match r {
+                                Ok(o) if o.verified => results.push(json!({"section":"macros","status":"rolled_back","detail":format!("bind layer {layer} system {system} key {key}")})),
+                                Ok(_) => results.push(json!({"section":"macros","status":"failed","detail":"bind read-back mismatch"})),
+                                Err(e) => results.push(json!({"section":"macros","status":"failed","detail":format!("{e:#}")})),
                             }
                         }
-                        if m["binds"].as_array().is_none_or(|b| b.is_empty()) {
+                        if binds.is_empty() {
                             results.push(json!({"section":"macros","status":"rolled_back","detail":"region restored"}));
                         }
                     }
-                    Ok(_) => {
-                        any_failed = true;
-                        results.push(json!({"section":"macros","status":"failed","detail":"region read-back mismatch"}));
-                    }
-                    Err(e) => {
-                        any_failed = true;
-                        results.push(
-                            json!({"section":"macros","status":"failed","detail":format!("{e:#}")}),
-                        );
-                    }
+                    Ok(_) => results.push(json!({"section":"macros","status":"failed","detail":"region read-back mismatch"})),
+                    Err(e) => results.push(
+                        json!({"section":"macros","status":"failed","detail":format!("{e:#}")}),
+                    ),
                 }
             }
             if let Some(s) = sections.get("settings") {
-                if s["kind"].as_str() == Some("khub916-profile") {
-                    let raw = unhex(s["raw"].as_str().unwrap_or(""))?;
-                    match kb.write_profile(&raw) {
-                        Ok(o) if o.verified => results.push(json!({
-                            "section":"settings","status":"rolled_back","detail":"profile blob",
-                        })),
-                        _ => {
-                            any_failed = true;
-                            results.push(json!({"section":"settings","status":"failed","detail":"profile restore failed"}));
-                        }
-                    }
+                let raw = unhex(s["raw"].as_str().unwrap_or("")).unwrap_or_default();
+                match kb.write_profile(&raw) {
+                    Ok(o) if o.verified => results.push(json!({
+                        "section":"settings","status":"rolled_back","detail":"profile blob",
+                    })),
+                    Ok(_) => results.push(json!({"section":"settings","status":"failed","detail":"profile read-back mismatch"})),
+                    Err(e) => results.push(json!({"section":"settings","status":"failed","detail":format!("{e:#}")})),
                 }
             }
             if let Some(l) = sections.get("lighting") {
-                if l["kind"].as_str() == Some("khub916-lighting") {
-                    // Restore cmd 6 → cmd 4 → cmd 10 from the snapshot,
-                    // each read-back verified; any failure is reported,
-                    // never silently swallowed.
-                    let restore = (|| -> Result<()> {
-                        // §Safety 6: validate the snapshot's light-data
-                        // blob before the first restore write — a short
-                        // blob must not surface after cmd 6/4 landed.
-                        let blob = unhex(l["light_data"].as_str().unwrap_or(""))?;
-                        if !blob.is_empty() {
-                            omg_proto_khub916::light::validate_light_data_base(&blob)?;
-                        }
-                        let custom: Vec<omg_proto_khub916::Rgb> = l["custom"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .map(|c| omg_proto_khub916::Rgb {
-                                        r: c["r"].as_u64().unwrap_or(0) as u8,
-                                        g: c["g"].as_u64().unwrap_or(0) as u8,
-                                        b: c["b"].as_u64().unwrap_or(0) as u8,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !custom.is_empty() {
-                            let o = kb.write_custom_light_colors(&custom)?;
-                            if !o.verified {
-                                bail!("custom colours read-back mismatch");
-                            }
-                        }
-                        let profile = unhex(l["profile"].as_str().unwrap_or(""))?;
-                        if !profile.is_empty() {
-                            let o = kb.write_profile(&profile)?;
-                            if !o.verified {
-                                bail!("profile read-back mismatch");
-                            }
-                        }
-                        let blob = unhex(l["light_data"].as_str().unwrap_or(""))?;
-                        if !blob.is_empty() {
-                            let o = kb.write_light_data(&blob)?;
-                            if !o.verified {
-                                bail!("light data read-back mismatch");
-                            }
-                        }
-                        Ok(())
-                    })();
-                    match restore {
-                        Ok(()) => results.push(json!({
-                            "section":"lighting","status":"rolled_back","detail":"lighting restored (cmd 6/4/10)",
-                        })),
-                        Err(e) => {
-                            any_failed = true;
-                            results.push(json!({"section":"lighting","status":"failed","detail":format!("{e:#}")}));
-                        }
+                // Restore cmd 6 → cmd 4 → cmd 10; snapshot already
+                // validated whole, so no field can be silently absent.
+                let restore = (|| -> Result<()> {
+                    let custom: Vec<omg_proto_khub916::Rgb> = l["custom"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|c| omg_proto_khub916::Rgb {
+                                    r: c["r"].as_u64().unwrap_or(0) as u8,
+                                    g: c["g"].as_u64().unwrap_or(0) as u8,
+                                    b: c["b"].as_u64().unwrap_or(0) as u8,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let o = kb.write_custom_light_colors(&custom)?;
+                    if !o.verified {
+                        bail!("custom colours read-back mismatch");
                     }
+                    let profile = unhex(l["profile"].as_str().unwrap_or(""))?;
+                    let o = kb.write_profile(&profile)?;
+                    if !o.verified {
+                        bail!("profile read-back mismatch");
+                    }
+                    let blob = unhex(l["light_data"].as_str().unwrap_or(""))?;
+                    let o = kb.write_light_data(&blob)?;
+                    if !o.verified {
+                        bail!("light data read-back mismatch");
+                    }
+                    Ok(())
+                })();
+                match restore {
+                    Ok(()) => results.push(json!({
+                        "section":"lighting","status":"rolled_back","detail":"lighting restored (cmd 6/4/10)",
+                    })),
+                    Err(e) => results.push(json!({"section":"lighting","status":"failed","detail":format!("{e:#}")})),
                 }
             }
         }
         "compx" => {
             let (d, mut m) = match crate::open_mouse(cli)? {
                 Some(s) => s,
-                None => bail!("no Compx mouse detected"),
+                None => {
+                    results.push(json!({
+                        "section": "device", "status": "failed",
+                        "detail": "no Compx mouse detected",
+                    }));
+                    return finish(results, ExitCode::from(2));
+                }
             };
-            verify_rollback_device(&snaps["device"], &d)?;
+            if let Err(e) = verify_rollback_device(&snaps["device"], &d) {
+                results.push(json!({
+                    "section": "device", "status": "failed", "detail": format!("{e:#}"),
+                }));
+                return finish(results, ExitCode::FAILURE);
+            }
             if let Some(s) = sections.get("settings") {
                 let state = &s["state"];
                 match crate::profile::mouse_config_from_json(state).and_then(|want| {
@@ -1754,16 +1982,11 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     Ok(problems) if problems.is_empty() => results.push(json!({
                         "section":"settings","status":"rolled_back","detail":"config restored",
                     })),
-                    Ok(problems) => {
-                        any_failed = true;
-                        results.push(
-                            json!({"section":"settings","status":"failed","detail":problems}),
-                        );
-                    }
-                    Err(e) => {
-                        any_failed = true;
-                        results.push(json!({"section":"settings","status":"failed","detail":format!("{e:#}")}));
-                    }
+                    Ok(problems) => results
+                        .push(json!({"section":"settings","status":"failed","detail":problems})),
+                    Err(e) => results.push(
+                        json!({"section":"settings","status":"failed","detail":format!("{e:#}")}),
+                    ),
                 }
             }
             if let Some(l) = sections.get("lighting") {
@@ -1778,37 +2001,16 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     Ok(()) => results.push(json!({
                         "section":"lighting","status":"rolled_back","detail":"light restored",
                     })),
-                    Err(e) => {
-                        any_failed = true;
-                        results.push(json!({"section":"lighting","status":"failed","detail":format!("{e:#}")}));
-                    }
+                    Err(e) => results.push(
+                        json!({"section":"lighting","status":"failed","detail":format!("{e:#}")}),
+                    ),
                 }
             }
         }
-        other => bail!("no rollback path for protocol '{other}'"),
+        _ => unreachable!("protocol validated above"),
     }
 
-    let journal = json!({
-        "id": id,
-        "status": if any_failed { "partial" } else { "rolled_back" },
-        "results": results,
-    });
-    if let Err(e) = save_store_json(&store_path(id, "rollback.json")?, &journal) {
-        eprintln!("warning: could not write rollback journal: {e:#}");
-    }
-    for r in &journal["results"].as_array().cloned().unwrap_or_default() {
-        println!(
-            "  {:<15} {} — {}",
-            r["section"].as_str().unwrap_or("?"),
-            r["status"].as_str().unwrap_or("?"),
-            r["detail"]
-        );
-    }
-    Ok(if any_failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    finish(results, ExitCode::SUCCESS)
 }
 
 // ── config get ─────────────────────────────────────────────────────────
@@ -2615,5 +2817,81 @@ mod tests {
         ))
         .expect("repo schema readable");
         assert_eq!(DEVICE_CONFIG_SCHEMA, on_disk);
+    }
+
+    #[test]
+    fn rollback_snapshot_validation_collects_every_error() {
+        // Unknown section + wrong kind + missing args + corrupt hex
+        // are all reported together, before any write — none skipped.
+        let snaps = json!({
+            "device": {"protocol": "khub916", "vid": 0x258a, "pid": 0x010c},
+            "sections": {
+                "bogus": {"kind": "whatever"},
+                "keymap": {"kind": "wrong-kind"},
+                "macros": {"kind": "khub916-macros", "region": "zz"},
+                "settings": {"kind": "khub916-profile", "raw": "00"},
+                "lighting": {"kind": "khub916-lighting"}
+            }
+        });
+        let errs = validate_rollback_snapshot(&snaps);
+        let joined = errs.join("\n");
+        assert!(joined.contains("unknown section 'bogus'"), "{joined}");
+        assert!(joined.contains("kind 'wrong-kind'"), "{joined}");
+        assert!(joined.contains("macros.region"), "{joined}");
+        assert!(joined.contains("macros.binds"), "{joined}");
+        assert!(joined.contains("settings.raw"), "{joined}");
+        assert!(joined.contains("lighting.profile"), "{joined}");
+        assert!(joined.contains("lighting.custom"), "{joined}");
+        assert!(errs.len() >= 7, "{errs:?}");
+    }
+
+    #[test]
+    fn rollback_snapshot_validation_empty_and_unknown_protocol() {
+        let empty = json!({
+            "device": {"protocol": "khub916", "vid": 1, "pid": 2},
+            "sections": {}
+        });
+        assert!(validate_rollback_snapshot(&empty)
+            .iter()
+            .any(|e| e.contains("nothing to restore")));
+        let unknown = json!({
+            "device": {"protocol": "nope", "vid": 1, "pid": 2},
+            "sections": {"settings": {"kind": "x"}}
+        });
+        assert!(validate_rollback_snapshot(&unknown)
+            .iter()
+            .any(|e| e.contains("unknown rollback protocol")));
+        let no_id = json!({
+            "device": {"protocol": "compx"},
+            "sections": {"lighting": {"kind": "compx-lighting", "light": {}}}
+        });
+        let errs = validate_rollback_snapshot(&no_id);
+        assert!(
+            errs.iter().any(|e| e.contains("no device identity")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("lighting.light")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn rollback_snapshot_validation_accepts_well_formed() {
+        let mut profile = vec![0u8; 128];
+        profile[126] = 0x5A;
+        profile[127] = 0xA5;
+        let snaps = json!({
+            "device": {"protocol": "khub916", "vid": 0x258a, "pid": 0x010c},
+            "sections": {
+                "settings": {"kind": "khub916-profile", "raw": hex(&profile)},
+                "keymap": {"kind": "khub916-keymap", "args": [
+                    {"layer": 0, "system": 0, "values": [1, 2, 3]}
+                ]}
+            }
+        });
+        assert_eq!(validate_rollback_snapshot(&snaps), Vec::<String>::new());
+        // Strict light snapshot: missing fields are errors, not defaults.
+        assert!(light_from_snapshot(&json!({"on": true})).is_err());
     }
 }
