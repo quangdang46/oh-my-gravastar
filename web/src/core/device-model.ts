@@ -191,9 +191,10 @@ export function detectDevice(info: DeviceLike): DetectedDevice {
       model: entry?.name ?? info.catalogName ?? info.productName ?? null,
       catalogModel: entry?.model ?? info.catalogModel ?? null,
       transport,
+      // §Safety 5: never surface the raw UUID in detail strings.
       detail: entry
-        ? `khub916 device UUID ${info.uuid} (catalog: ${entry.model})`
-        : `khub916 device UUID ${info.uuid}`,
+        ? `khub916 device (UUID redacted, catalog: ${entry.model})`
+        : 'khub916 device (UUID redacted)', 
     };
   }
 

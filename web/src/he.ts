@@ -600,9 +600,10 @@ export class HeSession {
   /**
    * Write a key's advanced-key config (`06 02 …`). SOCD/RS are
    * cross-linked two-packet writes sent sequentially. Returns the
-   * decoded echo of each packet (one entry, or two for SOCD/RS) — the
-   * echoes are the vendor's only confirmation; there is no separate
-   * read-back compare (matches `HeKeyboard::set_higher_key`).
+   * decoded echo of each packet (one entry, or two for SOCD/RS).
+   * Verify: a separate `higherKey` read-back must equal the requested
+   * params (mode + payload, row/col checked) — echoes alone are not
+   * proof the config landed (#34, mirrors the Rust `kb hk set`).
    */
   async setHigherKey(row: number, col: number, params: HigherKeyParams): Promise<HigherKeyConfig[]> {
     const out: HigherKeyConfig[] = [];
@@ -613,6 +614,12 @@ export class HeSession {
         throw new Error(`he: unknown higher-key reply mode ${d[4]}`);
       }
       out.push(cfg);
+    }
+    const back = await this.higherKey(row, col, params.mode);
+    if (!higherKeyMatches(back, params, row, col)) {
+      throw new Error(
+        'the advanced-key change was not saved — read-back does not match the requested configuration',
+      );
     }
     return out;
   }
@@ -648,6 +655,68 @@ export class HeSession {
       throw new Error('the macro data was not saved — the keyboard did not confirm it');
     }
     return { command: '07/04', verified: true };
+  }
+}
+
+/**
+ * Does a higher-key read-back equal the requested params? Mode, row/col
+ * and every payload field must match; deadbands compare at wire (µm)
+ * resolution. Exported for tests.
+ */
+export function higherKeyMatches(
+  back: HigherKeyConfig,
+  want: HigherKeyParams,
+  row: number,
+  col: number,
+): boolean {
+  if (back.mode !== want.mode || back.row !== row || back.col !== col) return false;
+  const nums = (a: readonly number[], b: readonly number[]) =>
+    a.length === b.length && a.every((v, i) => (v & 0xffff) === ((b[i] ?? -1) & 0xffff));
+  const mms = (a: readonly number[], b: readonly number[]) =>
+    a.length === b.length &&
+    a.every((v, i) => Math.round(v * 1000) === Math.round((b[i] ?? NaN) * 1000));
+  switch (want.mode) {
+    case 'none':
+      return true;
+    case 'dks': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'dks' }>).params;
+      return nums(p.kcs, want.params.kcs) && nums(p.trps, want.params.trps) && mms(p.dbs, want.params.dbs);
+    }
+    case 'mpt': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'mpt' }>).params;
+      return nums(p.kcs, want.params.kcs) && mms(p.dbs, want.params.dbs);
+    }
+    case 'mt': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'mt' }>).params;
+      return nums(p.kcs, want.params.kcs) && (p.time & 0xffff) === (want.params.time & 0xffff);
+    }
+    case 'tgl': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'tgl' }>).params;
+      return (p.kcs & 0xffff) === (want.params.kcs & 0xffff) && (p.time & 0xffff) === (want.params.time & 0xffff);
+    }
+    case 'end': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'end' }>).params;
+      return nums(p.kcs, want.params.kcs) && (p.delay & 0xffff) === (want.params.delay & 0xffff);
+    }
+    case 'socd': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'socd' }>).params;
+      return (
+        p.row2 === want.params.row2 &&
+        p.col2 === want.params.col2 &&
+        nums(p.kcs, want.params.kcs) &&
+        (p.delay & 0xffff) === (want.params.delay & 0xffff) &&
+        p.direction === want.params.direction
+      );
+    }
+    case 'rs': {
+      const p = (back as Extract<HigherKeyConfig, { mode: 'rs' }>).params;
+      return (
+        p.row2 === want.params.row2 &&
+        p.col2 === want.params.col2 &&
+        nums(p.kcs, want.params.kcs) &&
+        (p.delay & 0xffff) === (want.params.delay & 0xffff)
+      );
+    }
   }
 }
 

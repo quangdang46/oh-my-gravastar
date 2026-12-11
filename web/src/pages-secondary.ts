@@ -103,7 +103,8 @@ function msg(e: unknown): string {
 export function snapshotToJson(snap: DeviceSnapshot): string {
   const doc = {
     device_info: {
-      uuid: snap.info.uuid,
+      // AGENTS.md §Safety 5: UUID redacted in snapshot/export JSON.
+      uuid: '[redacted]',
       version: snap.info.versionHex,
       screen_size: snap.info.screenSize,
       screen: snap.info.screen,
@@ -172,7 +173,7 @@ export async function buildProfileExport(): Promise<Record<string, unknown>> {
     device_info: await sec(async () => {
       const i = snap.info;
       return {
-        uuid: i.uuid,
+        uuid: '[redacted]', // §Safety 5 — see snapshotToJson
         version: i.versionHex,
         screen_size: i.screenSize,
         screen: i.screen,

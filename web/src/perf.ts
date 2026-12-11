@@ -434,7 +434,7 @@ async function saveHk(
     banks.set(params.mode, back);
     hkBanks.set(perfKey(row, col), banks);
     setStatus(
-      `Advanced-key settings for r${row}c${col} saved — device echoed mode ${echoes.length} packet(s).`,
+      `Advanced-key settings for r${row}c${col} saved — verified by read-back (${echoes.length} packet(s) echoed).`,
     );
   } catch (e) {
     setStatus(`Could not save advanced-key settings: ${e instanceof Error ? e.message : String(e)}`, true);

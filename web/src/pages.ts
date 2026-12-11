@@ -273,7 +273,8 @@ function renderDevice(root: HTMLElement): void {
   rawCard.append(el('h2', '', 'Connection details'));
   const rawDl = el('dl', 'kv');
   kv(rawDl, 'Model id', snap.info.catalogModel ?? '—');
-  kv(rawDl, 'Device ID', snap.info.uuid);
+  // AGENTS.md §Safety 5: UUID is serial-class — never displayed.
+  kv(rawDl, 'Device ID', '[redacted]');
   kv(rawDl, 'Stored settings', `${snap.profile.raw.length} bytes`);
   kv(
     rawDl,

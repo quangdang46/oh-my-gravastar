@@ -20,7 +20,7 @@ use omg_music::{
     KeyPoint, KeyPos, LayerKind, LayerMixer, ModeKind, ModeRenderer, Palette, PulseMode, PulseViz,
     SpectrumViz,
 };
-use omg_proto_khub916::{KeyValue, Khub916};
+use omg_proto_khub916::{KeyValue, Khub916, WriteOutcome};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::ExitCode;
@@ -318,6 +318,40 @@ pub(crate) struct FrameStream {
     started: Instant,
 }
 
+/// One restore step report + whether the restore as a whole must be
+/// treated as failed. `Ok(verified: false)` is NOT restored (#34): the
+/// write was sent but read-back did not confirm it, so callers report
+/// `restored: false` and exit 1 instead of claiming success.
+pub(crate) fn restore_step(step: &str, result: Result<WriteOutcome>) -> (Value, bool) {
+    match result {
+        Ok(o) => (
+            json!({
+                "step": step, "command": o.command, "verified": o.verified,
+            }),
+            !o.verified,
+        ),
+        Err(e) => (json!({ "step": step, "error": format!("{e:#}") }), true),
+    }
+}
+
+/// Human line for one restore step; unverified steps say so explicitly
+/// instead of printing nothing.
+pub(crate) fn restore_step_text(s: &Value) -> Option<String> {
+    match (
+        s["step"].as_str(),
+        s["verified"].as_bool(),
+        s["error"].as_str(),
+    ) {
+        (Some(step), Some(true), _) => Some(format!("  {step}: verified (cmd {})", s["command"])),
+        (Some(step), Some(false), _) => Some(format!(
+            "  {step}: NOT verified (cmd {}) — restore not confirmed",
+            s["command"]
+        )),
+        (Some(step), _, Some(err)) => Some(format!("  {step}: FAILED — {err}")),
+        _ => None,
+    }
+}
+
 /// What ended a [`FrameStream::pump`] run and how the restore went.
 pub(crate) struct PumpOutcome {
     pub sent: u64,
@@ -420,27 +454,20 @@ impl FrameStream {
             }
         }
 
-        // ── Restore pre-stream lighting (verified writes) ─────────────
+        // ── Restore pre-stream lighting (verified writes) ─────────────────
+        // Ok(verified: false) counts as restore failure (#34).
         let mut restore_steps: Vec<Value> = Vec::new();
         let mut restore_failed = false;
-        match self.kb.write_profile(&self.profile_raw) {
-            Ok(o) => restore_steps.push(json!({
-                "step": "restore_profile", "command": o.command, "verified": o.verified,
-            })),
-            Err(e) => {
-                restore_failed = true;
-                restore_steps.push(json!({ "step": "restore_profile", "error": format!("{e:#}") }));
-            }
-        }
-        match self.kb.write_light_data(&self.light_blob) {
-            Ok(o) => restore_steps.push(json!({
-                "step": "restore_light_data", "command": o.command, "verified": o.verified,
-            })),
-            Err(e) => {
-                restore_failed = true;
-                restore_steps
-                    .push(json!({ "step": "restore_light_data", "error": format!("{e:#}") }));
-            }
+        for (step, result) in [
+            ("restore_profile", self.kb.write_profile(&self.profile_raw)),
+            (
+                "restore_light_data",
+                self.kb.write_light_data(&self.light_blob),
+            ),
+        ] {
+            let (report, failed) = restore_step(step, result);
+            restore_failed |= failed;
+            restore_steps.push(report);
         }
 
         PumpOutcome {
@@ -816,16 +843,8 @@ pub(crate) fn run_music(
             stats.last_bpm
         );
         for s in &outcome.restore_steps {
-            match (
-                s["step"].as_str(),
-                s["verified"].as_bool(),
-                s["error"].as_str(),
-            ) {
-                (Some(step), Some(true), _) => {
-                    println!("  {step}: verified (cmd {})", s["command"])
-                }
-                (Some(step), _, Some(err)) => println!("  {step}: FAILED — {err}"),
-                _ => {}
+            if let Some(line) = restore_step_text(s) {
+                println!("{line}");
             }
         }
     }
@@ -847,6 +866,35 @@ pub(crate) fn run_music(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_step_unverified_is_not_restored() {
+        let (report, failed) = restore_step(
+            "restore_profile",
+            Ok(WriteOutcome {
+                command: 4,
+                verified: false,
+            }),
+        );
+        assert!(failed, "Ok(verified:false) must fail the restore");
+        assert_eq!(report["verified"], false);
+        let text = restore_step_text(&report).unwrap();
+        assert!(text.contains("NOT verified"), "{text}");
+
+        let (report, failed) = restore_step(
+            "restore_profile",
+            Ok(WriteOutcome {
+                command: 4,
+                verified: true,
+            }),
+        );
+        assert!(!failed);
+        assert!(restore_step_text(&report).unwrap().contains("verified"));
+
+        let (report, failed) = restore_step("restore_profile", Err(anyhow!("boom")));
+        assert!(failed);
+        assert!(restore_step_text(&report).unwrap().contains("FAILED"));
+    }
 
     #[test]
     fn qwerty_positions_follow_geometry() {
