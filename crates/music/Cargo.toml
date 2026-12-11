@@ -9,6 +9,7 @@ description = "Audio capture -> DSP -> RGB frame pipeline for music-reactive lig
 [dependencies]
 anyhow.workspace = true
 cpal = "0.18"
+rhai = { version = "1.27", default-features = false, features = ["std", "no_module"] }
 rustfft = "6"
 serde.workspace = true
 serde_json.workspace = true
