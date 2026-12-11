@@ -1,5 +1,5 @@
 /**
- * Device context assembly — `docs/AGENT-ARCHITECTURE.md` §2.
+ * Device context assembly — `docs/archive/AGENT-ARCHITECTURE.md` §2.
  *
  * `buildDeviceContext()` reads everything the planner/validator needs to
  * reason about the CONNECTED device: identity + protocol (core/),

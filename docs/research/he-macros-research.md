@@ -1,7 +1,9 @@
 # HE keyboard v2 protocol — categories 6 (HigherKey) & 7 (Macro) reverse notes
 
 Status: **extracted from the official web driver JS** (no hardware capture needed for the
-wire format). Date: 2026-… (see git log). Sources mirrored under `docs/research/he-webapp/`.
+wire format). Date: 2026-… (see git log). Sources mirrored under `docs/research/he-webapp/v2/` (current v2 app);
+the superseded v1 bundles were archived to `docs/archive/vendor/he-webapp-v1/`
+(issue #25, provenance in `docs/archive/vendor/README.md`).
 
 ## Where the driver lives
 
@@ -26,10 +28,12 @@ VID `0x31E3` (12771) PID 4896 — identical to `PIDS` in `crates/proto-he/src/li
 
 Mirrored files:
 
-- `he-webapp/` — current live v1 app (`index-BWI4_t-Z.js` + chunks) and `v2/` — **current
-  live v2 app** (`index-BEtzL_HV.js` engine + `index-Bd5dQyX3.js` device page).
-- `he-webapp/archive-2025-11/` — Wayback snapshot 2025-11-16 of the v1 app
-  (`index-CiCPiWdL.js` + `index-BrEsQfKe.js` + `index-CPkm8clc.js` …); kept for diffing.
+- `he-webapp/v2/` — **current live v2 app** (`index-BEtzL_HV.js` engine +
+  `index-Bd5dQyX3.js` device page).
+- `../archive/vendor/he-webapp-v1/` — archived v1 app (`index-BWI4_t-Z.js` +
+  chunks) and `archive-2025-11/`, a Wayback snapshot 2025-11-16 of the v1 app
+  (`index-CiCPiWdL.js` + `index-BrEsQfKe.js` + `index-CPkm8clc.js` …); kept for
+  diffing/provenance only (issue #25).
 
 The v2 protocol code is all in `v2/index-BEtzL_HV.js` (~900 KB, readable despite minification).
 Key offsets for future re-extraction: enum block ~550300–560600, pack helpers ~560600–561600,

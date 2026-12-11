@@ -1,5 +1,5 @@
 /**
- * Plan executor — `docs/AGENT-ARCHITECTURE.md` §1/§4 and SAFETY-SPEC §4.
+ * Plan executor — `docs/archive/AGENT-ARCHITECTURE.md` §1/§4 and SAFETY-SPEC §4.
  *
  * HARD RULE (vision "Strategic rules" #1): agents never call HID writes
  * directly. `executePlan()` lowers each validated `AgentOp` into

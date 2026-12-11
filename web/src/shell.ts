@@ -90,6 +90,15 @@ export function mountShell(root: HTMLElement): void {
   bg.addEventListener('error', () => bg.remove());
   root.append(bg);
 
+  // Skip link — first focusable element, jumps past the nav (#21).
+  const skipLink = el('a', 'skip-link', t('shell.skipToContent'));
+  skipLink.href = '#main-content';
+  skipLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    document.getElementById('main-content')?.focus();
+  });
+  root.append(skipLink);
+
   // ── Sidebar (vendor `aside.sidebar`) ──────────────────────────────
   const sidebar = el('aside', 'sidebar');
   const deviceName = el('div', 'menu-device-name');
@@ -99,12 +108,14 @@ export function mountShell(root: HTMLElement): void {
   // Performance item is appended separately and stays hidden unless
   // `performanceNavVisible()` reports Hall-effect capabilities.
   const nav = el('nav', 'sidebar-nav');
+  nav.setAttribute('aria-label', t('shell.navLabel'));
   const navItems = new Map<PageId, HTMLAnchorElement>();
   for (const p of NAV_PAGES) {
     const a = el('a', 'nav-item');
     a.href = `#${p.path}`;
     a.dataset.page = p.id;
     const icon = el('span', 'nav-icon');
+    icon.setAttribute('aria-hidden', 'true');
     icon.innerHTML = ICONS[p.id];
     const label = el('span', 'nav-text');
     const tip = el('span', 'nav-tooltip');
@@ -118,6 +129,7 @@ export function mountShell(root: HTMLElement): void {
   perfA.href = `#${PERFORMANCE_NAV.path}`;
   perfA.dataset.page = PERFORMANCE_NAV.id;
   const perfIcon = el('span', 'nav-icon');
+  perfIcon.setAttribute('aria-hidden', 'true');
   perfIcon.innerHTML = ICONS[PERFORMANCE_NAV.id];
   const perfLabel = el('span', 'nav-text');
   const perfTip = el('span', 'nav-tooltip');
@@ -130,6 +142,7 @@ export function mountShell(root: HTMLElement): void {
   const footer = el('div', 'sidebar-footer');
   const collapseBtn = el('button', 'collapse-btn', '✕');
   collapseBtn.type = 'button';
+  collapseBtn.setAttribute('aria-expanded', 'true');
   footer.append(el('h2', 'sidebar-title'), collapseBtn);
   sidebar.append(footer);
 
@@ -139,6 +152,7 @@ export function mountShell(root: HTMLElement): void {
   const topbar = el('header', 'topbar');
   const brand = el('div', 'brand');
   const mark = el('span', 'brand-mark');
+  mark.setAttribute('aria-hidden', 'true');
   mark.innerHTML =
     '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></svg>';
   brand.append(
@@ -179,25 +193,33 @@ export function mountShell(root: HTMLElement): void {
   topbar.append(brand, actions);
 
   const statusEl = el('p', 'status', app.status);
+  // Screen readers announce status changes (connect/write results).
+  statusEl.setAttribute('role', 'status');
+  statusEl.setAttribute('aria-live', 'polite');
   // Shown while the Music page streams cmd-8 frames (app.musicActive) —
   // other pages' lighting writes are effectively overridden until Stop.
   const musicBanner = el('div', 'music-banner');
+  musicBanner.setAttribute('role', 'status');
   // Read-only gate banner (conn-lifecycle): after a silent auto/hot-plug
   // reconnect the session is live for viewing but writes stay blocked
   // until this explicit "Enable editing" click (safety contract R6).
   const editBanner = el('div', 'edit-banner');
+  editBanner.setAttribute('role', 'status');
   const editBannerText = el('span', 'edit-banner-text');
   const editBtn = el('button', 'edit-banner-btn');
   editBtn.type = 'button';
   editBanner.append(editBannerText, editBtn);
   editBanner.hidden = true;
   const unknownBanner = el('div', 'edit-banner');
+  unknownBanner.setAttribute('role', 'status');
   const unknownBannerText = el('span', 'edit-banner-text');
   const unknownBtn = el('button', 'edit-banner-btn');
   unknownBtn.type = 'button';
   unknownBanner.append(unknownBannerText, unknownBtn);
   unknownBanner.hidden = true;
   const page = el('main', 'page');
+  page.id = 'main-content';
+  page.tabIndex = -1; // skip-link target
   mainCol.append(topbar, statusEl, musicBanner, editBanner, unknownBanner, page);
 
   const shell = el('div', 'shell');
@@ -211,6 +233,7 @@ export function mountShell(root: HTMLElement): void {
     collapseBtn.textContent = collapsed ? '☰' : '✕';
     collapseBtn.title = t(collapsed ? 'shell.expand' : 'shell.collapse');
     collapseBtn.setAttribute('aria-label', collapseBtn.title);
+    collapseBtn.setAttribute('aria-expanded', String(!collapsed));
   };
   collapseBtn.addEventListener('click', () => {
     setCollapsed(!sidebar.classList.contains('sidebar-collapsed'));
@@ -223,6 +246,8 @@ export function mountShell(root: HTMLElement): void {
 
   // Static chrome strings — refreshed on mount and on language change.
   const chromeText = (): void => {
+    skipLink.textContent = t('shell.skipToContent');
+    nav.setAttribute('aria-label', t('shell.navLabel'));
     deviceName.textContent = t('shell.noDevice');
     footer.querySelector('.sidebar-title')!.textContent = t('shell.menu');
     connectBtn.textContent = t('shell.connect');
@@ -336,9 +361,9 @@ export function mountShell(root: HTMLElement): void {
       dot,
       document.createTextNode(
         snap
-          ? `${app.deviceLabel || snap.info.catalogName || 'Keyboard'} · ${t('shell.battery')} ${snap.power.percent}%`
+          ? `${app.deviceLabel || snap.info.catalogName || t('shell.keyboard')} · ${t('shell.battery')} ${snap.power.percent}%`
           : connected
-            ? app.deviceLabel || 'Connected'
+            ? app.deviceLabel || t('shell.connected')
             : '',
       ),
     );

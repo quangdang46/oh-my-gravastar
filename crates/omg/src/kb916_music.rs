@@ -491,6 +491,25 @@ impl FrameStream {
     where
         F: FnMut(f32, f32) -> [u8; omg_music::render::FRAME_BYTES],
     {
+        self.pump_fallible(fps, duration, stop, |t, dt| Ok(frame(t, dt)))
+    }
+
+    /// [`FrameStream::pump`] for frame sources that can fail at
+    /// runtime (Rhai effect scripts, foreground-profile switching): a
+    /// closure `Err` stops the stream, is reported as
+    /// `stream_error`, and the verified restore still runs — a bad
+    /// script frame is never replaced with a guessed/black frame and
+    /// silently streamed on.
+    pub(crate) fn pump_fallible<F>(
+        &mut self,
+        fps: f64,
+        duration: Option<f64>,
+        stop: Option<StopRequest>,
+        mut frame: F,
+    ) -> PumpOutcome
+    where
+        F: FnMut(f32, f32) -> std::result::Result<[u8; omg_music::render::FRAME_BYTES], String>,
+    {
         // Defence in depth: never feed NaN/inf/huge to from_secs_f64.
         let fps = if fps.is_finite() {
             fps.clamp(1.0, 30.0)
@@ -528,8 +547,8 @@ impl FrameStream {
             // frame as sent.
             let generated = catch_panic("frame generation", || frame(t, period.as_secs_f32()));
             let mut f = match generated {
-                Ok(f) => f,
-                Err(e) => {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) | Err(e) => {
                     stream_error = Some(e);
                     break;
                 }

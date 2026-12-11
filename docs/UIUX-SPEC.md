@@ -7,10 +7,13 @@
 > means a Web-local engine only, never a Rust backend). This file remains
 > the reference for the Simple/Expert mode model and per-area detail.
 
-Target: 7 areas, two modes, one engine (`docs/vision-full-custom.md` §"Target
-UI"). Current app: Vite+TS+WebHID PWA, vendor-clone dark shell, khub916-only,
-pages `lighting · keys · macro · advanced · device` + secondary
-`basic · config · rhythm · setting` (`web/src/pages.ts:33-46`).
+Target: 7 areas, two modes, one engine (`docs/archive/vision-full-custom.md` §"Target
+UI"). Status (2026-12-11): most §2 areas have shipped in some form
+(keymap undo/search/multi-select, scenes, music page, HE Performance
+Studio, macro timeline/validator, Assistant, profile history, diagnostics
+— see `docs/FEATURE-INVENTORY.md`, which wins on shipped state). The
+"Add:" lists below are the original spec, not a current gap list. Current
+app: Vite+TS+WebHID PWA, khub916 + HE pages (`web/src/pages.ts`).
 
 ## 1. Design principles
 
@@ -55,7 +58,7 @@ Existing: 18-mode grid, speed/brightness, HSV `ColorPicker`, per-key RGB,
 presets, JSON apply with confirm.
 Add: named scenes (save/load/delete localStorage, export/import) — bead
 `nha`; music-reactive page (FFT→cmd-8 frames, level meter, auto-restore) —
-bead `8r8` (in progress); scene = full config (mode+speed+brightness+
+bead `8r8` (shipped: `web/src/music.ts`); scene = full config (mode+speed+brightness+
 colors), not just RGB lists.
 
 ### 2.4 Performance Studio (new, HE-only — bead `xp0`, P3)
@@ -76,7 +79,7 @@ CLI/firmware-only).
 
 ### 2.6 AI Assistant (new — bead `7js`, P4)
 
-Panel: NL request → ops (AGENT-ARCHITECTURE §5) → diff preview → approve →
+Panel: NL request → ops (archive/AGENT-ARCHITECTURE.md §5) → diff preview → approve →
 execute → verify report. "Explain my keyboard" view (§5 of that doc).
 Rule-based parser first; LLM optional later, always through the same
 planner/validator/executor.

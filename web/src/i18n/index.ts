@@ -9,9 +9,11 @@
  * - `setLanguage()` notifies subscribers so the shell can re-render
  *   chrome strings; pages re-render on the next state `emit()`.
  *
- * Only surfaces touched by W0 (shell / nav / first-run / confirm modal /
- * dashboard home / status vocabulary) are translated so far — legacy
- * page strings stay English until their modules are migrated.
+ * Translated surfaces: shell / nav / first-run / confirm modal /
+ * dashboard home / status vocabulary (W0) plus Device page, secondary
+ * pages (layout / backup / music redirect / sleep) headings and main
+ * labels (#21). Deeper editor strings (lighting/macro/remap internals,
+ * error details) stay English until their modules are migrated.
  */
 
 import { en, type StringKey, type Strings } from './en.ts';
