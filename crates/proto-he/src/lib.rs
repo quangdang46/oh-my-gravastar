@@ -840,7 +840,7 @@ impl HeKeyboard {
             .take_while(|&&b| b != 0)
             .map(|&b| b as char)
             .collect();
-        let build_time = if ts.len() == 16 && ts.as_bytes()[10] == b':' {
+        let build_time = if ts.len() == 16 && ts.is_ascii() && ts.as_bytes()[10] == b':' {
             format!("{}-{}-{} {}", &ts[0..4], &ts[4..6], &ts[6..8], &ts[8..])
         } else {
             ts
@@ -897,6 +897,7 @@ impl HeKeyboard {
     /// Reads the keycode of a single key (`03 03`).
     /// Hardware-unverified: inferred from the vendor JS.
     pub fn key_code(&mut self, layer: u8, row: u8, col: u8) -> Result<u16> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
         let d = self.request_matching(&[LAYOUT, KEY_CODE_READ, layer, row, col], 600, 5, 7)?; // rd16(5)
         Ok(rd16(&d, 5))
     }
@@ -905,6 +906,7 @@ impl HeKeyboard {
     /// Keycodes `0xF200`/`0xF203` are rejected (blacklist).
     /// Hardware-unverified: inferred from the vendor JS.
     pub fn set_key_code(&mut self, layer: u8, row: u8, col: u8, code: u16) -> Result<()> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
         ensure!(
             !keycode_blacklisted(code),
             "keycode {code:#06x} is blacklisted"
@@ -1021,11 +1023,13 @@ impl HeKeyboard {
     // ── Performance ────────────────────────────────────────────────────
 
     pub fn key_perf(&mut self, row: u8, col: u8) -> Result<KeyPerf> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
         let d = self.req(&[PERFORMANCE, 1, row, col], 27)?; // parse_key_perf reads to rd16(25)
         Ok(parse_key_perf(&d))
     }
 
     pub fn set_key_perf(&mut self, row: u8, col: u8, p: &KeyPerf) -> Result<()> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
         let pkt = key_perf_packet(row, col, p);
         self.req(&pkt, pkt.len()).map(|_| ())
     }
@@ -1049,6 +1053,7 @@ impl HeKeyboard {
     /// (`HK_NONE`…`HK_RS`). The reply's own mode byte selects the decode,
     /// matching the driver.
     pub fn higher_key(&mut self, row: u8, col: u8, mode: u8) -> Result<HigherKeyConfig> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
         let d = self.request_matching(&[HIGHER_KEY, HK_READ, row, col, mode], 600, 5, 21)?; // worst-case mode DKS: parse_higher_key reads to mm(19)
         parse_higher_key(&d)
             .ok_or_else(|| anyhow::anyhow!("unknown higher-key reply mode {}", d[4]))
@@ -1063,6 +1068,16 @@ impl HeKeyboard {
         col: u8,
         params: &HigherKeyParams,
     ) -> Result<Vec<HigherKeyConfig>> {
+        ensure!(col < 21, "col {col} out of range (matrix has 21 columns)");
+        match params {
+            HigherKeyParams::Socd(s) => {
+                ensure!(s.col2 < 21, "partner col2 {} out of range", s.col2)
+            }
+            HigherKeyParams::Rs(r) => {
+                ensure!(r.col2 < 21, "partner col2 {} out of range", r.col2)
+            }
+            _ => {}
+        }
         for kc in params.key_codes() {
             ensure!(
                 !keycode_blacklisted(kc),

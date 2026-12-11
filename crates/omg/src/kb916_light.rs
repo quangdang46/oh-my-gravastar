@@ -850,6 +850,20 @@ pub(crate) fn validate_cmd8_fps(fps: f64) -> Result<()> {
     Ok(())
 }
 
+/// Longest accepted stream/session duration (7 days). Finite+range
+/// validation is panic hardening: `Duration::from_secs_f64` panics on
+/// NaN/inf/overflow and `Instant + huge` can overflow too.
+pub(crate) const MAX_DURATION_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
+pub(crate) fn validate_duration(duration: Option<f64>) -> Result<()> {
+    if let Some(d) = duration {
+        if !d.is_finite() || d <= 0.0 || d > MAX_DURATION_SECS {
+            bail!("--duration must be in (0, {MAX_DURATION_SECS}] seconds, got {d}");
+        }
+    }
+    Ok(())
+}
+
 /// Parsed `kb916 light stream` options (clap fields flattened into one
 /// struct to keep `cmd_stream` under the argument-count lint).
 pub struct StreamArgs<'a> {
@@ -911,9 +925,7 @@ pub fn cmd_stream(cli: &Cli, args: StreamArgs<'_>) -> Result<ExitCode> {
              (AGENTS.md incident log). Consider --fps 10 or lower."
         );
     }
-    if duration.is_some_and(|d| d <= 0.0) {
-        bail!("--duration must be positive seconds");
-    }
+    validate_duration(duration)?;
 
     let source = match (pattern, file) {
         (Some(p), None) => {
@@ -1222,9 +1234,7 @@ fn cmd_effect(cli: &Cli, command: &Kb916LightEffect) -> Result<ExitCode> {
                 bail!("refusing to write without --yes (docs/plan.md §2: writes are opt-in)");
             }
             validate_cmd8_fps(*fps)?;
-            if duration.is_some_and(|d| !d.is_finite() || d <= 0.0) {
-                bail!("--duration must be positive seconds");
-            }
+            validate_duration(*duration)?;
             let comp = read_composition(file)?;
             if comp.leds != khub_light::GIF_FRAME_BYTES / 3 {
                 bail!(

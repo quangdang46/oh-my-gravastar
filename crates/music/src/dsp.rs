@@ -507,8 +507,8 @@ impl Analyzer {
                     let (bi, _) = flux
                         .iter()
                         .enumerate()
-                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                        .unwrap();
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap_or((0, &0.0));
                     let runner_up = flux
                         .iter()
                         .enumerate()

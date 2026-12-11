@@ -52,9 +52,6 @@ pub enum ConfigCommands {
         /// Execute the writes (still subject to every safety gate).
         #[command(flatten)]
         yes: Yes,
-        /// Explicit dry run (same as omitting `--yes`).
-        #[arg(long)]
-        dry_run: bool,
         /// Plan hash printed by a dry run — binds this approval to
         /// exactly the previewed document, device and section plan.
         /// Required together with `--yes`.
@@ -267,7 +264,13 @@ fn plan_hash(doc: &Value, device: &DeviceInfo, plan: &[SectionPlan]) -> String {
             "vid": device.vid,
             "pid": device.pid,
             "usage_page": device.usage_page,
+            "usage": device.usage,
             "kind": format!("{:?}", device.kind),
+            // Instance identity: approving a preview for one physical
+            // unit must not authorise writes to an identical twin.
+            "path": device.path,
+            "product": device.product,
+            "manufacturer": device.manufacturer,
         },
         "sections": plan
             .iter()
@@ -432,11 +435,25 @@ fn mouse_settings_overlay(
         want.current_stage = v.as_u64().unwrap_or(0) as usize;
     }
     if let Some(dpi) = s.get("dpi").and_then(Value::as_array) {
+        if dpi.len() > want.dpi.len() {
+            bail!(
+                "settings.dpi has {} stages, max {}",
+                dpi.len(),
+                want.dpi.len()
+            );
+        }
         for (i, v) in dpi.iter().enumerate() {
             want.dpi[i] = v.as_u64().unwrap_or(0) as u32;
         }
     }
     if let Some(colors) = s.get("dpi_colors").and_then(Value::as_array) {
+        if colors.len() > want.dpi_colors.len() {
+            bail!(
+                "settings.dpi_colors has {} entries, max {}",
+                colors.len(),
+                want.dpi_colors.len()
+            );
+        }
         for (i, v) in colors.iter().enumerate() {
             want.dpi_colors[i] = hex_color(v.as_str().unwrap_or("#000000"))?;
         }
@@ -810,12 +827,21 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        bail!("odd-length hex string");
+    // Byte-wise: &str slicing at i+2 panics on non-ASCII input whose
+    // byte length happens to be even.
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        bail!("invalid hex string (odd length or non-ASCII)");
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| anyhow::anyhow!("{e}")))
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|c| {
+            let hi = (c[0] as char).to_digit(16);
+            let lo = (c[1] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => Ok(((h << 4) | l) as u8),
+                _ => bail!("invalid hex digit in '{s}'"),
+            }
+        })
         .collect()
 }
 
@@ -1112,8 +1138,14 @@ fn overall_status(results: &[Value]) -> &'static str {
         .filter(|r| r["status"] == "applied_unverified")
         .count();
     let failed = results.iter().filter(|r| r["status"] == "failed").count();
+    let not_applied = results
+        .iter()
+        .filter(|r| r["status"] == "not_applied")
+        .count();
     if applied == 0 && failed == 0 {
         "not_applied"
+    } else if not_applied > 0 && failed == 0 && unverified == 0 {
+        "partial"
     } else if failed > 0 {
         if applied > 0 {
             "partial"
@@ -1141,6 +1173,14 @@ fn verify_rollback_device(snap_dev: &Value, got: &DeviceInfo) -> Result<()> {
             got.vid_pid(),
         );
     };
+    if let Some(want_path) = snap_dev["path"].as_str() {
+        if want_path != got.path {
+            bail!(
+                "rollback refused: snapshot was taken from device instance {want_path},                  connected instance is {} — refusing to restore onto a different unit",
+                got.path
+            );
+        }
+    }
     for (field, w, g) in [
         ("vid", wv, got.vid as u64),
         ("pid", wp, got.pid as u64),
@@ -1176,12 +1216,13 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
             let doc = load_config(file)?;
             let errs = structural_errors(&doc);
             if errs.is_empty() {
-                println!(
-                    "{}: valid against device-config.schema.json (Draft 2020-12)",
-                    file.display()
-                );
                 if cli.json {
                     print_json(&json!({ "file": file, "valid": true, "errors": [] }))?;
+                } else {
+                    println!(
+                        "{}: valid against device-config.schema.json (Draft 2020-12)",
+                        file.display()
+                    );
                 }
                 Ok(ExitCode::SUCCESS)
             } else {
@@ -1194,13 +1235,8 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                 Ok(ExitCode::FAILURE)
             }
         }
-        ConfigCommands::Apply {
-            file,
-            yes,
-            dry_run,
-            approve,
-        } => {
-            if yes.yes && *dry_run {
+        ConfigCommands::Apply { file, yes, approve } => {
+            if yes.yes && cli.dry_run {
                 bail!("--yes and --dry-run are mutually exclusive");
             }
             let doc = load_config(file)?;
@@ -1222,12 +1258,36 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                 }
                 bail!("config failed semantic validation");
             }
-            let devices = matching_devices(&doc)?;
+            let devices = match matching_devices(&doc) {
+                Ok(d) => d,
+                Err(e) => {
+                    if cli.json {
+                        print_json(&json!({
+                            "error": { "code": "no_device", "message": format!("{e:#}") }
+                        }))?;
+                    } else {
+                        eprintln!("error: {e:#}");
+                    }
+                    return Ok(ExitCode::from(2));
+                }
+            };
             let device = if let Some(sel) = cli.device.as_deref() {
                 let hits: Vec<&DeviceInfo> =
                     devices.iter().filter(|d| device_matches(d, sel)).collect();
                 match hits.len() {
-                    0 => bail!("--device '{sel}' matches none of the config's devices"),
+                    0 => {
+                        if cli.json {
+                            print_json(&json!({
+                                "error": { "code": "no_device",
+                                           "message": format!("--device '{sel}' matches none of the config's devices") }
+                            }))?;
+                        } else {
+                            eprintln!(
+                                "error: --device '{sel}' matches none of the config's devices"
+                            );
+                        }
+                        return Ok(ExitCode::from(2));
+                    }
                     1 => hits[0].clone(),
                     n => bail!("--device '{sel}' matches {n} devices; be more specific"),
                 }
@@ -1307,6 +1367,9 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
             // crash mid-apply still leaves an accurate record.
             let protocol = doc["device"]["protocol"].as_str().unwrap_or("");
             let has_planned = plan.iter().any(|p| p.status == SectionStatus::ApplyPlanned);
+            // Serialise RMW/apply on this physical device across
+            // processes; held until the apply arm returns.
+            let _device_lock = crate::state::acquire_target_lock("config-device", &device.path)?;
 
             // Open the session and capture read-only snapshots first.
             // No write happens until `persist_snapshot` succeeds.
@@ -1322,7 +1385,7 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                     "compx" => {
                         let (d, mut m) = match crate::open_mouse(cli)? {
                             Some(s) => s,
-                            None => bail!("no Compx mouse detected"),
+                            None => return Ok(ExitCode::from(2)),
                         };
                         verify_apply_device(&doc["device"], &d)?;
                         snap_sections = snap_compx(&mut m, &doc)?
@@ -1349,6 +1412,14 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                 }
             }
 
+            if let Some(d) = opened.as_ref() {
+                if d.path != device.path {
+                    bail!(
+                        "opened device instance {} is not the approved device {} —                          refusing to write to a different unit",
+                        d.path, device.path
+                    );
+                }
+            }
             let apply_id;
             if has_planned && !snap_sections.is_empty() {
                 let d = opened
@@ -1608,7 +1679,8 @@ pub fn run(cli: &Cli, command: &ConfigCommands) -> Result<ExitCode> {
                     }
                 }
             }
-            Ok(if any_failed {
+            // Desired state not fully applied is not success.
+            Ok(if any_failed || status != "applied" {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -1837,23 +1909,45 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
         .to_string();
     // Validate the WHOLE snapshot before opening a session or writing.
     let validation_errors = validate_rollback_snapshot(&snaps);
-    if !yes {
-        println!("rollback plan for config apply '{id}' ({protocol}):");
-        if let Some(sections) = snaps["sections"].as_object() {
-            for name in sections.keys() {
+    if yes && cli.dry_run {
+        bail!("--yes and --dry-run are mutually exclusive");
+    }
+    if !yes || cli.dry_run {
+        let sections: Vec<String> = snaps["sections"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        if cli.json {
+            print_json(&json!({
+                "dry_run": true, "id": id, "protocol": protocol,
+                "sections": sections,
+                "valid": validation_errors.is_empty(),
+                "errors": validation_errors,
+                "note": "nothing was written; re-run with --yes to restore",
+            }))?;
+        } else {
+            println!("rollback plan for config apply '{id}' ({protocol}):");
+            for name in &sections {
                 println!("  {name}");
             }
+            if validation_errors.is_empty() {
+                println!("re-run with --yes to restore the snapshot");
+            }
+            for e in &validation_errors {
+                println!("  invalid: {e}");
+            }
         }
-        if validation_errors.is_empty() {
-            println!("re-run with --yes to restore the snapshot");
-            return Ok(ExitCode::SUCCESS);
-        }
-        for e in &validation_errors {
-            println!("  invalid: {e}");
-        }
-        return Ok(ExitCode::FAILURE);
+        return Ok(if validation_errors.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
 
+    let _device_lock = crate::state::acquire_target_lock(
+        "config-device",
+        snaps["device"]["path"].as_str().unwrap_or(id),
+    )?;
     let mut results: Vec<Value> = Vec::new();
     // Journal is ALWAYS written with the outcome — validation failure,
     // no device, device mismatch, partial and success alike.
@@ -2313,7 +2407,7 @@ fn khub916_current_doc(
 fn cmd_get(cli: &Cli, layer: u8, system: u8) -> Result<ExitCode> {
     match khub916_current_doc(cli, layer, system)? {
         Ok(doc) => {
-            println!("{}", serde_json::to_string_pretty(&doc)?);
+            print_json(&doc)?;
             Ok(ExitCode::SUCCESS)
         }
         Err(code) => Ok(code),
@@ -2376,10 +2470,7 @@ fn cmd_diff(cli: &Cli, file: &PathBuf, layer: u8, system: u8) -> Result<ExitCode
         Ok(d) => d,
         Err(code) => return Ok(code),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&Value::Array(diffs.clone()))?
-    );
+    print_json(&Value::Array(diffs.clone()))?;
     if diffs.is_empty() {
         Ok(ExitCode::SUCCESS)
     } else {
@@ -2441,7 +2532,7 @@ fn cmd_verify(cli: &Cli, file: &PathBuf, layer: u8, system: u8) -> Result<ExitCo
             "reason": s.detail,
         })).collect::<Vec<_>>(),
     });
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    print_json(&report)?;
     if diffs.is_empty() {
         Ok(ExitCode::SUCCESS)
     } else {
@@ -2699,11 +2790,12 @@ mod tests {
             overall_status(&[row("not_applied"), row("not_applied")]),
             "not_applied"
         );
-        // Verified write + untouched sections → applied.
+        // Verified write + not-applied sections → partial, not applied.
         assert_eq!(
             overall_status(&[row("applied_verified"), row("not_applied")]),
-            "applied"
+            "partial"
         );
+        assert_eq!(overall_status(&[row("applied_verified")]), "applied");
         // Unverified write must not report success.
         assert_eq!(
             overall_status(&[row("applied_unverified")]),
@@ -2823,7 +2915,21 @@ mod tests {
             plan_hash(&doc2, &dev(0x1e7d, 0xf501, 0), &plan_sections(&doc2))
         );
         assert_ne!(h1, plan_hash(&doc, &dev(0x1e7d, 0xf502, 0), &plan));
+        assert_ne!(h1, plan_hash(&doc, &dev(0x1e7d, 0xf502, 0), &plan));
+        // Identical twin at a different HID path => different hash.
+        let mut twin = dev(0x1e7d, 0xf501, 0);
+        twin.path = "other-instance".into();
+        assert_ne!(h1, plan_hash(&doc, &twin, &plan));
         assert_ne!(h1, plan_hash(&doc, &dev(0x1e7d, 0xf501, 1), &plan));
+    }
+
+    #[test]
+    fn unhex_is_ascii_safe() {
+        assert_eq!(unhex("5aa5").unwrap(), vec![0x5a, 0xa5]);
+        // Even byte length, multi-byte chars: slicing would panic.
+        for bad in ["éé", "aé", "zz", "abc"] {
+            assert!(unhex(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

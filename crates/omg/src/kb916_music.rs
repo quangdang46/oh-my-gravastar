@@ -453,6 +453,14 @@ impl FrameStream {
     where
         F: FnMut(f32, f32) -> [u8; omg_music::render::FRAME_BYTES],
     {
+        // Defence in depth: never feed NaN/inf/huge to from_secs_f64.
+        let fps = if fps.is_finite() {
+            fps.clamp(1.0, 30.0)
+        } else {
+            10.0
+        };
+        let duration = duration
+            .filter(|d| d.is_finite() && *d > 0.0 && *d <= crate::kb916_light::MAX_DURATION_SECS);
         let period = Duration::from_secs_f64(1.0 / fps);
         let deadline = duration.map(|d| self.started + Duration::from_secs_f64(d));
         let mut sent: u64 = 0;
@@ -705,9 +713,7 @@ pub(crate) fn run_music(
             }
         }
     };
-    if duration.is_some_and(|d| d <= 0.0) {
-        bail!("duration must be positive seconds");
-    }
+    crate::kb916_light::validate_duration(duration)?;
 
     // Open audio first: a permission/denied error should surface before we
     // touch the keyboard at all.

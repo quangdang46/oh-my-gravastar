@@ -460,6 +460,12 @@ fn materialize_args(step: &PlanStep, for_exec: bool, tmp_dir: &Path) -> Result<M
     };
     match path.as_slice() {
         ["kb916", "set", "keymap"] if args.contains_key("values") => {
+            if args.contains_key("file") {
+                bail!(
+                    "step '{}': give either 'file' or inline 'values', not both",
+                    step.op
+                );
+            }
             let vals = args.remove("values").expect("checked");
             let arr = vals.as_array().ok_or_else(|| {
                 anyhow!("kb916 set keymap 'values' must be an array of u32 values")
@@ -472,6 +478,12 @@ fn materialize_args(step: &PlanStep, for_exec: bool, tmp_dir: &Path) -> Result<M
             args.insert("file".into(), json!(write_tmp("keymap.txt", &text)?));
         }
         ["kb916", "light", "apply"] if args.contains_key("config") => {
+            if args.contains_key("file") {
+                bail!(
+                    "step '{}': give either 'file' or inline 'config', not both",
+                    step.op
+                );
+            }
             let cfg = args.remove("config").expect("checked");
             args.insert(
                 "file".into(),
@@ -510,9 +522,45 @@ fn build_argv(
     }
     argv.extend(step.path.iter().cloned());
 
+    // Reserved globals are supplied by the harness; a step naming one
+    // is a document error, never silently skipped (the author may
+    // believe e.g. dry_run/yes/device took effect).
+    for key in step.args.keys() {
+        if matches!(
+            key.as_str(),
+            "json" | "dry_run" | "dry-run" | "device" | "yes" | "help"
+        ) {
+            bail!(
+                "step '{}': reserved argument '{key}' is not allowed in plan step args                  (use the step/plan device field for device selection;                  json/dry-run/yes are controlled by plan apply)",
+                step.op
+            );
+        }
+    }
+    // Stdin args would block apply / consume operator input.
+    for (k, v) in &step.args {
+        if v.as_str() == Some("-") {
+            bail!(
+                "step '{}': argument '{k}' may not be '-' (stdin) in a plan —                  use inline materialisation or a real file",
+                step.op
+            );
+        }
+    }
     let doc = schema::command_schema(&step.path)
         .ok_or_else(|| anyhow!("unknown command path '{}'", step.op))?;
     let arg_meta = doc["args"].as_array().cloned().unwrap_or_default();
+    // Duplicate canonical spellings (id + dashed long) must not
+    // silently drop one value.
+    for meta in &arg_meta {
+        if let (Some(id), Some(long)) = (meta["name"].as_str(), meta["long"].as_str()) {
+            let dashed = long.trim_start_matches('-');
+            if dashed != id && step.args.contains_key(id) && step.args.contains_key(dashed) {
+                bail!(
+                    "step '{}': argument given twice as '{id}' and '{dashed}'",
+                    step.op
+                );
+            }
+        }
+    }
     let args = materialize_args(step, for_exec, tmp_dir)?;
     let writes = doc["writes"].as_bool().unwrap_or(false);
 
@@ -583,9 +631,12 @@ fn build_argv(
         }
     }
     for key in args.keys() {
-        // `values`/`config` were consumed by materialization above.
+        // `values`/`config` are materialised only for their two ops;
+        // anywhere else they are unknown arguments, never ignored.
+        let materialised = (key == "values" && step.path == ["kb916", "set", "keymap"])
+            || (key == "config" && step.path == ["kb916", "light", "apply"]);
         if !consumed.contains(key)
-            && !matches!(key.as_str(), "values" | "config")
+            && !materialised
             && !arg_meta.iter().any(|m| {
                 m["name"].as_str() == Some(key.as_str())
                     || m["long"].as_str().map(|l| l.trim_start_matches('-')) == Some(key.as_str())
@@ -623,6 +674,9 @@ fn rollback_gap(step: &PlanStep) -> Option<&'static str> {
         ),
         ["profile", "watch"] => Some(
             "'profile watch' is a long-running foreground watcher, not a plan step",
+        ),
+        ["profile", "export"] => Some(
+            "'profile export' writes an arbitrary output file with no plan rollback; run it outside a plan",
         ),
         ["kb916", "light", "stream" | "gif" | "music" | "pixel-art"]
         | ["kb916", "light", "effect", "play"] => Some(
@@ -674,6 +728,39 @@ fn analyze_step(step: &PlanStep) -> StepCheck {
         if let Some(why) = rollback_gap(step) {
             status = "error";
             errors.push(format!("no rollback coverage: {why}"));
+        }
+    }
+
+    // Long-running steps never return control to the journal: refuse
+    // them at validation (a bounded --duration stream is still refused
+    // by the rollback-coverage gate above; watch/runtime/travel have
+    // no plan-safe bounded form).
+    {
+        let p: Vec<&str> = step.path.iter().map(String::as_str).collect();
+        let long_running = match p.as_slice() {
+            ["profile", "watch"] => Some("'profile watch' runs until interrupted"),
+            ["profile", "export"] => {
+                Some("'profile export' is a state write with no plan rollback")
+            }
+            ["runtime", "start"] => Some("'runtime start' is a live session, not a plan step"),
+            ["kb", "travel-matrix"]
+                if step.args.get("watch").and_then(Value::as_bool) == Some(true) =>
+            {
+                Some("'kb travel-matrix --watch' streams until interrupted")
+            }
+            ["kb916", "light", "stream" | "gif" | "music" | "pixel-art"]
+            | ["kb916", "light", "effect", "play"]
+                if !step.args.contains_key("duration") =>
+            {
+                Some("light streaming without --duration runs until interrupted")
+            }
+            _ => None,
+        };
+        if let Some(why) = long_running {
+            status = "error";
+            errors.push(format!(
+                "long-running step refused: {why}; run it outside a plan"
+            ));
         }
     }
 
@@ -1152,8 +1239,15 @@ fn cmd_validate(cli: &Cli, id: &str) -> Result<ExitCode> {
             }
         );
     }
+    let only_blocked = !ok
+        && checks
+            .iter()
+            .filter(|c| matches!(c.status, "error" | "refused" | "blocked"))
+            .all(|c| c.status == "blocked");
     Ok(if ok {
         ExitCode::SUCCESS
+    } else if only_blocked {
+        ExitCode::from(2)
     } else {
         ExitCode::from(1)
     })
@@ -1180,6 +1274,7 @@ pub(crate) struct ExecResult {
 }
 
 impl ExecResult {
+    #[cfg(test)]
     fn failed(error: String) -> Self {
         ExecResult {
             success: false,
@@ -1228,11 +1323,13 @@ fn exec_cli(argv: &[String]) -> ExecResult {
                 .filter_map(|d| serde_json::from_str(d).ok())
                 .collect();
             // Last document carrying a `verified` key wins.
+            // verified:null = unverifiable by design (polling/calibration),
+            // NOT a failed verification.
             let verified = outputs
                 .iter()
                 .rev()
                 .find_map(|v| v.get("verified"))
-                .map(|v| v.as_bool().unwrap_or(false));
+                .and_then(|v| v.as_bool());
             ExecResult {
                 success: exit_code == 0,
                 exit_code: Some(exit_code),
@@ -1241,7 +1338,26 @@ fn exec_cli(argv: &[String]) -> ExecResult {
                 error: (exit_code != 0).then(|| format!("command exited with code {exit_code}")),
             }
         }
-        Err(e) => ExecResult::failed(format!("{e:#}")),
+        Err(e) => {
+            // Preserve captured JSON reports (e.g. light apply steps)
+            // instead of dropping them from the journal.
+            let outputs: Vec<Value> = docs
+                .iter()
+                .filter_map(|d| serde_json::from_str(d).ok())
+                .collect();
+            let verified = outputs
+                .iter()
+                .rev()
+                .find_map(|v| v.get("verified"))
+                .and_then(|v| v.as_bool());
+            ExecResult {
+                success: false,
+                exit_code: Some(1),
+                verified,
+                outputs,
+                error: Some(format!("{e:#}")),
+            }
+        }
     }
 }
 
@@ -1680,6 +1796,8 @@ fn cmd_apply(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
     if !yes {
         bail!("refusing to apply plan '{id}' without --yes (docs/plan.md §2: writes are opt-in)");
     }
+    // One apply/rollback of a given plan at a time, across processes.
+    let _plan_lock = state::acquire_target_lock("plan", id)?;
 
     // Re-validate against the live device set before touching anything.
     let devices = find_devices()?;
@@ -2003,6 +2121,9 @@ fn journal_push_full(
     if let Some(err) = &result.error {
         e["error"] = json!(err);
     }
+    if !result.outputs.is_empty() {
+        e["outputs"] = json!(result.outputs);
+    }
     if step.args.get("index").and_then(Value::as_str) == Some("next") {
         e["args_index"] = json!("next");
     }
@@ -2018,8 +2139,15 @@ fn journal_push_full(
 fn plan_dry_run(cli: &Cli, plan: &PlanDoc, id: &str) -> Result<ExitCode> {
     let devices = find_devices()?;
     let mut entries = Vec::new();
-    for step in &plan.steps {
-        let check = analyze_step(step);
+    let mut valid = true;
+    let mut only_blocked = true;
+    // Mirror apply validation incl. device checks.
+    let mut checks: Vec<StepCheck> = plan.steps.iter().map(analyze_step).collect();
+    conflict_warnings(&plan.steps, &mut checks);
+    let selector = plan.device.clone().or_else(|| cli.device.clone());
+    device_check(&mut checks, &devices, selector.as_deref())?;
+    for (step, check) in plan.steps.iter().zip(checks.iter()) {
+        let check = check.clone();
         let device_sel = step_device_sel(step, plan.device.as_deref(), cli.device.as_deref());
         let argv = build_argv(
             step,
@@ -2035,12 +2163,20 @@ fn plan_dry_run(cli: &Cli, plan: &PlanDoc, id: &str) -> Result<ExitCode> {
             cli.device.as_deref(),
             &devices,
         );
+        if matches!(check.status, "error" | "refused" | "blocked") {
+            valid = false;
+            if check.status != "blocked" {
+                only_blocked = false;
+            }
+        }
         entries.push(json!({
             "step": step.index + 1,
             "op": step.op,
             "risk": check.risk.id(),
             "writes": check.writes,
             "status": check.status,
+            "errors": check.errors,
+            "warnings": check.warnings,
             "device": target.map_or(Value::Null, |d| json!(d.path)),
             "sections": step_sections(step),
             "argv": argv,
@@ -2050,6 +2186,7 @@ fn plan_dry_run(cli: &Cli, plan: &PlanDoc, id: &str) -> Result<ExitCode> {
         print_json(&json!({
             "dry_run": true,
             "id": id,
+            "valid": valid,
             "steps": entries,
             "note": "nothing was sent; snapshots are taken before the first write per section at apply time",
         }))?;
@@ -2072,8 +2209,17 @@ fn plan_dry_run(cli: &Cli, plan: &PlanDoc, id: &str) -> Result<ExitCode> {
             );
         }
         println!("(no bytes sent — re-run with --yes to apply)");
+        if !valid {
+            eprintln!("error: plan has invalid steps — dry-run is not applyable");
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if valid {
+        ExitCode::SUCCESS
+    } else if only_blocked {
+        ExitCode::from(2)
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 // ── rollback ───────────────────────────────────────────────────────────
@@ -2111,6 +2257,7 @@ fn restore_plan_for_device(
     touched: &Map<String, Value>,
     journal: &Value,
     tmp_dir: &Path,
+    for_exec: bool,
 ) -> (RestoreOps, SkippedSections) {
     let mut restores = Vec::new();
     let mut skipped = Vec::new();
@@ -2139,16 +2286,20 @@ fn restore_plan_for_device(
                     "purpose": "plan rollback snapshot",
                     "devices": [entry],
                 });
-                let _ = std::fs::create_dir_all(tmp_dir);
                 let f = tmp_dir.join(format!("restore-{}.json", sanitize_filename(snap_key)));
-                if state::atomic_write(
-                    &f,
-                    serde_json::to_string_pretty(&doc)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .is_ok()
-                {
+                let wrote = if for_exec {
+                    let _ = std::fs::create_dir_all(tmp_dir);
+                    state::atomic_write(
+                        &f,
+                        serde_json::to_string_pretty(&doc)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    )
+                    .is_ok()
+                } else {
+                    true // preview: placeholder path, no file written
+                };
+                if wrote {
                     restores.push((
                         format!("{kind}: restore whole-profile snapshot via profile import"),
                         vec![
@@ -2209,12 +2360,17 @@ fn restore_plan_for_device(
                     ));
                 } else if let Some(values) = keymap_values(reads, &k) {
                     let text = values.join(" ");
-                    let _ = std::fs::create_dir_all(tmp_dir);
                     let f = tmp_dir.join(format!(
                         "keymap-{}.txt",
                         sanitize_filename(&format!("{}-{}", parts[1], parts[2]))
                     ));
-                    if state::atomic_write(&f, text.as_bytes()).is_ok() {
+                    let wrote = if for_exec {
+                        let _ = std::fs::create_dir_all(tmp_dir);
+                        state::atomic_write(&f, text.as_bytes()).is_ok()
+                    } else {
+                        true
+                    };
+                    if wrote {
                         restores.push((
                             format!(
                                 "khub916: restore keymap layer {} system {}",
@@ -2250,13 +2406,13 @@ fn restore_plan_for_device(
                 skipped.push((sec.clone(), "profile snapshot missing/unreadable".into()));
             }
         } else if sec == "colors" && !touched_map.contains_key("light_apply") {
-            if let Some(a) = khub_colors_restore(reads, tmp_dir) {
+            if let Some(a) = khub_colors_restore(reads, tmp_dir, for_exec) {
                 restores.push(("khub916: restore custom per-key colours".into(), a));
             } else {
                 skipped.push((sec.clone(), "colour snapshot missing".into()));
             }
         } else if sec == "light_apply" {
-            if let Some(a) = khub_light_apply_restore(reads, tmp_dir) {
+            if let Some(a) = khub_light_apply_restore(reads, tmp_dir, for_exec) {
                 restores.push(("khub916: restore lighting state (mode+colours)".into(), a));
             } else {
                 skipped.push((
@@ -2404,12 +2560,16 @@ fn keymap_values(reads: &Value, key: &str) -> Option<Vec<String>> {
 
 fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if s.len() % 2 != 0 || !s.is_ascii() {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|c| {
+            let hi = (c[0] as char).to_digit(16)?;
+            let lo = (c[1] as char).to_digit(16)?;
+            Some(((hi << 4) | lo) as u8)
+        })
         .collect()
 }
 
@@ -2472,20 +2632,23 @@ fn colors_table(reads: &Value) -> Option<Vec<String>> {
     )
 }
 
-fn write_restore_file(tmp_dir: &Path, name: &str, v: &Value) -> Option<String> {
-    std::fs::create_dir_all(tmp_dir).ok()?;
+fn write_restore_file(tmp_dir: &Path, name: &str, v: &Value, for_exec: bool) -> Option<String> {
     // Name is caller-fixed today, but never let it escape tmp_dir.
     let f = state::safe_join(tmp_dir, name).ok()?;
-    state::atomic_write(&f, serde_json::to_string(v).ok()?.as_bytes()).ok()?;
+    if for_exec {
+        std::fs::create_dir_all(tmp_dir).ok()?;
+        state::atomic_write(&f, serde_json::to_string(v).ok()?.as_bytes()).ok()?;
+    }
     Some(f.to_string_lossy().into_owned())
 }
 
-fn khub_colors_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>> {
+fn khub_colors_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Option<Vec<String>> {
     let table = colors_table(reads)?;
     let file = write_restore_file(
         tmp_dir,
         "restore-colors.json",
         &json!({ "schema": 1, "keys": { "colors": table } }),
+        for_exec,
     )?;
     Some(step_argv(&PlanStep {
         index: 0,
@@ -2496,7 +2659,7 @@ fn khub_colors_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>> {
     }))
 }
 
-fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>> {
+fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path, for_exec: bool) -> Option<Vec<String>> {
     let light = &reads["light"];
     let state = &light["light"];
     // try_from, never `as`: a snapshot is user-editable, and a wrapped
@@ -2530,7 +2693,7 @@ fn khub_light_apply_restore(reads: &Value, tmp_dir: &Path) -> Option<Vec<String>
     if let Some(table) = colors_table(reads) {
         cfg["keys"] = json!({ "colors": table });
     }
-    let file = write_restore_file(tmp_dir, "restore-light.json", &cfg)?;
+    let file = write_restore_file(tmp_dir, "restore-light.json", &cfg, for_exec)?;
     Some(step_argv(&PlanStep {
         index: 0,
         op: "kb916 light apply".into(),
@@ -2580,6 +2743,7 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                     &touched_obj,
                     &journal,
                     &plans_dir().join(format!("{id}.tmp")),
+                    false,
                 );
                 for (desc, argv) in restores {
                     preview.push(json!({ "restore": desc, "argv": argv }));
@@ -2589,20 +2753,41 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
                 }
             }
         }
+        let gen_mismatch = matches!(
+            (journal["generation"].as_str(), snaps["generation"].as_str()),
+            (Some(j), Some(s)) if j != s
+        );
+        let valid = !preview.is_empty()
+            && !gen_mismatch
+            && preview.iter().all(|p| p.get("skipped").is_none());
         if cli.json {
-            print_json(&json!({ "dry_run": true, "id": id, "rollback": preview }))?;
+            print_json(&json!({
+                "dry_run": true, "id": id, "valid": valid,
+                "generation_mismatch": gen_mismatch, "rollback": preview,
+                "note": "nothing was written or sent",
+            }))?;
         } else {
             for p in &preview {
                 println!("{}", serde_json::to_string(p)?);
             }
+            if !valid {
+                eprintln!(
+                    "error: rollback preview is empty, skipped-only, or generation-mismatched"
+                );
+            }
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if valid {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
     }
     if !yes {
         bail!(
             "refusing to roll back plan '{id}' without --yes (docs/plan.md §2: writes are opt-in)"
         );
     }
+    let _plan_lock = state::acquire_target_lock("plan", id)?;
 
     let journal = load_or_init_journal(id, &plan_stub);
     let mut journal = journal;
@@ -2634,7 +2819,7 @@ fn cmd_rollback(cli: &Cli, id: &str, yes: bool) -> Result<ExitCode> {
             let snap = &ds[&snap_key];
             let touched_obj = snaps["touched"].as_object().cloned().unwrap_or_default();
             let (restores, skipped) =
-                restore_plan_for_device(&snap_key, snap, &touched_obj, &journal, &tmp_dir);
+                restore_plan_for_device(&snap_key, snap, &touched_obj, &journal, &tmp_dir, true);
             for (sec, why) in &skipped {
                 results.push(json!({
                     "device": snap_key,
@@ -2730,6 +2915,48 @@ mod tests {
             args: args.as_object().cloned().unwrap_or_default(),
             device: None,
         }
+    }
+
+    #[test]
+    fn reserved_and_long_running_steps_rejected() {
+        for key in ["json", "dry_run", "dry-run", "device", "yes", "help"] {
+            let s = step(
+                "kb916 set key",
+                json!({"index": 5, "value": "0x1", key: true}),
+            );
+            let c = analyze_step(&s);
+            assert_eq!(c.status, "error", "{key}: {:?}", c.errors);
+        }
+        // values/config only materialise for their own ops.
+        let s = step(
+            "kb916 set key",
+            json!({"index": 5, "value": "0x1", "values": [1]}),
+        );
+        assert_eq!(analyze_step(&s).status, "error");
+        // file + inline, stdin, duplicate spellings.
+        let s = step("kb916 set keymap", json!({"file": "x.txt", "values": [1]}));
+        assert_eq!(analyze_step(&s).status, "error");
+        let s = step("kb916 set keymap", json!({"file": "-"}));
+        assert_eq!(analyze_step(&s).status, "error");
+        // Long-running / state-write steps refused.
+        for (op, args) in [
+            ("profile watch", json!({})),
+            ("profile export", json!({"file": "x.json"})),
+            ("kb travel-matrix", json!({"watch": true})),
+            ("kb916 light stream", json!({})),
+            ("kb916 light gif", json!({"file": "x.gif"})),
+        ] {
+            let c = analyze_step(&step(op, args));
+            assert!(
+                matches!(c.status, "error" | "refused"),
+                "{op}: {} {:?}",
+                c.status,
+                c.errors
+            );
+        }
+        // hex_to_bytes ASCII-safe.
+        assert!(hex_to_bytes("éé").is_none());
+        assert_eq!(hex_to_bytes("5aa5"), Some(vec![0x5a, 0xa5]));
     }
 
     #[test]
@@ -2998,6 +3225,7 @@ mod tests {
             &touched,
             &json!({"steps": []}),
             &tmp,
+            true,
         );
         assert!(skipped.is_empty(), "skipped: {skipped:?}");
         assert_eq!(restores.len(), 1);
@@ -3213,6 +3441,7 @@ mod tests {
             &touched,
             &journal,
             &tmp,
+            true,
         );
         assert!(skipped.is_empty(), "{skipped:?}");
         let joined: Vec<String> = restores.iter().map(|r| r.1.join(" ")).collect();
@@ -3244,6 +3473,7 @@ mod tests {
             &touched,
             &json!({"steps": []}),
             &tmp,
+            true,
         );
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(restores.len(), 1);
@@ -3311,11 +3541,11 @@ mod tests {
             json!({"light": {"light": {"mode": mode, "speed": 1,
                 "brightness": brightness, "color_model": color_model}}})
         };
-        assert!(khub_light_apply_restore(&reads(1, 20, 0), &tmp).is_some());
+        assert!(khub_light_apply_restore(&reads(1, 20, 0), &tmp, true).is_some());
         // 276 -> 20, 65537 -> 1, 257 -> 1 under `as` casts.
-        assert!(khub_light_apply_restore(&reads(1, 276, 0), &tmp).is_none());
-        assert!(khub_light_apply_restore(&reads(65537, 20, 0), &tmp).is_none());
-        assert!(khub_light_apply_restore(&reads(1, 20, 257), &tmp).is_none());
+        assert!(khub_light_apply_restore(&reads(1, 276, 0), &tmp, true).is_none());
+        assert!(khub_light_apply_restore(&reads(65537, 20, 0), &tmp, true).is_none());
+        assert!(khub_light_apply_restore(&reads(1, 20, 257), &tmp, true).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3328,8 +3558,14 @@ mod tests {
             "keymap|../../evil|0": {"values": [1, 2, 3]},
         }});
         let touched = json!({"dev": {"keymap|../../evil|0": 0}});
-        let (restores, skipped) =
-            restore_plan_for_device("dev", &snap, touched.as_object().unwrap(), &json!({}), &tmp);
+        let (restores, skipped) = restore_plan_for_device(
+            "dev",
+            &snap,
+            touched.as_object().unwrap(),
+            &json!({}),
+            &tmp,
+            true,
+        );
         assert!(restores.is_empty());
         assert_eq!(skipped.len(), 1);
         assert!(!tmp.join("../../evil").exists());

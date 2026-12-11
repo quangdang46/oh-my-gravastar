@@ -328,6 +328,16 @@ fn parse_art(v: &Value) -> Result<ArtSource> {
                         })
                 })
                 .collect::<Result<Vec<u8>>>()?;
+            if width > omg_music::pixelart::MAX_ART_DIM
+                || height > omg_music::pixelart::MAX_ART_DIM
+                || width.saturating_mul(height) > omg_music::pixelart::MAX_ART_CELLS
+            {
+                bail!(
+                    "art.bitmap {width}x{height} exceeds caps (dim ≤ {}, cells ≤ {})",
+                    omg_music::pixelart::MAX_ART_DIM,
+                    omg_music::pixelart::MAX_ART_CELLS
+                );
+            }
             Ok(ArtSource::bitmap(width, height, pixels))
         }
         _ => bail!("art needs exactly one of \"text\" or \"bitmap\""),
@@ -360,7 +370,11 @@ fn parse_session(v: &Value) -> Result<Session> {
             )?;
             let fps = req_f64("fps", d.fps, 10.0, 1.0, 30.0)?;
             let duration_s = match d.duration_s {
-                Some(x) if x > 0.0 && x.is_finite() => Some(x),
+                Some(x)
+                    if x > 0.0 && x.is_finite() && x <= crate::kb916_light::MAX_DURATION_SECS =>
+                {
+                    Some(x)
+                }
                 Some(x) => bail!("duration_s must be positive seconds, got {x}"),
                 None => None,
             };
@@ -424,7 +438,11 @@ fn parse_session(v: &Value) -> Result<Session> {
             one_of("pixel_order", &pixel_order, &["planar", "interleaved"])?;
             let fps = req_f64("fps", d.fps, 10.0, 1.0, 30.0)?;
             let duration_s = match d.duration_s {
-                Some(x) if x > 0.0 && x.is_finite() => Some(x),
+                Some(x)
+                    if x > 0.0 && x.is_finite() && x <= crate::kb916_light::MAX_DURATION_SECS =>
+                {
+                    Some(x)
+                }
                 Some(x) => bail!("duration_s must be positive seconds, got {x}"),
                 None => None,
             };
@@ -776,11 +794,7 @@ fn read_session_doc(file: &str) -> Result<Value> {
 fn cmd_start(cli: &Cli, file: &str, duration_flag: Option<f64>, yes: &Yes) -> Result<ExitCode> {
     let doc = read_session_doc(file)?;
     let session = parse_session(&doc)?;
-    if let Some(d) = duration_flag {
-        if d.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !d.is_finite() {
-            bail!("--duration must be positive seconds, got {d}");
-        }
-    }
+    crate::kb916_light::validate_duration(duration_flag)?;
     // Effective cap: the shorter of the session's `duration_s` and the
     // CLI `--duration` flag.
     let duration = match (session.duration_s(), duration_flag) {
@@ -1051,9 +1065,7 @@ pub(crate) fn run_pixelart_session(
             p.fps
         );
     }
-    if duration.is_some_and(|d| d <= 0.0) {
-        bail!("duration must be positive seconds");
-    }
+    crate::kb916_light::validate_duration(duration)?;
 
     // Rebuild the spec (PixelArtSpec is not Clone; fields are cheap).
     let mut art = PixelArt::new(pixelart_spec_clone(&p.spec));

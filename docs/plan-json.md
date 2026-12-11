@@ -42,6 +42,19 @@ Safety contract (docs/plan.md §2, docs/SAFETY-SPEC.md):
   exactly which steps landed (`success` | `unverified` | `failed`).
 - L4 (forbidden) ops are refused at validation — the planner never emits
   them.
+- Reserved step args (`json`/`dry_run`/`device`/`yes`/`help`), stdin
+  (`-`) file args, duplicate arg spellings, `file`+inline materialisation
+  conflicts, and long-running steps (`profile watch`, unbounded streams,
+  `kb travel-matrix --watch`) or state-write steps (`profile export`)
+  are rejected at validation, never silently ignored.
+- Exit codes: `0` success, `1` error/invalid/incomplete, `2` no device
+  (including plan validate/dry-run blocked only by device absence),
+  `3` unsupported/skipped-only. Clap parse errors are `1`, never `2`.
+  Plan dry-run/rollback previews write no files and exit non-zero when
+  invalid, empty, skipped-only, or generation-mismatched.
+- Device mutations serialise on a cross-process mutation lockfile
+  (reentrant for in-process plan steps); config apply/rollback and plan
+  apply/rollback additionally hold per-device/per-plan locks.
 
 ## Plan document (schema v1)
 

@@ -528,6 +528,9 @@ impl Animation {
     /// without, the last keyframe holds to the end.
     pub fn sample(&self, t: f64, duration: f64, loops: bool) -> Vec<Rgb> {
         let kfs = &self.keyframes;
+        if kfs.is_empty() {
+            return Vec::new();
+        }
         if kfs.len() == 1 {
             return Self::frame_colors(&kfs[0]);
         }

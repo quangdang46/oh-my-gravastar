@@ -55,9 +55,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "SELECTOR")]
     pub(crate) device: Option<String>,
 
-    /// Preview the planned change without sending anything. Applies to
-    /// write commands only (commands that take `--yes`); `profile import`
-    /// keeps its own richer `--dry-run` diff.
+    /// Preview the planned change without sending or writing anything.
+    /// Applies to device writes (commands that take `--yes`) and local
+    /// state writes (profile export, plan create/validate, runtime
+    /// stop, diagnose --output); `profile import`, `plan apply/rollback`
+    /// and `config apply` keep their own richer native dry-run.
     #[arg(long, global = true)]
     pub(crate) dry_run: bool,
 
@@ -393,8 +395,32 @@ enum MouseLight {
     },
 }
 
+/// Exit code for a clap parse outcome. Help/version are success;
+/// every parse *error* is 1 — clap's default 2 would collide with
+/// this CLI's "no device" contract code.
+fn clap_exit_code(kind: clap::error::ErrorKind) -> ExitCode {
+    use clap::error::ErrorKind;
+    match kind {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let code = clap_exit_code(e.kind());
+            // render() keeps clap's exact help/error text + stream choice
+            // is ours: help/version to stdout, errors to stderr.
+            if code == ExitCode::SUCCESS {
+                print!("{}", e.render());
+            } else {
+                eprint!("{}", e.render());
+            }
+            return code;
+        }
+    };
     match run(&cli) {
         Ok(code) => code,
         Err(e) => {
@@ -440,13 +466,15 @@ fn cmd_dry_run(cli: &Cli, path: &[String]) -> Result<ExitCode> {
             "dry_run": true,
             "command": path.join(" "),
             "argv": argv,
-            "writes": true,
-            "note": "nothing was sent; re-run with --yes to apply",
+            "writes": schema::is_write_path(path),
+            "state_write": schema::is_state_write_path(path)
+                || path == ["diagnose".to_string()],
+            "note": "nothing was sent or written; re-run without --dry-run to apply",
         }))?;
     } else {
         println!("dry-run: omg {}", path.join(" "));
         println!("  argv: {}", argv.join(" "));
-        println!("  (no bytes sent — re-run with --yes to apply)");
+        println!("  (nothing sent or written — re-run without --dry-run to apply)");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -454,11 +482,42 @@ fn cmd_dry_run(cli: &Cli, path: &[String]) -> Result<ExitCode> {
 fn run(cli: &Cli) -> Result<ExitCode> {
     if cli.dry_run {
         if let Some(path) = argv_command_path() {
-            if schema::is_write_path(&path) && !schema::has_native_dry_run(&path) {
+            // diagnose is read-only until --output asks it to write a file.
+            let diagnose_output = path == ["diagnose".to_string()]
+                && std::env::args_os().any(|a| {
+                    let a = a.to_string_lossy();
+                    a == "--output" || a.starts_with("--output=")
+                });
+            let travel_watch = path == ["kb".to_string(), "travel-matrix".to_string()]
+                && std::env::args_os().any(|a| a.to_string_lossy() == "--watch");
+            if (schema::is_mutating_path(&path) || diagnose_output || travel_watch)
+                && !schema::has_native_dry_run(&path)
+            {
+                if std::env::args_os().any(|a| a.to_string_lossy() == "--yes") {
+                    bail!("--dry-run and --yes are mutually exclusive");
+                }
                 return cmd_dry_run(cli, &path);
             }
         }
     }
+    // Serialise device mutations across processes (whole-table RMW
+    // bases, stream restore, snapshot/apply). Coarse global lock;
+    // reentrant for plan steps executing in-process. Excluded:
+    // runtime stop/status (must work while a session holds it),
+    // dry-run previews, profile watch without --apply.
+    let _mutation_lock = {
+        let path = argv_command_path().unwrap_or_default();
+        let argv: Vec<String> = std::env::args_os()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let watch_report_only = path == ["profile".to_string(), "watch".to_string()]
+            && !argv.iter().any(|a| a == "--apply");
+        if !cli.dry_run && schema::is_write_path(&path) && !watch_report_only {
+            Some(state::acquire_target_lock("device-mutation", "all")?)
+        } else {
+            None
+        }
+    };
     match &cli.command {
         Commands::Devices => cmd_devices(cli),
         Commands::Diagnose { output } => cmd_diagnose(cli, output.as_deref()),
@@ -2280,6 +2339,9 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                 return kb_absent(cli);
             };
             let slots = kb.key_slots()?;
+            if slots.is_empty() {
+                bail!("keyboard reported no key slots — refusing to report set-all success");
+            }
             // Layer-0 keycodes for every row that has keys.
             let mut rows: Vec<u8> = slots.iter().map(|s| s.row).collect();
             rows.sort_unstable();
@@ -2302,7 +2364,10 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
             let keys: Vec<Row> = slots
                 .iter()
                 .map(|s| {
-                    let code = codes.get(&s.row).map(|c| c[s.col as usize]).unwrap_or(0);
+                    let code = codes
+                        .get(&s.row)
+                        .and_then(|c| c.get(s.col as usize).copied())
+                        .unwrap_or(0);
                     let (w, h, _) = omg_model::key_size(s.size);
                     Row {
                         row: s.row,
@@ -2386,7 +2451,7 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                         "name_supported": false,
                     }))?;
                 } else {
-                    println!("profiles: {} (active: {})", count, active + 1);
+                    println!("profiles: {} (active: {})", count, u16::from(active) + 1);
                     println!("note: per-profile names are not exposed by the v2 protocol");
                 }
                 Ok(ExitCode::SUCCESS)
@@ -2411,13 +2476,13 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                 if cli.json {
                     print_json(&json!({
                         "device": device,
-                        "change": format!("active profile -> {}", index + 1),
+                        "change": format!("active profile -> {}", u16::from(*index) + 1),
                         "expected": index,
                         "actual": actual,
                         "verified": verified,
                     }))?;
                 } else {
-                    println!("active profile -> {}", index + 1);
+                    println!("active profile -> {}", u16::from(*index) + 1);
                     println!("verified: {verified}");
                 }
                 Ok(if verified {
@@ -2671,16 +2736,17 @@ fn cmd_kb(cli: &Cli, command: &KbCommands) -> Result<ExitCode> {
                             "device": device,
                             "change": if start { "calibration start" } else { "calibration stop" },
                             "sent": true,
-                            "verified": serde_json::Value::Null,
-                            "note": "no answer (keyboard busy recalibrating)",
+                            "verified": false,
+                            "note": "no answer (keyboard busy recalibrating) — unverified",
                         }))?;
                     } else {
                         println!(
-                            "calibration {} sent (no answer — keyboard busy recalibrating)",
+                            "calibration {} sent (no answer — keyboard busy recalibrating; unverified)",
                             if start { "start" } else { "stop" }
                         );
                     }
-                    Ok(ExitCode::SUCCESS)
+                    // Sent but unconfirmed is not success (honest exit).
+                    Ok(ExitCode::from(1))
                 }
                 Err(e) => Err(e),
             }
@@ -2724,11 +2790,26 @@ fn csv_u8(s: &str) -> Result<Vec<u8>> {
 fn csv_f32(s: &str) -> Result<Vec<f32>> {
     s.split(',')
         .map(|p| {
-            p.trim()
+            let v = p
+                .trim()
                 .parse::<f32>()
-                .map_err(|_| anyhow!("invalid number '{p}' in '{s}'"))
+                .map_err(|_| anyhow!("invalid number '{p}' in '{s}'"))?;
+            if !v.is_finite() {
+                bail!("non-finite number '{p}' in '{s}'");
+            }
+            Ok(v)
         })
         .collect()
+}
+
+/// HE `--dbs` depths (mm): finite (csv_f32) and within switch travel.
+fn check_dbs(d: &[f32]) -> Result<()> {
+    for v in d {
+        if !(0.0..=3.5).contains(v) {
+            bail!("--dbs value {v} mm out of range 0..=3.5");
+        }
+    }
+    Ok(())
 }
 
 /// Build the category-6 params from `hk set` flags, validating that every
@@ -2816,6 +2897,7 @@ fn hk_params(a: &HkSet) -> Result<he::HigherKeyParams> {
             if d.len() != 2 {
                 bail!("--dbs for mode dks needs exactly 2 values, got {}", d.len());
             }
+            check_dbs(&d)?;
             let mut trps = [0u8; 4];
             trps.copy_from_slice(&t);
             Ok(he::HigherKeyParams::Dks(he::DksParams {
@@ -2831,6 +2913,7 @@ fn hk_params(a: &HkSet) -> Result<he::HigherKeyParams> {
             if d.len() != 3 {
                 bail!("--dbs for mode mpt needs exactly 3 values, got {}", d.len());
             }
+            check_dbs(&d)?;
             let mut kcs3 = [0u16; 3];
             kcs3.copy_from_slice(&k);
             Ok(he::HigherKeyParams::Mpt(he::MptParams {
@@ -3985,7 +4068,8 @@ fn cmd_kb_perf(cli: &Cli, command: &KbPerf) -> Result<ExitCode> {
                     "device": device,
                     "keys": total,
                     "written": written,
-                    "verified": verified_count,
+                    "verified": ok,
+                    "verified_count": verified_count,
                     "failures": failures,
                     "mode": if spec.mode == he::MODE_RAPID { "rt" } else { "fixed" },
                     "actuation": spec.actuation,
@@ -5862,7 +5946,10 @@ fn emit_watch_event(
                         }
                     }
                 } else {
-                    event["error"] = json!(format!("profile {p} out of range (0..{})", *count - 1));
+                    event["error"] = json!(format!(
+                        "profile {p} out of range (0..{})",
+                        count.saturating_sub(1)
+                    ));
                 }
             }
         }
@@ -5873,7 +5960,7 @@ fn emit_watch_event(
     } else {
         let mut line = format!("{} ({})", app.name, app.bundle_id.as_deref().unwrap_or("?"));
         if let Some(p) = profile {
-            line.push_str(&format!(" → profile {}", p + 1));
+            line.push_str(&format!(" → profile {}", u16::from(p) + 1));
             if event["verified"] == json!(true) {
                 line.push_str(" (verified)");
             } else if event["applied"] == json!(true) {
@@ -5960,7 +6047,14 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
         match select_device(&devices, Some(sel))? {
             Some(d) => vec![d.clone()],
             None => {
-                println!("no GravaStar device matched --device");
+                if cli.json {
+                    print_json(&json!({
+                        "error": { "code": "no_device",
+                                   "message": "no GravaStar device matched --device" }
+                    }))?;
+                } else {
+                    println!("no GravaStar device matched --device");
+                }
                 return Ok(no_device());
             }
         }
@@ -5968,7 +6062,14 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
         devices
     };
     if targets.is_empty() {
-        println!("no GravaStar device connected");
+        if cli.json {
+            print_json(&json!({
+                "error": { "code": "no_device",
+                           "message": "no GravaStar device connected" }
+            }))?;
+        } else {
+            println!("no GravaStar device connected");
+        }
         return Ok(no_device());
     }
     let entries: Vec<serde_json::Value> = targets
@@ -6026,21 +6127,28 @@ fn cmd_profile_export(cli: &Cli, file: &str, full: bool) -> Result<ExitCode> {
         }
         println!("wrote {file}");
     }
-    // Honest exit: wireless/screen entries are skipped as unsupported
-    // (no readable state). When *nothing* was captured, exit 3 like the
-    // direct unsupported commands (`kb916_unsupported`) instead of
-    // reporting success for a no-op export. Mixed exports (some devices
-    // captured, some skipped) stay exit 0 with the skip noted per entry.
+    // Honest exit matrix: all captured 0; nothing captured and every
+    // entry an unsupported skip 3; any read error, or a mixed
+    // captured+skipped/error export, 1 (incomplete desired state).
     let captured = entries.iter().any(|e| {
         e["profiles"]
             .as_array()
             .map(|p| !p.is_empty())
             .unwrap_or(false)
     });
-    if captured {
+    let any_error = entries.iter().any(|e| e.get("error").is_some());
+    let any_skip = entries.iter().any(|e| {
+        e["profiles"]
+            .as_array()
+            .map(|p| p.is_empty())
+            .unwrap_or(true)
+    });
+    if captured && !any_error && !any_skip {
         Ok(ExitCode::SUCCESS)
-    } else {
+    } else if !captured && !any_error {
         Ok(ExitCode::from(3))
+    } else {
+        Ok(ExitCode::from(1))
     }
 }
 
@@ -6211,6 +6319,7 @@ fn import_entry(
             return Ok(json!({
                 "device": label,
                 "status": "error",
+                "code": "no_device",
                 "error": "no matching GravaStar device connected",
             }));
         }
@@ -6379,6 +6488,9 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
     let mut backup_dir: Option<std::path::PathBuf> = None;
     let mut reports = Vec::new();
     let mut any_error = false;
+    let mut any_skipped = false;
+    let mut any_no_device = false;
+    let mut any_applied = false;
     let entries = doc["devices"].as_array().expect("validated").clone();
     for (i, entry) in entries.iter().enumerate() {
         let matching_remaining = entries[i..]
@@ -6404,8 +6516,18 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
                 "error": format!("{e:#}"),
             }),
         };
-        if report["status"].as_str() == Some("error") || report["verified"].as_bool() == Some(false)
-        {
+        match report["status"].as_str() {
+            Some("error") => {
+                any_error = true;
+                if report["code"].as_str() == Some("no_device") {
+                    any_no_device = true;
+                }
+            }
+            Some("skipped") => any_skipped = true,
+            Some("applied" | "unchanged" | "dry-run") => any_applied = true,
+            _ => {}
+        }
+        if report["verified"].as_bool() == Some(false) {
             any_error = true;
         }
         reports.push(report);
@@ -6451,7 +6573,13 @@ fn cmd_profile_import(cli: &Cli, file: &str, yes: bool) -> Result<ExitCode> {
             }
         }
     }
-    Ok(if any_error {
+    // Honest exit matrix: all-no-device 2, all-skipped 3,
+    // any incomplete mix 1, fully applied/unchanged/dry-run 0.
+    Ok(if !any_applied && any_no_device && !any_skipped {
+        ExitCode::from(2)
+    } else if !any_applied && any_skipped && !any_error {
+        ExitCode::from(3)
+    } else if any_error || any_skipped {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -6551,6 +6679,44 @@ mod tests {
     }
 
     #[test]
+    fn clap_exit_codes_do_not_collide_with_no_device() {
+        use clap::Parser;
+        let help = Cli::try_parse_from(["omg", "--help"])
+            .err()
+            .expect("parse must fail");
+        assert_eq!(clap_exit_code(help.kind()), ExitCode::SUCCESS);
+        let bad = Cli::try_parse_from(["omg", "no-such-command"])
+            .err()
+            .expect("parse must fail");
+        assert_eq!(clap_exit_code(bad.kind()), ExitCode::from(1));
+        let bad2 = Cli::try_parse_from(["omg", "--bogus-flag"])
+            .err()
+            .expect("parse must fail");
+        assert_eq!(clap_exit_code(bad2.kind()), ExitCode::from(1));
+    }
+
+    #[test]
+    fn duration_and_dbs_panic_vectors_rejected() {
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e18] {
+            assert!(kb916_light::validate_duration(Some(bad)).is_err(), "{bad}");
+        }
+        assert!(kb916_light::validate_duration(Some(30.0)).is_ok());
+        assert!(kb916_light::validate_duration(None).is_ok());
+        for bad in ["nan", "inf", "-inf", "1.5,nan"] {
+            assert!(csv_f32(bad).is_err(), "{bad}");
+        }
+        assert!(check_dbs(&[1.5, 2.5]).is_ok());
+        for bad in [
+            &[f32::NAN][..],
+            &[f32::INFINITY][..],
+            &[-0.1][..],
+            &[99.0][..],
+        ] {
+            assert!(check_dbs(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parse_keycode_formats_and_blacklist() {
         assert_eq!(parse_keycode("30").unwrap(), 0x1E);
         assert_eq!(parse_keycode("0x1e").unwrap(), 0x1E);
@@ -6646,7 +6812,7 @@ mod tests {
             "zzzz:010c",
             "",
         ] {
-            let e = parse_vid_pid_filter(bad).unwrap_err();
+            let e = parse_vid_pid_filter(bad).expect_err("parse must fail");
             assert!(format!("{e}").contains("VID:PID"), "{bad}: {e}");
         }
     }
