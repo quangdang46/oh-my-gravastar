@@ -10,7 +10,7 @@ description = "Foreground application detection (Windows, Linux X11, macOS) for 
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
