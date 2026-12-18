@@ -19,7 +19,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 # Minimal feature set: the pure-Rust connection (x11rb::connect) needs no
 # optional features; in particular we do not enable allow-unsafe-code.
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.14", default-features = false }
 
 # NOTE: this crate cannot use `lints.workspace = true` because the workspace
 # forbids unsafe code, while the Windows backend must call Win32 FFI
